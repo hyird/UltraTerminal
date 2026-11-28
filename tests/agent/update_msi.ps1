@@ -160,7 +160,7 @@ try {
     $gitRoot = $gitCore | Split-Path -Parent | Split-Path -Parent | Split-Path -Parent
     $openssl = Join-Path $gitRoot 'usr/bin/openssl.exe'
     if (-not (Test-Path -LiteralPath $openssl -PathType Leaf)) {
-        $openssl = (Get-Command openssl.exe -CommandType Application).Source
+        $openssl = (Get-Command openssl.exe -CommandType Application | Select-Object -First 1).Path
     }
     & $openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' `
         -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -addext 'basicConstraints=critical,CA:TRUE' `
@@ -177,7 +177,8 @@ try {
         '--legacy-result-file', $legacyResult, '--resume-file', $resumeFile, '--result-file', $finalResult,
         '--expected-failure-code', '13'
     )
-    $fixture = Start-Process -FilePath (Get-Command $Python -CommandType Application).Source -PassThru `
+    $pythonPath = (Get-Command $Python -CommandType Application | Select-Object -First 1).Path
+    $fixture = Start-Process -FilePath $pythonPath -PassThru `
         -ArgumentList ($fixtureArguments | ForEach-Object { '"' + $_ + '"' }) `
         -RedirectStandardOutput (Join-Path $work 'fixture.stdout') -RedirectStandardError (Join-Path $work 'fixture.stderr')
     Wait-ForFixtureFile $portFile 30 'startup'

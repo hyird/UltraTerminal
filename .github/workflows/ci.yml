@@ -481,10 +481,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $proto = New-Item -ItemType Directory -Force 'build/windows-upgrade/proto'
           & build/vcpkg_installed/x64-windows-static/tools/protobuf/protoc.exe -I protocol/schemas "--python_out=$($proto.FullName)" protocol/schemas/session.proto
-          python -m pip install --disable-pip-version-check --no-deps protobuf==7.36.2
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Path
+          & $python -m pip install --disable-pip-version-check --no-deps protobuf==7.36.2
           $version = ([xml](Get-Content -Raw 'agent/platform/windows/agent.wxs')).Wix.Package.Version
           & tests/agent/update_msi.ps1 `
             -BaselineMsi 'build/windows-upgrade/published/ultraterimal-agent-1.0.68.msi' `
             -CandidateMsi "build/windows-installer/ultraterimal-agent-$version.msi" `
             -PatchedBaselineAgent 'build/windows-upgrade/patched-baseline.exe' `
-            -ProtoDirectory $proto.FullName
+            -ProtoDirectory $proto.FullName `
+            -Python $python
