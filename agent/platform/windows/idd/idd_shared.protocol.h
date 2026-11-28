@@ -11,11 +11,13 @@ namespace ultraterimal::agent::idd {
 
 inline constexpr wchar_t kShmName[] = L"Global\\UltraterimalIddFrameShm";
 inline constexpr wchar_t kEventName[] = L"Global\\UltraterimalIddFrameEvent";
+inline constexpr wchar_t kModeRequestEventName[] = L"Global\\UltraterimalIddModeRequestEvent";
+inline constexpr wchar_t kModeAckEventName[] = L"Global\\UltraterimalIddModeAckEvent";
 inline constexpr wchar_t kHardwareId[] = L"Root\\UltraterimalIdd";
 inline constexpr wchar_t kAdapterFriendlyName[] = L"Ultraterimal Virtual Display";
 
 inline constexpr std::uint32_t kShmMagic = 0x55544944u; // "UTID"
-inline constexpr std::uint32_t kShmVersion = 3u;
+inline constexpr std::uint32_t kShmVersion = 4u;
 inline constexpr std::uint32_t kSlotCount = 3u;
 inline constexpr std::uint32_t kMinCustomWidth = 640u;
 inline constexpr std::uint32_t kMinCustomHeight = 480u;
@@ -152,8 +154,6 @@ struct SlotSnapshot {
     std::uint64_t changedPixels = 0;
     std::uint32_t fullFrame = 1;
     std::uint32_t inSystemMemory = 0;
-    std::uint32_t acquireMicroseconds = 0;
-    std::uint32_t copyMicroseconds = 0;
 };
 
 struct SlotMetadata {
@@ -169,14 +169,12 @@ struct SlotMetadata {
     std::uint64_t changedPixels = 0;
     std::uint32_t fullFrame = 1;
     std::uint32_t inSystemMemory = 0;
-    std::uint32_t acquireMicroseconds = 0;
-    std::uint32_t copyMicroseconds = 0;
 
     SlotSnapshot snapshot() const noexcept {
         return SlotSnapshot{
             frameSeq, qpcTicks, width, height, pitch, format,
             dirtyRowBegin, dirtyRowEnd, changedPixels, fullFrame,
-            inSystemMemory, acquireMicroseconds, copyMicroseconds};
+            inSystemMemory};
     }
 };
 

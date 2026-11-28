@@ -111,9 +111,6 @@ body {
 [data-desktop-viewport] canvas[data-control="ready"]:focus {
   cursor: var(--desktop-cursor, default);
 }
-[data-desktop-viewport] canvas[data-control="ready"]:focus + canvas {
-  visibility: hidden;
-}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

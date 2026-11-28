@@ -23,6 +23,8 @@ struct YuvFrameBuffer {
     std::vector<std::uint8_t> bytes;
     std::uint64_t epoch = 0, serial = 0;
     std::uint32_t width = 0, height = 0;
+    std::uint32_t dirtyRowBegin = 0, dirtyRowEnd = 0;
+    bool hasDirtyBand = false;
     VideoPixelFormat format = VideoPixelFormat::kI420;
 };
 struct PrefetchedCapture {
@@ -77,12 +79,10 @@ struct DesktopVideoWorker {
     std::chrono::steady_clock::time_point encodeAt{}, repeatAt{}, previousPixelCaptureAt{};
     std::uint64_t generation = 0, contentFrameId = 0, deliveryFrameId = 0;
     std::uint64_t configuredCaptureEpoch = 0, lastPresentTicks = 0, lastTimestampUs = 0;
-    std::uint32_t width = 0, height = 0, coalescedCaptures = 0, consecutiveRepeatedFrames = 0;
+    std::uint32_t width = 0, height = 0, consecutiveRepeatedFrames = 0;
     std::int32_t configuredLeft = 0, configuredTop = 0;
     bool configurationPending = true, pixelsPending = false;
     bool optimizationV2 = false, continuousFrames = false, serverDesktopAudio = false;
-    std::vector<wire::VideoCodec> requestedCodecs{wire::AVC};
-    protocol::DesktopSessionAgreement sessionAgreement;
 
     void discard();
     bool resize(std::uint32_t requestedWidth, std::uint32_t requestedHeight);
@@ -98,7 +98,7 @@ struct DesktopVideoWorker {
 
   private:
     void beginGeneration();
-    DesktopCapture::DirectPixelConsumer makeDirectI420Consumer(std::size_t yuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch);
+    DesktopCapture::DirectPixelConsumer makeDirectPixelConsumer(std::size_t yuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch, VideoPixelFormat format);
     std::optional<DesktopVideoUpdate> finalizeEncodedFrame(std::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
                                                            const CapturedFrame& cursorSource, bool keyRequired, bool repeated, std::uint64_t changedPixels,
                                                            DesktopFrameFlow::Rate rate, DesktopVideoStages stages,

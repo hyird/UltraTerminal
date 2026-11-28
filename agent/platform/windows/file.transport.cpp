@@ -550,17 +550,26 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
         if (state_->finished || !state_->singleFile) {
             return std::string{};
         }
-        std::string chunk(maxBytes, '\0');
-        DWORD readBytes = 0;
-        if (!ReadFile(state_->singleFile.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &readBytes, nullptr)) {
-            return std::unexpected(mapWin32Error(GetLastError()));
+        wire::FileErrorCode readError = wire::FILE_ERROR_NONE;
+        std::size_t bytesRead = 0;
+        std::string chunk;
+        chunk.resize_and_overwrite(maxBytes, [&](char* dst, std::size_t n) noexcept -> std::size_t {
+            DWORD readBytes = 0;
+            if (!ReadFile(state_->singleFile.get(), dst, static_cast<DWORD>(n), &readBytes, nullptr)) {
+                readError = mapWin32Error(GetLastError());
+                return 0;
+            }
+            bytesRead = readBytes;
+            return readBytes;
+        });
+        if (readError != wire::FILE_ERROR_NONE) {
+            return std::unexpected(readError);
         }
-        chunk.resize(readBytes);
-        if (readBytes == 0) {
+        if (bytesRead == 0) {
             state_->finished = true;
             state_->singleFile.reset();
         } else {
-            state_->bytesProduced += readBytes;
+            state_->bytesProduced += bytesRead;
         }
         return chunk;
     }

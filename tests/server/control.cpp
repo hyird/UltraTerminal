@@ -113,7 +113,6 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     open.set_session_id("session");
     auto* session = open.mutable_session_open();
     session->set_kind(wire::DESKTOP);
-    session->set_user_id("user");
     for (auto purpose : {wire::DESKTOP_INPUT, wire::DESKTOP_VIDEO}) {
         auto* grant = session->add_channels();
         grant->set_channel_id(purpose == wire::DESKTOP_INPUT ? "input" : "video");

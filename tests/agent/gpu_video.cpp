@@ -6,7 +6,7 @@
 
 #include <wels/codec_api.h>
 
-#include "features/desktop/codecs.protocol.h"
+#include "features/desktop/avc.protocol.h"
 #include "features/desktop/video.transport.h"
 #include "platform/windows/capture.transport.h"
 #include "platform/windows/media_encoder.transport.h"
@@ -23,13 +23,13 @@ int main() {
         if (!pixels || !pixels->bgra.empty() || timing.mapMilliseconds || !capture.texture()) {
             throw std::runtime_error("GPU capture mapped CPU pixels");
         }
-        VideoEncoder encoder({pixels->width, pixels->height, 16000000, 60, false}, capture.device());
+        VideoEncoder encoder({pixels->width, pixels->height, 16000000, 60}, capture.device());
         if (!encoder.gpu()) {
             std::cout << "GPU surface encoding unavailable; CPU/software fallback selected\n";
             return 77;
         }
         {
-            MediaEncoder direct({pixels->width, pixels->height, 16000000, 60, false}, capture.device());
+            MediaEncoder direct({pixels->width, pixels->height, 16000000, 60}, capture.device());
             auto frame = direct.encodeTexture(capture.texture(), 16667, true);
             if (!frame) {
                 std::ostringstream reason;
@@ -59,12 +59,12 @@ int main() {
             if (!encoded || !encoder.gpu()) {
                 throw std::runtime_error("GPU surface pool or encoding failed");
             }
-            if (encoded->keyFrame && !verifyVideoBaseline(ultraterimal::wire::AVC, encoded->annexB, pixels->width, pixels->height)) {
+            if (encoded->keyFrame && !describeAvcFrame(encoded->annexB, "")) {
                 throw std::runtime_error("GPU refresh is not independently decodable");
             }
             unsigned char* planes[3]{};
             SBufferInfo output{};
-            if (raw->DecodeFrameNoDelay(encoded->annexB.data(), static_cast<int>(encoded->annexB.size()), planes, &output) != dsErrorFree || output.iBufferStatus != 1 ||
+            if (raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(encoded->annexB.data()), static_cast<int>(encoded->annexB.size()), planes, &output) != dsErrorFree || output.iBufferStatus != 1 ||
                 output.UsrData.sSystemBuffer.iWidth != static_cast<int>(pixels->width) || output.UsrData.sSystemBuffer.iHeight != static_cast<int>(pixels->height)) {
                 throw std::runtime_error("GPU frame is not independently decodable");
             }
@@ -77,7 +77,7 @@ int main() {
         const auto fallback = encoder.encode(pixels->bgra, static_cast<std::size_t>(pixels->width) * 4, 100 * 16667, true);
         unsigned char* planes[3]{};
         SBufferInfo output{};
-        if (!fallback || !fallback->keyFrame || !fallback->baselineReset || raw->DecodeFrameNoDelay(fallback->annexB.data(), static_cast<int>(fallback->annexB.size()), planes, &output) != dsErrorFree || output.iBufferStatus != 1) {
+        if (!fallback || !fallback->keyFrame || !fallback->baselineReset || raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(fallback->annexB.data()), static_cast<int>(fallback->annexB.size()), planes, &output) != dsErrorFree || output.iBufferStatus != 1) {
             throw std::runtime_error("GPU failure did not rebuild a decodable software baseline");
         }
         std::cout << "60 GPU frames decoded without CPU readback; bounded tracked-surface reuse passed\n";

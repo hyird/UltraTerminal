@@ -105,9 +105,9 @@ int main() {
     assert(!parseInfDriverVersion("[Strings]\nDriverVer=11/28/2026,1.0.0.0\n").has_value());
 
     // 5. Shared-memory version, triple-slot count, and seqlock snapshot invariants
-    static_assert(idd::kShmVersion == 3u);
+    static_assert(idd::kShmVersion == 4u);
     static_assert(idd::kSlotCount == 3u);
-    require(idd::kShmVersion == 3u);
+    require(idd::kShmVersion == 4u);
     require(idd::kSlotCount == 3u);
     {
         std::array<idd::SlotMetadata, idd::kSlotCount> slots{};

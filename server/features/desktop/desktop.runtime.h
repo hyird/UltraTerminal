@@ -71,15 +71,18 @@ class DesktopDelivery {
     DesktopDelivery(const DesktopDelivery&) = delete;
     DesktopDelivery& operator=(const DesktopDelivery&) = delete;
     const std::string& bytes() const { return bytes_; }
-    bool ready() const { return bytes_.empty(); }
+    std::string takeBytes() { return std::move(bytes_); }
+    bool ready() const { return ready_; }
 
   private:
     friend class DesktopSession;
     friend class DesktopEndpoint;
     DesktopDelivery() = default;
     std::string bytes_;
+    std::size_t budgetBytes_ = 0;
     std::shared_ptr<DesktopBudget> local_;
     std::shared_ptr<DesktopBudget> global_;
+    bool ready_ = true;
     bool browserVideo_ = false;
     bool primaryVideo_ = false;
     std::chrono::steady_clock::time_point enqueued_{}, received_{};
@@ -90,13 +93,11 @@ class DesktopEndpoint {
 
   private:
     friend class DesktopSession;
-    DesktopEndpoint(ruvia::worker_ref sessionWorker, ruvia::worker_ref ioWorker, protocol::DesktopChannelBinding binding);
+    DesktopEndpoint(ruvia::worker_ref ioWorker, protocol::DesktopChannelBinding binding);
     void close();
     std::atomic_bool closed_{false};
-    std::atomic_bool waiting_{false};
     protocol::DesktopChannelValidator validator_;
     std::pair<ruvia::channel_sender<std::unique_ptr<DesktopDelivery>>, ruvia::channel_receiver<std::unique_ptr<DesktopDelivery>>> queue_;
-    std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> space_;
 };
 struct DesktopWriteTiming {
     std::chrono::steady_clock::time_point enqueued{};
@@ -114,7 +115,7 @@ class DesktopSession {
     // Authorization is obtained from SessionService before attaching; no ticket is stored here.
     std::shared_ptr<DesktopEndpoint> attach(const ChannelAuthorization& authorization, protocol::ChannelSource source, ruvia::worker_ref ioWorker = {});
     // One reader per endpoint awaits admission before reading its next message.
-    ruvia::task<bool> forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop = {}, std::string rawBytes = {});
+    ruvia::task<bool> forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop = {}, std::string rawBytes = {}, std::size_t omittedPayloadBytes = 0);
     bool ready() const { return ready_.load(std::memory_order_acquire) && !closed_.load(std::memory_order_acquire); }
     bool closed() const { return closed_.load(std::memory_order_acquire); }
     void close(DesktopCloseReason reason = DesktopCloseReason::kServerStopped, DesktopCloseOrigin origin = DesktopCloseOrigin::kServer);

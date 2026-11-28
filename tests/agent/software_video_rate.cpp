@@ -39,7 +39,7 @@ class Decoder {
         unsigned char* planes[3]{};
         SBufferInfo output{};
         output.uiInBsTimeStamp = frame.timestampMicroseconds;
-        const auto status = value_->DecodeFrameNoDelay(frame.annexB.data(), static_cast<int>(frame.annexB.size()), planes, &output);
+        const auto status = value_->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(frame.annexB.data()), static_cast<int>(frame.annexB.size()), planes, &output);
         require(status == dsErrorFree && output.iBufferStatus == 1 && output.UsrData.sSystemBuffer.iWidth == width_ &&
                     output.UsrData.sSystemBuffer.iHeight == height_ && output.uiOutYuvTimeStamp == frame.timestampMicroseconds,
                 "Adaptive rate change broke the dependent video stream");

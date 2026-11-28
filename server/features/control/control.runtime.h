@@ -97,8 +97,7 @@ class ControlConnection {
     };
 
     ruvia::worker_ref worker_;
-    std::optional<ruvia::one_shot_completion<wire::WindowsLoginResult>> loginPending_;
-    std::uint64_t loginRequest_ = 0;
+    PendingRequests<wire::WindowsLoginResult> loginPending_;
     PendingRequests<wire::FileListResult> fileListPending_;
     PendingRequests<wire::FileStatResult> fileStatPending_;
     PendingRequests<wire::ExecCommandResult> execPending_;

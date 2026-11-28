@@ -21,16 +21,4 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(grant_revision, std::int64_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::big_int, .nullable_ = true}),
     RUVIA_DB_COLUMN(reconnect_until, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
     RUVIA_DB_COLUMN(reconnected_as, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 128}))
-
-RUVIA_DB_ENTITY(
-    SessionChannelEntity,
-    "session_channels",
-    RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 128}),
-    RUVIA_DB_COLUMN(session_id, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 128}),
-    RUVIA_DB_COLUMN(purpose, std::int32_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::integer}),
-    RUVIA_DB_COLUMN(browser_ticket_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 64}),
-    RUVIA_DB_COLUMN(agent_ticket_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 64}),
-    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}),
-    RUVIA_DB_COLUMN(browser_consumed_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
-    RUVIA_DB_COLUMN(agent_consumed_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}))
 } // namespace ultraterimal::server

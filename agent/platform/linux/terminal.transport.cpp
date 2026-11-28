@@ -16,9 +16,11 @@
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <termios.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -46,6 +48,45 @@ std::string resolveLoginShell() {
 }
 
 void closeInheritedFds(int keepA, int keepB, int keepC) noexcept {
+    // Async-signal-safe (post-fork before exec): read /proc/self/fd via raw getdents64 syscall.
+    const int dirFd = ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd >= 0) {
+        struct LinuxDirent64 {
+            std::uint64_t ino;
+            std::int64_t off;
+            std::uint16_t reclen;
+            std::uint8_t type;
+            char name[1];
+        };
+        std::array<char, 4096> buf;
+        for (;;) {
+            const long bytesRead = ::syscall(SYS_getdents64, dirFd, buf.data(), buf.size());
+            if (bytesRead <= 0) {
+                break;
+            }
+            for (long pos = 0; pos < bytesRead;) {
+                const auto* entry = reinterpret_cast<const LinuxDirent64*>(buf.data() + pos);
+                if (entry->reclen == 0) {
+                    break;
+                }
+                int fd = 0;
+                bool valid = entry->name[0] != '\0';
+                for (const char* p = entry->name; *p; ++p) {
+                    if (*p < '0' || *p > '9') {
+                        valid = false;
+                        break;
+                    }
+                    fd = fd * 10 + (*p - '0');
+                }
+                if (valid && fd >= 3 && fd != dirFd && fd != keepA && fd != keepB && fd != keepC) {
+                    ::close(fd);
+                }
+                pos += entry->reclen;
+            }
+        }
+        ::close(dirFd);
+        return;
+    }
     long maxFd = ::sysconf(_SC_OPEN_MAX);
     if (maxFd <= 0 || maxFd > 4096) {
         maxFd = 4096;
@@ -162,7 +203,7 @@ class LinuxTerminal final : public PlatformTerminal {
     ~LinuxTerminal() override { close(); }
 
     asio::awaitable<std::string> read() override {
-        std::array<char, 16384> buffer{};
+        std::array<char, 16384> buffer;
         asio::error_code ec;
         const auto count = co_await pty_.async_read_some(asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, ec));
         if (ec || count == 0) {
@@ -249,27 +290,33 @@ class LinuxTerminal final : public PlatformTerminal {
             pty_.close(ignored);
             masterFd_ = -1;
             target = pid_;
+            pid_ = -1;
         }
         if (target > 0) {
             (void)::kill(-target, SIGHUP);
             int status = 0;
-            bool reaped = false;
-            for (int attempt = 0; attempt < 10; ++attempt) {
-                const pid_t res = ::waitpid(target, &status, WNOHANG);
-                if (res == target || (res < 0 && errno == ECHILD)) {
-                    reaped = true;
-                    break;
-                }
-                ::usleep(10000);
+            const pid_t immediate = ::waitpid(target, &status, WNOHANG);
+            if (immediate == target || (immediate < 0 && errno == ECHILD)) {
+                return;
             }
-            if (!reaped) {
+            try {
+                std::thread([target]() noexcept {
+                    int childStatus = 0;
+                    for (int attempt = 0; attempt < 10; ++attempt) {
+                        const pid_t res = ::waitpid(target, &childStatus, WNOHANG);
+                        if (res == target || (res < 0 && errno == ECHILD)) {
+                            return;
+                        }
+                        ::usleep(10000);
+                    }
+                    (void)::kill(-target, SIGKILL);
+                    while (::waitpid(target, &childStatus, 0) < 0 && errno == EINTR) {
+                    }
+                }).detach();
+            } catch (...) {
                 (void)::kill(-target, SIGKILL);
                 while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
                 }
-            }
-            std::lock_guard lock(mutex_);
-            if (pid_ == target) {
-                pid_ = -1;
             }
         }
     }

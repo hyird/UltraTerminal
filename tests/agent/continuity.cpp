@@ -63,7 +63,6 @@ class NegotiationLink {
     }
     void request(std::uint32_t version) {
         auto caps = packet(++inputSequence_, "input");
-        caps.mutable_desktop_video_capabilities()->add_codecs(wire::AVC);
         caps.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(version);
         require(nativeInput_.accept(caps).has_value() && bridgeOutput_.accept(caps).has_value() && workerInput_.accept(caps).has_value(), "Browser capabilities did not reach both IPC validators");
         bridge_.request(version);
@@ -199,10 +198,9 @@ int main() {
         auto* sample = report.mutable_desktop_pipeline_report()->add_samples();
         sample->set_generation(1);
         sample->set_frame_id(1);
-        sample->set_batch_id(17);
         sample->set_source(wire::DesktopPipelineSample::DESKTOP_WORKER);
         sample->set_ipc_write_microseconds(123);
-        require(stream.outgoing(report) && !report.generation() && report.desktop_pipeline_report().samples(0).generation() == 3 && report.desktop_pipeline_report().samples(0).batch_id() == 17, "Nested diagnostic generation not rebased");
+        require(stream.outgoing(report) && !report.generation() && report.desktop_pipeline_report().samples(0).generation() == 3 && report.desktop_pipeline_report().samples(0).ipc_write_microseconds() == 123, "Nested diagnostic generation not rebased");
         auto futureReport = wire::Envelope{};
         futureReport.mutable_desktop_pipeline_report()->add_samples()->set_generation(99);
         require(!stream.outgoing(futureReport), "Diagnostic invented a future generation");

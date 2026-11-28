@@ -3,7 +3,7 @@
 #include <expected>
 #include <memory>
 #include <span>
-#include <vector>
+#include <string>
 
 #include <windows.h>
 
@@ -20,15 +20,13 @@ struct MediaEncoderConfig {
     std::uint32_t height;
     std::uint32_t bitrate;
     std::uint32_t framesPerSecond;
-    bool sharp = false;
-    wire::VideoCodec codec = wire::AVC;
 };
 struct MediaEncodedFrame {
-    std::vector<std::uint8_t> bytes;
+    std::string bytes;
     std::uint64_t timestampMicroseconds;
     bool keyFrame;
 };
-// Thread-affine H264/HEVC/AV1 hardware adapter. Call only on an encoding worker.
+// Thread-affine H.264 hardware adapter. Call only on an encoding worker.
 // Media Foundation is optional and dynamically loaded. Startup failure throws;
 // frame/rate failures return HRESULT and require recreating the encoder.
 class MediaEncoder {
@@ -41,7 +39,6 @@ class MediaEncoder {
     std::expected<MediaEncodedFrame, HRESULT> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame);
     bool gpu() const;
     std::expected<void, HRESULT> setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
-    std::expected<void, HRESULT> setDetail(bool sharp);
 
   private:
     struct State;

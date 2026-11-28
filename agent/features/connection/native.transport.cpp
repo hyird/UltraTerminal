@@ -69,6 +69,20 @@ struct NativeTransport::State {
             throw;
         }
     }
+    static asio::awaitable<void> sendFramed(std::shared_ptr<State> self, std::string framedBytes) {
+        try {
+            if (self->link == NativeLink::kQuic) {
+                co_await self->quic.sendFramed(std::move(framedBytes));
+            } else if (self->link == NativeLink::kTls) {
+                co_await self->tls.sendFramed(std::move(framedBytes));
+            } else {
+                throw std::runtime_error("Native connection is not ready");
+            }
+        } catch (...) {
+            self->cancel();
+            throw;
+        }
+    }
     static asio::awaitable<std::string> receive(std::shared_ptr<State> self) {
         try {
             if (self->link == NativeLink::kQuic) {
@@ -88,6 +102,7 @@ NativeTransport::NativeTransport(ruvia::event_loop loop, const ConnectionConfig&
 NativeTransport::~NativeTransport() { state_->cancel(); }
 asio::awaitable<void> NativeTransport::connect() { return State::connect(state_); }
 asio::awaitable<void> NativeTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }
+asio::awaitable<void> NativeTransport::sendFramed(std::string framedBytes) { return State::sendFramed(state_, std::move(framedBytes)); }
 asio::awaitable<std::string> NativeTransport::receive() { return State::receive(state_); }
 asio::awaitable<void> NativeTransport::close() { return State::close(state_); }
 NativeLink NativeTransport::link() const { return state_->link; }

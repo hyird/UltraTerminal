@@ -51,20 +51,22 @@ inline std::string_view nativeCloseCauseName(NativeCloseCause cause) {
 struct NativePayload {
     std::string bytes;
     std::shared_ptr<std::atomic<std::size_t>> budget;
-    NativePayload(std::size_t size, std::shared_ptr<std::atomic<std::size_t>> allocationBudget) : budget(std::move(allocationBudget)) {
+    std::size_t reservedSize = 0;
+    NativePayload(std::size_t size, std::shared_ptr<std::atomic<std::size_t>> allocationBudget)
+        : budget(std::move(allocationBudget)), reservedSize(size) {
         const auto previous = budget->fetch_add(size);
         if (previous + size > 256 * 1024 * 1024) {
             budget->fetch_sub(size);
             throw std::runtime_error("Native receive budget exceeded");
         }
         try {
-            bytes.resize(size);
+            bytes.resize_and_overwrite(size, [](char*, std::size_t n) noexcept { return n; });
         } catch (...) {
             budget->fetch_sub(size);
             throw;
         }
     }
-    ~NativePayload() { budget->fetch_sub(bytes.size()); }
+    ~NativePayload() { budget->fetch_sub(reservedSize, std::memory_order_acq_rel); }
     NativePayload(const NativePayload&) = delete;
     NativePayload& operator=(const NativePayload&) = delete;
 };
@@ -73,6 +75,7 @@ class NativeMessage {
     explicit NativeMessage(std::shared_ptr<NativePayload> payload) : payload_(std::move(payload)) {}
     bool binary() const { return true; }
     std::string_view payload() const { return payload_->bytes; }
+    std::string takeBytes() { return std::move(payload_->bytes); }
 
   private:
     std::shared_ptr<NativePayload> payload_;
@@ -105,8 +108,8 @@ class NativeChannel {
         }
         co_return std::move(result).take_value();
     }
-    ruvia::task<void> binary(std::string_view bytes) {
-        if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes || !outgoing.first.send(std::string(bytes)).accepted()) {
+    ruvia::task<void> binary(std::string bytes) {
+        if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes || !outgoing.first.send(std::move(bytes)).accepted()) {
             throw std::runtime_error("Native write rejected");
         }
         auto result = co_await writeDone->second.receive();

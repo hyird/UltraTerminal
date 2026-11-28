@@ -1,6 +1,6 @@
 #include "server.runtime.h"
 
-#include <spdlog/spdlog.h>
+#include "common/log.h"
 
 namespace ultraterimal::server {
 namespace {
@@ -10,7 +10,7 @@ DeviceOnlineState makeOnlineState(const ControlConnection& conn) {
         conn.agentVersion,
         conn.platform,
         conn.capabilities.capture_available(),
-        conn.capabilities.terminal() || (conn.capabilities.ssh() && conn.capabilities.conpty()),
+        conn.capabilities.terminal(),
         conn.capabilities.windows_login_settings(),
         conn.capabilities.exec_command(),
         conn.capabilities.desktop_automation(),
@@ -20,14 +20,13 @@ DeviceOnlineState makeOnlineState(const ControlConnection& conn) {
 } // namespace
 
 ruvia::web_worker_ref resolveWebWorker(std::string_view key) {
-    const auto workers = ruvia::app().worker_refs();
-    if (workers.empty()) {
-        return {};
-    }
     return ruvia::app().worker_for(key);
 }
 
 void publishClusterStatus(ServerRuntime& local, const std::string& event) {
+    if (!local.shared->statusSubscribers || local.shared->statusSubscribers->load(std::memory_order_relaxed) == 0) {
+        return;
+    }
     const auto workers = ruvia::app().worker_refs();
     if (workers.empty()) {
         local.status.publish(event);
@@ -186,7 +185,7 @@ ruvia::task<DeviceUpdateResult> dispatchDeviceUpdate(const ruvia::worker_ref& ca
                 return DeviceUpdateResult{DeviceUpdateDispatch::kBusy, {}};
             }
             connection->updatePending = true;
-            spdlog::info("agent_update_requested user_id={} device_id={} version={}", userId, deviceId, release.update.version());
+            log::info("agent_update_requested user_id={} device_id={} version={}", userId, deviceId, release.update.version());
         }
         return DeviceUpdateResult{DeviceUpdateDispatch::kRequested, release.update.version()};
     });
@@ -292,10 +291,10 @@ ruvia::task<DeviceSessionCapabilities> queryDeviceSessionCapabilities(const ruvi
         }
         const auto& caps = found->second->capabilities;
         const bool inputSupported = caps.capture_available() && caps.desktop_input_contract() == 2;
-        const bool terminalSupported = caps.terminal() || (caps.ssh() && caps.conpty());
+        const bool terminalSupported = caps.terminal();
         const bool requestedSupported = kind == wire::DESKTOP ? (caps.capture_available() && (!writeControl || caps.desktop_input_contract() == inputContract))
                                                               : (kind == wire::SSH ? terminalSupported : false);
-        return DeviceSessionCapabilities{true, inputSupported, requestedSupported};
+        return DeviceSessionCapabilities{inputSupported, requestedSupported};
     });
     co_return result.value_or(DeviceSessionCapabilities{});
 }

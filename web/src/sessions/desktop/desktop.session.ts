@@ -9,7 +9,6 @@ import { DesktopInput } from "./input.session";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
 import { DesktopVideoContract, desktopDuration } from "./desktop.protocol";
-import { desktopCodecFamily, detectDesktopCodecs } from "./codecs.session";
 import { DesktopAudioPlayer, type DesktopAudioState } from "./audio.session";
 import {
   DesktopVideoDecodeLease,
@@ -44,7 +43,6 @@ export class DesktopSession {
   private channels: Channel[] = [];
   private writers = new Map<Channel, DesktopOutbound<Outbound>>();
   private stopped = false;
-  private stopping = false;
   private input: DesktopInput | null = null;
   private decoder: VideoDecoder | null = null;
   private generation = 0;
@@ -67,8 +65,8 @@ export class DesktopSession {
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private decodeDeadline: ReturnType<typeof setTimeout> | undefined;
   private cancelDecoderProbe: (() => void) | undefined;
-  private readonly rejectedCodecs = new Set<ultraterimal.wire.VideoCodec>();
   private livenessDeadline: ReturnType<typeof setTimeout> | undefined;
+  private readonly source = { width: 0, height: 0 };
   private readonly cursorController: DesktopCursorController;
   private readonly metrics = new DesktopMetricsTracker();
   private context: CanvasRenderingContext2D;
@@ -98,10 +96,6 @@ export class DesktopSession {
     }
   >();
   private browserTiming: ultraterimal.wire.IDesktopBrowserTiming | undefined;
-  private supportedCodecs: ultraterimal.wire.VideoCodec[] = [
-    wire.VideoCodec.AVC,
-  ];
-  private rejectedGeneration = 0;
   private capabilitiesAccepted = false;
   private readonly audio: DesktopAudioPlayer;
   private audioMuted: boolean;
@@ -112,7 +106,6 @@ export class DesktopSession {
   constructor(
     private ticket: DesktopTicket,
     private canvas: HTMLCanvasElement,
-    private overlay: HTMLCanvasElement,
     private status: (message: string) => void,
     private ended: (hadFrame: boolean, retryable: boolean) => void,
     private displayModes: (
@@ -132,16 +125,14 @@ export class DesktopSession {
       // A desynchronized canvas can tear across scrolling desktop content.
       desynchronized: false,
     });
-    const cursorContext = overlay.getContext("2d");
-    if (!context || !cursorContext || !globalThis.VideoDecoder)
+    if (!context || !globalThis.VideoDecoder)
       throw new Error(
         "当前浏览器不支持桌面视频解码，请使用新版 Chrome 或 Edge",
       );
     this.context = context;
     this.cursorController = new DesktopCursorController(
       canvas,
-      cursorContext,
-      overlay,
+      this.source,
       ticket.writeControl,
     );
     try {
@@ -249,13 +240,6 @@ export class DesktopSession {
             true,
           );
       }
-      void detectDesktopCodecs().then((codecs) => {
-        if (this.stopped) return;
-        this.supportedCodecs = codecs.filter(
-          (codec) => !this.rejectedCodecs.has(codec),
-        );
-        this.reportCapabilities();
-      });
     } catch (error) {
       this.stop();
       throw error;
@@ -416,39 +400,15 @@ export class DesktopSession {
     const contract = this.optimization.request();
     this.send(channel, {
       desktopVideoCapabilities: {
-        codecs: this.supportedCodecs,
         desktopOptimizationContract: contract,
         continuousFrames: contract === 2 && this.continuousReadiness.size === 2,
       },
     });
   }
-  private rejectCodec(codec: string, timedOut = false): void {
-    const family = desktopCodecFamily(codec);
+  private failDecode(timedOut = false): void {
     clearTimeout(this.decodeDeadline);
     this.decodeDeadline = undefined;
-    if (
-      family === wire.VideoCodec.AVC ||
-      family === wire.VideoCodec.VIDEO_CODEC_UNSPECIFIED
-    ) {
-      this.fail(timedOut ? "视频解码首帧超时" : "视频解码失败", timedOut);
-      return;
-    }
-    this.rejectedGeneration = this.generation;
-    this.rejectedCodecs.add(family);
-    this.supportedCodecs = this.supportedCodecs.filter(
-      (entry) => entry !== family,
-    );
-    if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
-    this.decoder = null;
-    this.videoChannel?.resetVideoGeneration();
-    for (const pending of this.pending.values()) pending.lease.release();
-    this.pending.clear();
-    this.reportCapabilities();
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
-    if (channel) this.send(channel, { requestRefresh: {} });
-    this.status("正在切换兼容的视频编码…");
+    this.fail(timedOut ? "视频解码首帧超时" : "视频解码失败", timedOut);
   }
   private observeCanvasFrame(): void {
     this.metrics.observeCanvasFrame(
@@ -521,7 +481,7 @@ export class DesktopSession {
           this.bindInput();
           if (this.input || !this.ticket.writeControl)
             this.status(
-              `${this.overlay.width} × ${this.overlay.height} · ${this.ticket.writeControl ? "可控制" : "只读连接"}`,
+              `${this.source.width} × ${this.source.height} · ${this.ticket.writeControl ? "可控制" : "只读连接"}`,
             );
         }
       }
@@ -644,8 +604,7 @@ export class DesktopSession {
     }
     if (message.body === "videoConfig" && message.videoConfig) {
       const video = wire.VideoConfig.create(message.videoConfig);
-      this.capabilitiesAccepted =
-        video.desktopOptimization || video.desktopOptimizationContract === 2;
+      this.capabilitiesAccepted = video.desktopOptimizationContract === 2;
       const sessionFeatures = integer(video.sessionCapabilities?.features ?? 0);
       this.agentDesktopAudio = (sessionFeatures & 2) !== 0;
       const customResolution = (sessionFeatures & 4) !== 0;
@@ -682,8 +641,7 @@ export class DesktopSession {
         integer(video.width, 1) > 16384 ||
         integer(video.height, 1) > 16384 ||
         video.width * video.height > 33554432 ||
-        desktopCodecFamily(video.codec) ===
-          wire.VideoCodec.VIDEO_CODEC_UNSPECIFIED
+        !/^avc1\.[0-9a-f]{6}$/i.test(video.codec)
       )
         throw new Error("Invalid video configuration");
       // A new configuration confirms that the Agent retired the old input
@@ -733,15 +691,8 @@ export class DesktopSession {
       this.displayedFrame = this.observedFrame = 0;
       this.frame = 0;
       this.displayedContentFrame = 0;
-      if (
-        this.overlay.width !== video.width ||
-        this.overlay.height !== video.height
-      ) {
-        this.overlay.width = video.width;
-        this.overlay.height = video.height;
-        // Resizing a canvas clears it, including any previously drawn cursor.
-        this.cursorController.resetDrawn();
-      }
+      this.source.width = video.width;
+      this.source.height = video.height;
       if (!this.hasDisplayedFrame) {
         this.canvas.width = video.width;
         this.canvas.height = video.height;
@@ -750,16 +701,13 @@ export class DesktopSession {
       this.canvas.dataset.sourceHeight = String(video.height);
       this.sizeDesktop();
       this.cursorController.updateLocal(this.stopped);
-      this.cursorController.draw();
       const configuration: VideoDecoderConfig = {
         codec: video.codec,
         codedWidth: video.width,
         codedHeight: video.height,
         optimizeForLatency: true,
       };
-      if (video.description.length)
-        configuration.description = new Uint8Array(video.description);
-      this.status("已收到视频配置，正在检查解码支持…");
+      this.status("已收到视频配置，等待检查解码支持…");
       let supportDeadline: ReturnType<typeof setTimeout> | undefined;
       const supported = await Promise.race([
         VideoDecoder.isConfigSupported(configuration).catch(() => ({
@@ -781,33 +729,28 @@ export class DesktopSession {
         return;
       if (!supported) {
         channel.receive.completeVideoGeneration(generationId);
-        this.rejectCodec(video.codec, true);
+        this.failDecode(true);
         return;
       }
       if (!supported.supported) {
         channel.receive.completeVideoGeneration(generationId);
-        this.rejectCodec(video.codec);
+        this.failDecode();
         return;
       }
       const generation = this.generation;
       this.decoder = new VideoDecoder({
         error: () => {
-          if (generation === this.generation) this.rejectCodec(video.codec);
+          if (generation === this.generation) this.failDecode();
         },
         output: (frame) => {
           const outputAt = performance.now();
           try {
-            if (
-              this.stopped ||
-              generation !== this.generation ||
-              generation === this.rejectedGeneration
-            )
-              return;
+            if (this.stopped || generation !== this.generation) return;
             const pending = this.pending.get(frame.timestamp);
             if (
               !pending ||
-              frame.displayWidth !== this.overlay.width ||
-              frame.displayHeight !== this.overlay.height ||
+              frame.displayWidth !== this.source.width ||
+              frame.displayHeight !== this.source.height ||
               !this.videoChannel?.finishFrame(frame.timestamp, pending.lease)
             )
               throw new Error("Unexpected decoded frame");
@@ -893,7 +836,7 @@ export class DesktopSession {
         this.decoder.configure(configuration);
       } catch {
         channel.receive.completeVideoGeneration(generationId);
-        this.rejectCodec(video.codec);
+        this.failDecode();
         return;
       }
       channel.receive.completeVideoGeneration(generationId);
@@ -902,14 +845,13 @@ export class DesktopSession {
     const image = message.videoFrame
       ? wire.VideoFrame.create(message.videoFrame)
       : null;
-    const rejected = generationId === this.rejectedGeneration;
     if (
       message.body !== "videoFrame" ||
       !image ||
       !videoGeneration ||
       (generationId !== this.generation &&
         !channel.receive.isRetiredGeneration(generationId, this.generation)) ||
-      (!retired && !rejected && !this.decoder) ||
+      (!retired && !this.decoder) ||
       integer(frameId, 1) <= videoGeneration.frame ||
       (image.repeated
         ? !videoGeneration.continuous ||
@@ -925,7 +867,7 @@ export class DesktopSession {
     videoGeneration.frame = frameId;
     if (!image.repeated) videoGeneration.content = frameId;
     videoGeneration.timestamp = integer(image.timestampMicroseconds);
-    if (retired || rejected) return;
+    if (retired) return;
     if (!this.decoder) throw new Error("Desktop decoder unavailable");
     const timestamp = integer(image.timestampMicroseconds);
     const decoder = this.decoder;
@@ -969,7 +911,7 @@ export class DesktopSession {
         } catch {
           this.pending.delete(timestamp);
           this.videoChannel?.finishFrame(timestamp, lease);
-          this.rejectCodec(this.codec);
+          this.failDecode();
           return;
         }
         if (!this.displayedFrame && this.decodeDeadline === undefined) {
@@ -981,7 +923,7 @@ export class DesktopSession {
               generation === this.generation &&
               !this.displayedFrame
             )
-              this.rejectCodec(this.codec, true);
+              this.failDecode(true);
           }, 4000);
         }
       },
@@ -990,7 +932,6 @@ export class DesktopSession {
       if (
         this.stopped ||
         channel.receive.isRetiredGeneration(generationId, generation) ||
-        generationId === this.rejectedGeneration ||
         generation !== this.generation
       )
         return;
@@ -1034,8 +975,8 @@ export class DesktopSession {
     // scale so each decoded pixel occupies one physical display pixel.
     const ratio = window.devicePixelRatio || 1;
     const viewport = stage.parentElement;
-    let width = this.overlay.width / ratio;
-    let height = this.overlay.height / ratio;
+    let width = this.source.width / ratio;
+    let height = this.source.height / ratio;
     if (this.scaleMode === "fit" && viewport && width && height) {
       if (!viewport.clientWidth || !viewport.clientHeight) return;
       const scale = Math.min(
@@ -1109,7 +1050,7 @@ export class DesktopSession {
       (event) => {
         this.send(channel, { generation, inputEvent: event });
       },
-      { width: this.overlay.width, height: this.overlay.height },
+      this.source,
       () => channel.socket.bufferedAmount > 2048,
     );
   }
@@ -1122,7 +1063,7 @@ export class DesktopSession {
     );
   }
   private fail(message: string, retryable = false): void {
-    if (this.stopped || this.stopping) return;
+    if (this.stopped) return;
     console.warn("Desktop session ended", {
       session: this.ticket.id,
       reason: message,
@@ -1154,8 +1095,7 @@ export class DesktopSession {
     this.ended(hadFrame, retryable);
   }
   stop(): void {
-    if (this.stopped || this.stopping) return;
-    this.stopping = true;
+    if (this.stopped) return;
     this.stopped = true;
     this.audio.stop();
     this.cancelDecoderProbe?.();

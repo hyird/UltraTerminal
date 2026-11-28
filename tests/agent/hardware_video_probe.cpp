@@ -19,7 +19,6 @@
 #include <wels/codec_api.h>
 #include <wrl/client.h>
 
-#include "features/desktop/codecs.protocol.h"
 #include "features/desktop/video.transport.h"
 #include "features/desktop/video_color.protocol.h"
 #include "platform/windows/media_encoder.transport.h"
@@ -105,7 +104,6 @@ AdapterReport encodeFrames() {
             }
             if (frame == 40 || frame == 80) {
                 encoder.setRate(frame == 40 ? 30 : 60, frame == 40 ? 2000000 : 4000000);
-                encoder.setDetail(frame == 40);
             }
             const auto started = std::chrono::steady_clock::now();
             const bool key = frame % 30 == 0;
@@ -115,7 +113,7 @@ AdapterReport encodeFrames() {
             }
             unsigned char* planes[3]{};
             SBufferInfo decoded{};
-            const auto result = raw->DecodeFrameNoDelay(encoded->annexB.data(), static_cast<int>(encoded->annexB.size()), planes, &decoded);
+            const auto result = raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(encoded->annexB.data()), static_cast<int>(encoded->annexB.size()), planes, &decoded);
             if (result != dsErrorFree || decoded.iBufferStatus != 1 || decoded.UsrData.sSystemBuffer.iWidth != 1280 ||
                 decoded.UsrData.sSystemBuffer.iHeight != 720 || encoded->timestampMicroseconds != frame * 16667ULL || (key && !encoded->keyFrame)) {
                 throw std::runtime_error("Hardware output geometry, keyframe or timestamp invalid");
@@ -216,7 +214,7 @@ int main() {
     std::ostringstream out;
     out << "{\"media_started\":" << (runtime.started ? "true" : "false") << ",\"startup_hresult\":" << static_cast<std::uint32_t>(runtime.status);
     if (runtime.started) {
-        out << ",\"h264\":" << inspect(runtime, MFVideoFormat_H264) << ",\"h265\":" << inspect(runtime, MFVideoFormat_HEVC);
+        out << ",\"h264\":" << inspect(runtime, MFVideoFormat_H264);
     }
     const auto adapter = encodeFrames();
     out << ",\"adapter\":{\"decoded\":" << (adapter.decoded ? "true" : "false") << ",\"frames_verified\":" << adapter.framesVerified;
@@ -231,29 +229,7 @@ int main() {
     if (adapter.hasHresult) {
         out << ",\"hresult\":" << adapter.hresult;
     }
-    out << "},\"optional_codecs\":[";
-    bool firstOptional = true;
-    for (const auto preferred : {ultraterimal::wire::HEVC, ultraterimal::wire::AV1}) {
-        using namespace ultraterimal;
-        std::vector<std::uint8_t> pixels(1280 * 720 * 4, 90);
-        agent::VideoEncoder encoder({1280, 720, 8000000, 60, false, {wire::AVC, preferred}});
-        const auto started = std::chrono::steady_clock::now();
-        const auto frame = encoder.encode(pixels, 1280 * 4, 1, true);
-        const auto selected = frame && frame->codec.starts_with("hev1.") ? wire::HEVC : frame && frame->codec.starts_with("av01.") ? wire::AV1
-                                                                                                                                   : wire::AVC;
-        const auto valid = frame && agent::verifyVideoBaseline(selected, frame->annexB, 1280, 720);
-        if (!firstOptional) {
-            out << ',';
-        }
-        firstOptional = false;
-        out << "{\"requested\":" << jsonQuote(wire::VideoCodec_Name(preferred)) << ",\"codec\":" << jsonQuote(frame ? frame->codec : "failed")
-            << ",\"hardware\":" << (encoder.hardware() ? "true" : "false") << ",\"decoded\":" << (valid ? "true" : "false")
-            << ",\"first_frame_ms\":" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() << '}';
-        if (!valid) {
-            throw std::runtime_error("Optional hardware codec or fallback is not independently decodable");
-        }
-    }
-    out << "],\"agent_hardware_path_implemented\":true}";
+    out << "},\"agent_hardware_path_implemented\":true}";
     std::cout << out.str() << '\n';
     return adapter.decoded ? 0 : 1;
 }

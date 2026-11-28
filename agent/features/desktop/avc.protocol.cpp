@@ -1,5 +1,7 @@
 #include "avc.protocol.h"
 
+#include <wels/codec_api.h>
+
 #include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::agent {
@@ -66,5 +68,33 @@ std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::spa
         return std::unexpected(VideoEncodeError::kCodecFailure);
     }
     return description;
+}
+
+bool verifyAvcBaseline(std::string_view bytes, std::uint32_t width, std::uint32_t height) {
+    if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes - 1024 || !width || !height) {
+        return false;
+    }
+    ISVCDecoder* raw = nullptr;
+    if (WelsCreateDecoder(&raw) != 0 || !raw) {
+        return false;
+    }
+    struct DecoderOwner {
+        ISVCDecoder* decoder;
+        ~DecoderOwner() {
+            decoder->Uninitialize();
+            WelsDestroyDecoder(decoder);
+        }
+    } owner{raw};
+    SDecodingParam config{};
+    config.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+    config.eEcActiveIdc = ERROR_CON_DISABLE;
+    if (raw->Initialize(&config) != 0) {
+        return false;
+    }
+    unsigned char* planes[3]{};
+    SBufferInfo info{};
+    const auto status = raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()), planes, &info);
+    return status == dsErrorFree && info.iBufferStatus == 1 && info.UsrData.sSystemBuffer.iWidth == static_cast<int>(width) &&
+           info.UsrData.sSystemBuffer.iHeight == static_cast<int>(height);
 }
 } // namespace ultraterimal::agent

@@ -18,6 +18,7 @@ class DeviceTransport {
     DeviceTransport& operator=(const DeviceTransport&) = delete;
     asio::awaitable<void> connect(std::string credential);
     asio::awaitable<void> send(std::string bytes);
+    asio::awaitable<void> sendFramed(std::string framedBytes);
     asio::awaitable<std::string> receive();
     asio::awaitable<void> close();
     void cancel();

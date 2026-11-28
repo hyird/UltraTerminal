@@ -19,7 +19,6 @@
 
 #include "audio.runtime.h"
 #include "features/connection/deadline.runtime.h"
-#include "input_freshness.runtime.h"
 #include "optimization.runtime.h"
 #include "pipeline.runtime.h"
 #include "platform/windows/desktop.transport.h"
@@ -57,7 +56,7 @@ class DesktopWorker {
           serverContinuousFrames_(start.desktop_start().continuous_frames()) {
         // Both IPC video validators begin with allow0. Start carries Server
         // permission only; it is not a Browser request and cannot activate v2.
-        if (!incoming_.accept(start)) {
+        if (!incoming_.acceptValidated(start)) {
             throw DesktopFailure(wire::DesktopFault::PROTOCOL_REJECTED, "Desktop startup binding rejected");
         }
         // The constructor's immutable Server support enables the first Config2
@@ -116,12 +115,12 @@ class DesktopWorker {
                 pipeline_.clear();
             }
         }
-        auto bytes = protocol::encodeMessage(message);
+        auto bytes = protocol::encodeMessageValidated(message);
         if (!bytes) {
             throw std::runtime_error("Cannot encode desktop IPC message");
         }
         auto sample = pipelineEnabled_ ? DesktopPipelineBuffer::sample(message, wire::DesktopPipelineSample::DESKTOP_WORKER) : std::nullopt;
-        if (sample && flow && !sample->batch_id()) {
+        if (sample && flow) {
             *sample->mutable_flow_sample() = std::move(*flow);
         }
         const auto started = DesktopPipelineBuffer::Clock::now();
@@ -167,15 +166,14 @@ class DesktopWorker {
                     wire::Envelope probe;
                     probe.set_channel_id("input");
                     probe.mutable_desktop_probe()->set_nonce(++probeNonce_);
-                    probe.mutable_desktop_probe()->set_reset_input(std::exchange(resetInputProbe_, false));
+                    probe.mutable_desktop_probe()->set_reset_input(false);
                     probe.mutable_desktop_probe()->set_accepted_response_nonce(lastAcceptedResponseNonce_);
                     const auto sentAt = std::chrono::steady_clock::now();
                     outstandingProbes_.push_back({probeNonce_, sentAt});
-                    inputFreshness_.issued(probeNonce_, sentAt);
                     if (outstandingProbes_.size() > 32) {
                         outstandingProbes_.pop_front();
                     }
-                    nextProbe_ = sentAt + (inputFreshnessEnabled_ ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000));
+                    nextProbe_ = sentAt + std::chrono::milliseconds(2000);
                     co_await send(std::move(probe));
                 }
                 if (resize_) {
@@ -236,13 +234,6 @@ class DesktopWorker {
                         continue;
                     }
                     inputGeneration_ = update->generation;
-                    inputFreshnessEnabled_ = update->configuration->session_version() == protocol::kDesktopSessionVersion && (update->configuration->session_features() & protocol::kDesktopInputFreshness);
-                    if (inputFreshnessEnabled_) {
-                        inputFreshness_.reset();
-                        inputFreshnessBlocked_ = true;
-                        resetInputProbe_ = true;
-                        nextProbe_ = std::chrono::steady_clock::now();
-                    }
                     rebindRequested_ = false;
                 }
                 stage = "video_ipc_write";
@@ -314,7 +305,7 @@ class DesktopWorker {
                 auto bytes = co_await pipe_.receive();
                 stage = "input_validation";
                 auto message = protocol::decodeMessage(bytes);
-                if (!message || !incoming_.accept(*message)) {
+                if (!message || !incoming_.acceptValidated(*message)) {
                     throw std::runtime_error("Desktop command violates IPC contract");
                 }
                 if (message->has_session_close() || message->has_session_error()) {
@@ -367,21 +358,6 @@ class DesktopWorker {
                     }
                     if (message->generation() != inputGeneration_) {
                         throw std::runtime_error("Desktop input belongs to an unknown generation");
-                    }
-                    if (inputFreshnessEnabled_ && message->input_event().kind() != wire::InputEvent::RELEASE_ALL) {
-                        if (!inputFreshness_.accepts(message->input_event().freshness_nonce(), std::chrono::steady_clock::now())) {
-                            if (!inputFreshnessBlocked_) {
-                                stage = "input_release";
-                                input_->releaseAll();
-                                inputFreshness_.reset();
-                                inputFreshnessBlocked_ = true;
-                                resetInputProbe_ = true;
-                                nextProbe_ = std::chrono::steady_clock::now();
-                                video_.wake();
-                            }
-                            continue;
-                        }
-                        inputFreshnessBlocked_ = false;
                     }
                     if (message->input_event().kind() == wire::InputEvent::SECURE_ATTENTION) {
                         stage = "input_release";
@@ -568,8 +544,6 @@ class DesktopWorker {
     DesktopOptimizationGate optimization_;
     const bool serverContinuousFrames_;
     bool pipelineEnabled_ = false;
-    DesktopInputFreshness inputFreshness_;
-    bool inputFreshnessEnabled_ = false, inputFreshnessBlocked_ = false, resetInputProbe_ = false;
     std::uint32_t inputApplyMaximum_ = 0, appliedInputs_ = 0;
     DesktopPipelineBuffer pipeline_;
     bool rebindRequested_ = false;

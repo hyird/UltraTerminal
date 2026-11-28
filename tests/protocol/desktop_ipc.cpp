@@ -93,7 +93,6 @@ int main() {
         audioConfig.mutable_audio_config()->set_codec("opus");
         audioConfig.mutable_audio_config()->set_sample_rate(48000);
         audioConfig.mutable_audio_config()->set_channels(2);
-        audioConfig.mutable_audio_config()->set_frame_duration_microseconds(20000);
         require(desktop.accept(audioConfig).has_value());
         auto audioFrame = message(5, "input");
         audioFrame.mutable_audio_frame()->set_data("opus");

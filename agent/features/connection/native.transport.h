@@ -22,6 +22,7 @@ class NativeTransport {
     NativeTransport& operator=(const NativeTransport&) = delete;
     asio::awaitable<void> connect();
     asio::awaitable<void> send(std::string bytes);
+    asio::awaitable<void> sendFramed(std::string framedBytes);
     asio::awaitable<std::string> receive();
     // The owner must finish application reads/writes before orderly shutdown.
     asio::awaitable<void> close();

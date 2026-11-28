@@ -34,8 +34,6 @@ export type SessionEntry =
       ended?: boolean;
     };
 
-export type DesktopEntry = SessionEntry;
-
 interface DesktopState {
   entries: SessionEntry[];
   active: string;

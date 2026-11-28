@@ -10,8 +10,13 @@
 namespace ultraterimal::agent {
 class ScopedDpiContext {
   public:
-    ScopedDpiContext() noexcept
-        : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
+    ScopedDpiContext() noexcept {
+        if (AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+            alreadyAware_ = true;
+            return;
+        }
+        previous_ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     ~ScopedDpiContext() {
         if (previous_) {
             SetThreadDpiAwarenessContext(previous_);
@@ -20,13 +25,15 @@ class ScopedDpiContext {
     ScopedDpiContext(const ScopedDpiContext&) = delete;
     ScopedDpiContext& operator=(const ScopedDpiContext&) = delete;
     ScopedDpiContext(ScopedDpiContext&& other) noexcept
-        : previous_(std::exchange(other.previous_, nullptr)) {}
+        : previous_(std::exchange(other.previous_, nullptr)),
+          alreadyAware_(std::exchange(other.alreadyAware_, false)) {}
     ScopedDpiContext& operator=(ScopedDpiContext&&) = delete;
 
-    [[nodiscard]] bool valid() const noexcept { return previous_ != nullptr; }
+    [[nodiscard]] bool valid() const noexcept { return alreadyAware_ || previous_ != nullptr; }
 
   private:
-    DPI_AWARENESS_CONTEXT previous_;
+    DPI_AWARENESS_CONTEXT previous_ = nullptr;
+    bool alreadyAware_ = false;
 };
 
 [[nodiscard]] inline std::optional<std::wstring> tryUtf8ToWide(std::string_view utf8) {

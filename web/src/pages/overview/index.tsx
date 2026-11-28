@@ -1,13 +1,46 @@
+import { useMemo } from "react";
 import { LoadingSkeleton } from "../../components/loading";
-import { Button, Chip } from "@heroui/react";
+import { Button, Card, Chip } from "@heroui/react";
 import { DataGrid, type DataGridColumn } from "@heroui-pro/react";
-import { KPI } from "@heroui-pro/react/kpi";
 import { useNavigate } from "react-router";
 import { useApprovals, useDevices } from "../../store/devices";
 import type { Device } from "../devices/device.types";
 import { useDesktops } from "../../store/desktops";
 import { Notice } from "../../components/form";
 import { Empty, pageLayout } from "../../layout/page";
+
+const columns: DataGridColumn<Device>[] = [
+  {
+    id: "name",
+    header: "设备",
+    isRowHeader: true,
+    minWidth: 220,
+    cell: (d) => <span className="font-medium">{d.name}</span>,
+  },
+  {
+    id: "status",
+    header: "状态",
+    cell: (d) => (
+      <Chip color={d.online ? "success" : "default"} variant="soft">
+        {d.online ? "在线" : "离线"}
+      </Chip>
+    ),
+  },
+  {
+    id: "policy",
+    header: "连接策略",
+    cell: (d) =>
+      ({ direct: "直接连接", telegram: "Telegram 验证", totp: "动态码验证" })[
+        d.verificationMethod
+      ],
+  },
+  {
+    id: "permission",
+    header: "访问权限",
+    cell: (d) => (d.desktop && d.writeControl ? "允许连接" : "设备管理"),
+  },
+];
+
 export function OverviewPage() {
   const { devices, loading, error } = useDevices();
   const approvals = useApprovals();
@@ -25,37 +58,7 @@ export function OverviewPage() {
     { label: "当前会话", value: entries.length },
     { label: "连接申请", value: activeApprovals },
   ];
-  const columns: DataGridColumn<Device>[] = [
-    {
-      id: "name",
-      header: "设备",
-      isRowHeader: true,
-      minWidth: 220,
-      cell: (d) => <span className="font-medium">{d.name}</span>,
-    },
-    {
-      id: "status",
-      header: "状态",
-      cell: (d) => (
-        <Chip color={d.online ? "success" : "default"} variant="soft">
-          {d.online ? "在线" : "离线"}
-        </Chip>
-      ),
-    },
-    {
-      id: "policy",
-      header: "连接策略",
-      cell: (d) =>
-        ({ direct: "直接连接", telegram: "Telegram 验证", totp: "动态码验证" })[
-          d.verificationMethod
-        ],
-    },
-    {
-      id: "permission",
-      header: "访问权限",
-      cell: (d) => (d.desktop && d.writeControl ? "允许连接" : "设备管理"),
-    },
-  ];
+  const previewDevices = useMemo(() => devices.slice(0, 6), [devices]);
   return (
     <section aria-label="概览" className={pageLayout}>
       <div className="flex items-center justify-between">
@@ -69,18 +72,12 @@ export function OverviewPage() {
         <>
           <div className="grid grid-cols-1 gap-3 @min-[24rem]:grid-cols-2 @min-[44rem]:grid-cols-4">
             {stats.map((stat) => (
-              <KPI key={stat.label}>
-                <KPI.Header>
-                  <KPI.Title>{stat.label}</KPI.Title>
-                </KPI.Header>
-                <KPI.Content>
-                  <KPI.Value
-                    maximumFractionDigits={0}
-                    style="decimal"
-                    value={stat.value}
-                  />
-                </KPI.Content>
-              </KPI>
+              <Card key={stat.label} className="p-4">
+                <span className="text-muted text-xs">{stat.label}</span>
+                <span className="mt-1 text-2xl font-semibold tabular-nums">
+                  {stat.value}
+                </span>
+              </Card>
             ))}
           </div>
           <div className="mt-2 flex items-center justify-between">
@@ -96,7 +93,7 @@ export function OverviewPage() {
             <DataGrid
               aria-label="设备一览"
               columns={columns}
-              data={devices.slice(0, 6)}
+              data={previewDevices}
               getRowId={(d) => d.id}
               contentClassName="min-w-[640px]"
             />

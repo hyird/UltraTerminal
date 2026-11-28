@@ -18,6 +18,9 @@ std::expected<void, DesktopMessageError> DesktopPipeValidator::accept(const wire
     if (!validateMessage(message)) {
         return std::unexpected(DesktopMessageError::kMalformed);
     }
+    return acceptValidated(message);
+}
+std::expected<void, DesktopMessageError> DesktopPipeValidator::acceptValidated(const wire::Envelope& message) {
     if (message.session_id() != binding_.sessionId) {
         return std::unexpected(DesktopMessageError::kBinding);
     }

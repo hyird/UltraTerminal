@@ -20,6 +20,7 @@ class QuicTransport {
     // and protocol failures throw and must never trigger a silent downgrade.
     asio::awaitable<bool> connect();
     asio::awaitable<void> send(std::string bytes);
+    asio::awaitable<void> sendFramed(std::string framedBytes);
     asio::awaitable<std::string> receive();
     // Orderly shutdown after application I/O ends; bounded to two seconds.
     asio::awaitable<void> close();

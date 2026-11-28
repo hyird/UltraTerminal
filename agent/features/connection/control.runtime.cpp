@@ -48,12 +48,9 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     reported->set_file_transfer(true);
     reported->set_terminal(true);
     reported->set_exec_command(true);
-    reported->set_ssh(true);
     reported->set_agent_update(canManageSystemPower());
     reported->set_system_restart(canManageSystemPower());
     reported->set_boot_time_unix_seconds(systemBootTimeUnixSeconds());
-    reported->set_conpty(capabilities.conpty);
-    reported->set_display_count(capabilities.attachedDisplays);
 #ifdef _WIN32
     reported->set_windows_login_settings(true);
     const auto selected = currentDesktopSession();
@@ -61,15 +58,14 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
                                   (!capabilities.processSession || capabilities.attachedDisplays);
     reported->set_capture_available(desktopAvailable);
     reported->set_desktop_automation(desktopAvailable);
-    reported->set_h264_software(desktopAvailable);
     reported->set_desktop_audio(desktopAvailable);
     reported->set_desktop_input_contract(2);
 #else
+    (void)capabilities;
     (void)desktop;
     reported->set_windows_login_settings(false);
     reported->set_capture_available(false);
     reported->set_desktop_automation(false);
-    reported->set_h264_software(false);
 #endif
     return hello;
 }

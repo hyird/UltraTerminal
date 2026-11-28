@@ -45,8 +45,14 @@ bool validIdentifier(std::string_view value) noexcept;
 bool validHexToken64(std::string_view value) noexcept;
 std::expected<void, MessageError> validateMessage(const wire::Envelope& message);
 std::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input);
+struct RelayEnvelope {
+    wire::Envelope message;
+    std::size_t omittedPayloadBytes = 0;
+};
 std::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes);
+std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_view bytes);
 std::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message);
 std::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message);
+std::expected<std::string, MessageError> encodeFramedMessageValidated(const wire::Envelope& message, std::size_t maximum = kMaximumMessageBytes);
 bool purposeMatches(wire::SessionKind kind, wire::ChannelPurpose purpose) noexcept;
 } // namespace ultraterimal::protocol

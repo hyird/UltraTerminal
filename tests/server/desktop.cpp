@@ -121,7 +121,6 @@ wire::DesktopStageTiming workerStages() {
     timing.set_source_age_microseconds(2);
     timing.set_pacing_credit_wait_microseconds(3);
     timing.set_gpu_sync_wait_microseconds(4);
-    timing.set_readback_ready_microseconds(5);
     timing.set_prepare_cpu_microseconds(6);
     timing.set_video_encode_microseconds(0);
     return timing;
@@ -199,13 +198,11 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
             auto* ipc = report.mutable_desktop_pipeline_report()->add_samples();
             ipc->set_generation(1);
             ipc->set_frame_id(2);
-            ipc->set_batch_id(0);
             ipc->set_source(wire::DesktopPipelineSample::DESKTOP_WORKER);
             ipc->set_ipc_write_microseconds(0);
             auto* native = report.mutable_desktop_pipeline_report()->add_samples();
             native->set_generation(1);
             native->set_frame_id(2);
-            native->set_batch_id(0);
             native->set_source(wire::DesktopPipelineSample::AGENT_RELAY);
             native->set_send_queue_wait_microseconds(0);
             native->set_native_write_microseconds(0);
@@ -909,7 +906,6 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         audioConfig.mutable_audio_config()->set_codec("opus");
         audioConfig.mutable_audio_config()->set_sample_rate(48000);
         audioConfig.mutable_audio_config()->set_channels(2);
-        audioConfig.mutable_audio_config()->set_frame_duration_microseconds(20000);
         require(co_await session.forward(endpoints[1], audioConfig));
         auto deliveredConfig = co_await endpoints[0]->receive({});
         require(deliveredConfig && deliveredConfig->bytes() == *protocol::encodeMessage(audioConfig));

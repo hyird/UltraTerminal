@@ -6,7 +6,8 @@
 #include <set>
 #include <stdexcept>
 #include <streaming.h>
-#include <task_scope.h>
+
+#include "common/task_scope.h"
 
 namespace ultraterimal::server {
 namespace {
@@ -84,11 +85,11 @@ StatusDeviceItem deviceModel(const DeviceInfo& device, const DeviceOnlineState& 
 }
 template <typename T>
 ruvia::task<void> send(ruvia::context& context, const T& event) {
-    const auto bytes = ruvia::to_json(event);
+    auto bytes = ruvia::to_json(event);
     if (bytes.size() > 1024 * 1024) {
         throw std::runtime_error("Device snapshot exceeds limit");
     }
-    co_await context.websocket().text(std::string_view(bytes));
+    co_await context.websocket().text(std::move(bytes));
 }
 ruvia::task<void> sendAccount(ruvia::context& context, const UserIdentity& user) {
     auto& runtime = context.worker_state<ServerRuntime>();
@@ -204,13 +205,11 @@ ruvia::task<void> StatusController::events(ruvia::context& context) {
         co_await context.websocket().close({.code_ = ruvia::websocket_close_code(1008), .reason_ = "Status subscription limit"});
         co_return;
     }
-    {
-        const auto scopeWorker = context.worker();
-        ruvia::task_scope scope(scopeWorker);
-        bool scopeJoined = false;
-        std::exception_ptr scopeFailure;
-        bool awaitingPong = false;
-        try {
+    const auto scopeWorker = context.worker();
+    bool awaitingPong = false;
+    co_await runTaskScope(
+        scopeWorker,
+        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
             scope.spawn(writeStatus(context, *subscription, scope, awaitingPong));
             scope.spawn(watchStatus(context, *subscription, scope, awaitingPong));
             try {
@@ -224,28 +223,10 @@ ruvia::task<void> StatusController::events(ruvia::context& context) {
             }
             subscription->close();
             context.websocket().abort();
-            scope.request_stop();
-            scopeJoined = true;
-            co_await scope.join();
-
-        } catch (...) {
-            scopeFailure = std::current_exception();
+        },
+        [&] {
             subscription->close();
             context.websocket().abort();
-        }
-        if (!scopeJoined) {
-            scope.request_stop();
-            try {
-                co_await scope.join();
-            } catch (...) {
-                if (!scopeFailure) {
-                    scopeFailure = std::current_exception();
-                }
-            }
-        }
-        if (scopeFailure) {
-            std::rethrow_exception(scopeFailure);
-        }
-    }
+        });
 }
 } // namespace ultraterimal::server

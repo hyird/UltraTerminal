@@ -306,7 +306,6 @@ void verifyAudio() {
     config.mutable_audio_config()->set_codec("opus");
     config.mutable_audio_config()->set_sample_rate(48000);
     config.mutable_audio_config()->set_channels(2);
-    config.mutable_audio_config()->set_frame_duration_microseconds(20000);
     require(agent.accept(config).has_value());
     config.set_sequence(3);
     require(rejected(viewer.accept(config), DesktopMessageError::kDirection));
@@ -325,7 +324,6 @@ void verifyAudio() {
     badConfig.mutable_audio_config()->set_codec("aac");
     badConfig.mutable_audio_config()->set_sample_rate(48000);
     badConfig.mutable_audio_config()->set_channels(2);
-    badConfig.mutable_audio_config()->set_frame_duration_microseconds(20000);
     require(rejected(agent.accept(badConfig), DesktopMessageError::kMalformed));
 
     auto audioFrame = envelope(4, "input");

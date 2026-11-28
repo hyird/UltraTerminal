@@ -29,7 +29,6 @@ struct CreatedApiToken {
 
 struct AuthenticatedToken {
     std::string id;
-    std::string name;
     UserIdentity user;
     std::vector<std::string> scopes;
     std::vector<std::string> deviceIds;

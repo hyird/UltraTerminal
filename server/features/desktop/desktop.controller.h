@@ -17,7 +17,11 @@ class DesktopController final {
   private:
     static ruvia::websocket_route_config socketOptions() {
         // The video channel can be idle independently of the input probes.
-        return {.lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::seconds(15), .pong_timeout_ = std::chrono::seconds(15)}}};
+        // Disable permessage-deflate: video/audio frames are already compressed.
+        return {
+            .lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::seconds(15), .pong_timeout_ = std::chrono::seconds(15)}},
+            .deflate_ = {.enabled_ = false},
+        };
     }
     ruvia::task<void> control(ruvia::context& context);
     ruvia::task<void> video(ruvia::context& context);

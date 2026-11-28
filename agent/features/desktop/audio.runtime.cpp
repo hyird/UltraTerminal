@@ -56,7 +56,6 @@ wire::AudioConfig makeAudioConfig(bool available) {
         config.set_codec("opus");
         config.set_sample_rate(kAudioSampleRate);
         config.set_channels(kAudioChannels);
-        config.set_frame_duration_microseconds(kAudioFrameDurationMicroseconds);
     }
     return config;
 }
@@ -288,7 +287,7 @@ struct DesktopAudioRuntime::State {
                         continue;
                     }
                     wire::AudioFrame frame;
-                    frame.set_data(encoded->data(), encoded->size());
+                    frame.set_data(std::move(*encoded));
                     frame.set_timestamp_microseconds(nextTimestamp(alignWallClock));
                     publishFrame(std::move(frame));
                 }

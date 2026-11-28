@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -126,77 +125,101 @@ std::uint64_t queryQpcTicks() noexcept {
 
 class SharedMemoryPublisher {
   public:
-    SharedMemoryPublisher() = default;
+    explicit SharedMemoryPublisher(bool headerOnly = false) noexcept : headerOnly_(headerOnly) {
+        slotPendingDirty_.fill(DirtyBand{0u, 0u, 0u, true});
+    }
     ~SharedMemoryPublisher() { close(); }
     SharedMemoryPublisher(const SharedMemoryPublisher&) = delete;
     SharedMemoryPublisher& operator=(const SharedMemoryPublisher&) = delete;
 
     void ensureOpen() noexcept {
-        if (region_) {
+        if (header_) {
             return;
         }
         mapping_ = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kShmName);
         if (!mapping_) {
             return;
         }
-        region_ = static_cast<SharedRegion*>(MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedRegion)));
-        if (!region_) {
+        const std::size_t viewBytes = headerOnly_ ? sizeof(SharedHeader) : sizeof(SharedRegion);
+        auto* view = MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, viewBytes);
+        if (!view) {
             CloseHandle(mapping_);
             mapping_ = nullptr;
             return;
         }
-        event_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kEventName);
-        if (region_->header.magic.load(std::memory_order_acquire) != kShmMagic ||
-            region_->header.version.load(std::memory_order_acquire) != kShmVersion) {
+        header_ = static_cast<SharedHeader*>(view);
+        if (!headerOnly_) {
+            region_ = static_cast<SharedRegion*>(view);
+            event_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kEventName);
+        } else {
+            modeRequestEvent_ = OpenEventW(SYNCHRONIZE, FALSE, kModeRequestEventName);
+            modeAckEvent_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kModeAckEventName);
+        }
+        if (header_->magic.load(std::memory_order_acquire) != kShmMagic ||
+            header_->version.load(std::memory_order_acquire) != kShmVersion) {
             close();
         }
     }
 
+    HANDLE modeRequestEvent() noexcept {
+        ensureOpen();
+        return modeRequestEvent_;
+    }
+
     bool needsInitialFrame() noexcept {
         ensureOpen();
-        return region_ && region_->header.frameSeq.load(std::memory_order_acquire) == 0;
+        return header_ && header_->frameSeq.load(std::memory_order_acquire) == 0;
     }
 
     bool hasPublishedFrame() const noexcept {
-        return region_ && region_->header.frameSeq.load(std::memory_order_relaxed) != 0;
+        return header_ && header_->frameSeq.load(std::memory_order_relaxed) != 0;
     }
 
     bool pollCustomModeRequest(UINT& outWidth, UINT& outHeight, std::uint32_t& outSeq) noexcept {
         ensureOpen();
-        if (!region_) {
+        if (!header_) {
             return false;
         }
-        const auto reqSeq = region_->header.requestedModeSeq.load(std::memory_order_acquire);
-        const auto appSeq = region_->header.appliedModeSeq.load(std::memory_order_relaxed);
+        const auto reqSeq = header_->requestedModeSeq.load(std::memory_order_acquire);
+        const auto appSeq = header_->appliedModeSeq.load(std::memory_order_relaxed);
         if (reqSeq == 0 || reqSeq == appSeq) {
             return false;
         }
-        outWidth = region_->header.requestedWidth.load(std::memory_order_relaxed);
-        outHeight = region_->header.requestedHeight.load(std::memory_order_relaxed);
+        outWidth = header_->requestedWidth.load(std::memory_order_relaxed);
+        outHeight = header_->requestedHeight.load(std::memory_order_relaxed);
         outSeq = reqSeq;
         return true;
     }
 
     void acknowledgeCustomMode(std::uint32_t seq) noexcept {
-        if (region_) {
-            region_->header.appliedModeSeq.store(seq, std::memory_order_release);
+        if (header_) {
+            header_->appliedModeSeq.store(seq, std::memory_order_release);
+        }
+        if (!modeAckEvent_) {
+            modeAckEvent_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kModeAckEventName);
+        }
+        if (modeAckEvent_) {
+            SetEvent(modeAckEvent_);
         }
     }
 
     void markActive(bool active, bool inSysMem) noexcept {
         ensureOpen();
-        if (!region_) {
+        if (!header_) {
             return;
         }
-        region_->header.inSystemMemory.store(inSysMem ? 1u : 0u, std::memory_order_relaxed);
-        region_->header.heartbeatQpc.store(queryQpcTicks(), std::memory_order_relaxed);
-        region_->header.driverActive.store(active ? 1u : 0u, std::memory_order_release);
+        header_->inSystemMemory.store(inSysMem ? 1u : 0u, std::memory_order_relaxed);
+        header_->heartbeatQpc.store(queryQpcTicks(), std::memory_order_relaxed);
+        header_->driverActive.store(active ? 1u : 0u, std::memory_order_release);
     }
 
     void close() noexcept {
-        if (region_) {
-            region_->header.driverActive.store(0u, std::memory_order_release);
-            UnmapViewOfFile(region_);
+        if (header_) {
+            if (!headerOnly_) {
+                header_->driverActive.store(0u, std::memory_order_release);
+            }
+            UnmapViewOfFile(header_);
+            header_ = nullptr;
             region_ = nullptr;
         }
         if (mapping_) {
@@ -207,42 +230,79 @@ class SharedMemoryPublisher {
             CloseHandle(event_);
             event_ = nullptr;
         }
+        if (modeRequestEvent_) {
+            CloseHandle(modeRequestEvent_);
+            modeRequestEvent_ = nullptr;
+        }
+        if (modeAckEvent_) {
+            CloseHandle(modeAckEvent_);
+            modeAckEvent_ = nullptr;
+        }
+        slotPendingDirty_.fill(DirtyBand{0u, 0u, 0u, true});
+        lastWidth_ = 0;
+        lastHeight_ = 0;
+        lastFormat_ = DXGI_FORMAT_UNKNOWN;
     }
 
-    void publish(const void* src, UINT width, UINT height, UINT pitch, DXGI_FORMAT format,
-                 bool inSysMem, std::uint32_t acquireUs, std::uint32_t externalCopyUs,
-                 const DirtyBand& dirty) noexcept {
+    bool publish(const void* src, UINT width, UINT height, UINT pitch, DXGI_FORMAT format,
+                 bool inSysMem, const DirtyBand& dirty) noexcept {
         ensureOpen();
-        if (!region_ || !src || !width || !height || width > kMaxWidth || height > kMaxHeight) {
-            return;
-        }
-        if (format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-            return;
+        if (!region_ || !src || !width || !height || width > kMaxWidth || height > kMaxHeight ||
+            format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            return false;
         }
         const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u;
         const std::size_t totalBytes = rowBytes * height;
         if (totalBytes > kMaxFrameBytes || pitch < rowBytes) {
-            return;
+            return false;
+        }
+        if (lastWidth_ != width || lastHeight_ != height || lastFormat_ != format || dirty.fullFrame) {
+            for (auto& band : slotPendingDirty_) {
+                band = {0u, height, static_cast<std::uint64_t>(width) * height, true};
+            }
+            lastWidth_ = width;
+            lastHeight_ = height;
+            lastFormat_ = format;
+        } else {
+            const std::uint32_t dBegin = std::min(dirty.rowBegin, height);
+            const std::uint32_t dEnd = std::min(dirty.rowEnd, height);
+            for (auto& band : slotPendingDirty_) {
+                if (band.fullFrame) {
+                    continue;
+                }
+                if (band.rowBegin >= band.rowEnd) {
+                    band.rowBegin = dBegin;
+                    band.rowEnd = dEnd;
+                } else {
+                    band.rowBegin = std::min(band.rowBegin, dBegin);
+                    band.rowEnd = std::max(band.rowEnd, dEnd);
+                }
+            }
         }
         const std::uint32_t currentSlot = region_->header.activeSlot.load(std::memory_order_relaxed) % kSlotCount;
         const std::uint32_t nextSlot = (currentSlot + 1u) % kSlotCount;
+        const DirtyBand copyBand = slotPendingDirty_[nextSlot];
+        slotPendingDirty_[nextSlot] = {height, 0u, 0u, false};
+        const std::uint32_t copyBegin = copyBand.fullFrame ? 0u : std::min(copyBand.rowBegin, height);
+        const std::uint32_t copyEnd = copyBand.fullFrame ? height : std::min(copyBand.rowEnd, height);
+
         auto& slot = region_->header.slots[nextSlot];
         slot.writeSeq.fetch_add(1u, std::memory_order_acq_rel);
         std::atomic_thread_fence(std::memory_order_release);
 
         auto* dst = region_->pixels[nextSlot];
-        const auto copyStart = std::chrono::steady_clock::now();
-        if (pitch == rowBytes) {
-            std::memcpy(dst, src, totalBytes);
-        } else {
+        if (copyBegin < copyEnd) {
             const auto* srcBytes = static_cast<const std::uint8_t*>(src);
-            for (UINT y = 0; y < height; ++y) {
-                std::memcpy(dst + static_cast<std::size_t>(y) * rowBytes,
-                            srcBytes + static_cast<std::size_t>(y) * pitch, rowBytes);
+            if (pitch == rowBytes) {
+                const std::size_t offset = static_cast<std::size_t>(copyBegin) * rowBytes;
+                std::memcpy(dst + offset, srcBytes + offset, static_cast<std::size_t>(copyEnd - copyBegin) * rowBytes);
+            } else {
+                for (UINT y = copyBegin; y < copyEnd; ++y) {
+                    std::memcpy(dst + static_cast<std::size_t>(y) * rowBytes,
+                                srcBytes + static_cast<std::size_t>(y) * pitch, rowBytes);
+                }
             }
         }
-        const auto measuredCopyUs = static_cast<std::uint32_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - copyStart).count());
         const auto ticks = queryQpcTicks();
         const auto seq = region_->header.frameSeq.load(std::memory_order_relaxed) + 1u;
         slot.frameSeq = seq;
@@ -256,8 +316,6 @@ class SharedMemoryPublisher {
         slot.changedPixels = dirty.changedPixels;
         slot.fullFrame = dirty.fullFrame ? 1u : 0u;
         slot.inSystemMemory = inSysMem ? 1u : 0u;
-        slot.acquireMicroseconds = acquireUs;
-        slot.copyMicroseconds = externalCopyUs ? externalCopyUs : measuredCopyUs;
         slot.writeSeq.fetch_add(1u, std::memory_order_release);
 
         region_->header.width.store(width, std::memory_order_relaxed);
@@ -270,18 +328,27 @@ class SharedMemoryPublisher {
         if (event_) {
             SetEvent(event_);
         }
+        return true;
     }
 
   private:
+    bool headerOnly_ = false;
     HANDLE mapping_ = nullptr;
     HANDLE event_ = nullptr;
+    HANDLE modeRequestEvent_ = nullptr;
+    HANDLE modeAckEvent_ = nullptr;
+    SharedHeader* header_ = nullptr;
     SharedRegion* region_ = nullptr;
+    std::array<DirtyBand, kSlotCount> slotPendingDirty_{};
+    UINT lastWidth_ = 0;
+    UINT lastHeight_ = 0;
+    DXGI_FORMAT lastFormat_ = DXGI_FORMAT_UNKNOWN;
 };
 
 class SwapChainProcessor {
   public:
-    SwapChainProcessor(IDDCX_MONITOR monitor, IDDCX_SWAPCHAIN swapChain, HANDLE availableEvent, LUID adapterLuid)
-        : monitor_(monitor), swapChain_(swapChain), availableEvent_(availableEvent), adapterLuid_(adapterLuid) {
+    SwapChainProcessor(IDDCX_SWAPCHAIN swapChain, HANDLE availableEvent, LUID adapterLuid)
+        : swapChain_(swapChain), availableEvent_(availableEvent), adapterLuid_(adapterLuid) {
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stopEvent_) {
             if (swapChain_) {
@@ -387,15 +454,14 @@ class SwapChainProcessor {
         BOOL inSysMem = FALSE;
         (void)IddCxSwapChainInSystemMemory(swapChain_, &inSysMem);
         SharedMemoryPublisher publisher;
-        publisher.markActive(true, inSysMem != FALSE);
-        ComPtr<ID3D11Texture2D> staging;
+        publisher.markActive(inSysMem != FALSE, inSysMem != FALSE);
         std::vector<std::uint8_t> cachedFrame;
         UINT cachedWidth = 0;
         UINT cachedHeight = 0;
         DXGI_FORMAT cachedFormat = DXGI_FORMAT_UNKNOWN;
 
-        auto cacheFrame = [&](const void* src, UINT width, UINT height, UINT pitch, DXGI_FORMAT format) {
-            if (!src || !width || !height || format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        auto cacheFrameOnce = [&](const void* src, UINT width, UINT height, UINT pitch, DXGI_FORMAT format) {
+            if (!cachedFrame.empty() || !src || !width || !height || format != DXGI_FORMAT_B8G8R8A8_UNORM) {
                 return;
             }
             const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u;
@@ -427,7 +493,6 @@ class SwapChainProcessor {
             if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
                 break;
             }
-            const auto acqStart = std::chrono::steady_clock::now();
             if (inSysMem) {
                 IDDCX_METADATA meta{};
                 meta.Size = sizeof(meta);
@@ -437,8 +502,6 @@ class SwapChainProcessor {
                 out.pMetaData = &meta;
                 out.pBufferInfo = &sysInfo;
                 const HRESULT hr = IddCxSwapChainReleaseAndAcquireSystemBuffer(swapChain_, &out);
-                const auto acqUs = static_cast<std::uint32_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - acqStart).count());
                 if (hr == E_PENDING) {
                     const DWORD waited = WaitForMultipleObjects(2, waitHandles, FALSE, 25);
                     if (waited == WAIT_OBJECT_0 + 1) {
@@ -448,8 +511,10 @@ class SwapChainProcessor {
                         publisher.markActive(true, true);
                         if (!cachedFrame.empty() && publisher.needsInitialFrame()) {
                             const DirtyBand full{0u, cachedHeight, static_cast<std::uint64_t>(cachedWidth) * cachedHeight, true};
-                            publisher.publish(cachedFrame.data(), cachedWidth, cachedHeight, cachedWidth * 4u,
-                                              cachedFormat, true, 0, 0, full);
+                            if (publisher.publish(cachedFrame.data(), cachedWidth, cachedHeight, cachedWidth * 4u,
+                                                  cachedFormat, true, full)) {
+                                std::vector<std::uint8_t>().swap(cachedFrame);
+                            }
                         }
                     }
                     continue;
@@ -458,68 +523,31 @@ class SwapChainProcessor {
                     break;
                 }
                 const auto dirty = queryDirtyBand(meta.DirtyRectCount, sysInfo.Width, sysInfo.Height);
-                if (!publisher.hasPublishedFrame()) {
-                    cacheFrame(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch, sysInfo.Format);
+                if (publisher.publish(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch,
+                                      sysInfo.Format, true, dirty)) {
+                    if (!cachedFrame.empty()) {
+                        std::vector<std::uint8_t>().swap(cachedFrame);
+                    }
+                } else {
+                    cacheFrameOnce(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch, sysInfo.Format);
                 }
-                publisher.publish(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch,
-                                  sysInfo.Format, true, acqUs, 0, dirty);
                 (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
             } else {
+                // Non-system-memory swapchain cannot serve zero-copy SHM; drain without GPU readback so DXGI handles capture.
                 IDARG_OUT_RELEASEANDACQUIREBUFFER out{};
                 const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &out);
-                const auto acqUs = static_cast<std::uint32_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - acqStart).count());
                 if (hr == E_PENDING) {
                     const DWORD waited = WaitForMultipleObjects(2, waitHandles, FALSE, 25);
                     if (waited == WAIT_OBJECT_0 + 1) {
                         break;
                     }
                     if (waited == WAIT_TIMEOUT) {
-                        publisher.markActive(true, false);
-                        if (!cachedFrame.empty() && publisher.needsInitialFrame()) {
-                            const DirtyBand full{0u, cachedHeight, static_cast<std::uint64_t>(cachedWidth) * cachedHeight, true};
-                            publisher.publish(cachedFrame.data(), cachedWidth, cachedHeight, cachedWidth * 4u,
-                                              cachedFormat, false, 0, 0, full);
-                        }
+                        publisher.markActive(false, false);
                     }
                     continue;
                 }
                 if (FAILED(hr)) {
                     break;
-                }
-                ComPtr<ID3D11Texture2D> tex;
-                if (out.MetaData.pSurface && SUCCEEDED(out.MetaData.pSurface->QueryInterface(IID_PPV_ARGS(&tex)))) {
-                    D3D11_TEXTURE2D_DESC desc{};
-                    tex->GetDesc(&desc);
-                    D3D11_TEXTURE2D_DESC prev{};
-                    if (staging) {
-                        staging->GetDesc(&prev);
-                    }
-                    if (!staging || prev.Width != desc.Width || prev.Height != desc.Height) {
-                        staging.Reset();
-                        D3D11_TEXTURE2D_DESC sdesc = desc;
-                        sdesc.Usage = D3D11_USAGE_STAGING;
-                        sdesc.BindFlags = 0;
-                        sdesc.MiscFlags = 0;
-                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        device->CreateTexture2D(&sdesc, nullptr, &staging);
-                    }
-                    if (staging) {
-                        const auto dirty = queryDirtyBand(out.MetaData.DirtyRectCount, desc.Width, desc.Height);
-                        const auto mapStart = std::chrono::steady_clock::now();
-                        context->CopyResource(staging.Get(), tex.Get());
-                        D3D11_MAPPED_SUBRESOURCE mapped{};
-                        if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                            const auto mapUs = static_cast<std::uint32_t>(
-                                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - mapStart).count());
-                            if (!publisher.hasPublishedFrame()) {
-                                cacheFrame(mapped.pData, desc.Width, desc.Height, mapped.RowPitch, desc.Format);
-                            }
-                            publisher.publish(mapped.pData, desc.Width, desc.Height, mapped.RowPitch,
-                                              desc.Format, false, acqUs, mapUs, dirty);
-                            context->Unmap(staging.Get(), 0);
-                        }
-                    }
                 }
                 (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
             }
@@ -527,7 +555,6 @@ class SwapChainProcessor {
         publisher.markActive(false, inSysMem != FALSE);
     }
 
-    IDDCX_MONITOR monitor_ = nullptr;
     IDDCX_SWAPCHAIN swapChain_ = nullptr;
     HANDLE availableEvent_ = nullptr;
     HANDLE stopEvent_ = nullptr;
@@ -543,6 +570,7 @@ struct DeviceContext {
     std::mutex monitorMutex;
     IDDCX_MONITOR monitor = nullptr;
     std::atomic<bool> stopModeWatcher{false};
+    HANDLE modeStopEvent = nullptr;
     std::thread modeWatcher;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext, getDeviceContext)
@@ -561,7 +589,7 @@ NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAP
     try {
         auto* ctx = getMonitorContext(monitor);
         ctx->processor.reset();
-        ctx->processor = std::make_unique<SwapChainProcessor>(monitor, inArgs->hSwapChain, inArgs->hNextSurfaceAvailable, inArgs->RenderAdapterLuid);
+        ctx->processor = std::make_unique<SwapChainProcessor>(inArgs->hSwapChain, inArgs->hNextSurfaceAvailable, inArgs->RenderAdapterLuid);
         return STATUS_SUCCESS;
     } catch (...) {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -681,7 +709,7 @@ NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
 }
 
 void runModeWatcher(DeviceContext* devCtx) noexcept {
-    SharedMemoryPublisher watcher;
+    SharedMemoryPublisher watcher(true);
     while (!devCtx->stopModeWatcher.load(std::memory_order_acquire)) {
         UINT reqW = 0;
         UINT reqH = 0;
@@ -704,15 +732,35 @@ void runModeWatcher(DeviceContext* devCtx) noexcept {
             }
             watcher.acknowledgeCustomMode(reqSeq);
         }
-        Sleep(30);
+        HANDLE reqEvent = watcher.modeRequestEvent();
+        if (devCtx->modeStopEvent && reqEvent) {
+            HANDLE handles[2] = {reqEvent, devCtx->modeStopEvent};
+            const DWORD waited = WaitForMultipleObjects(2, handles, FALSE, 500);
+            if (waited == WAIT_OBJECT_0 + 1) {
+                break;
+            }
+        } else if (devCtx->modeStopEvent) {
+            if (WaitForSingleObject(devCtx->modeStopEvent, 50) == WAIT_OBJECT_0) {
+                break;
+            }
+        } else {
+            Sleep(50);
+        }
     }
 }
 
 void EvtDeviceContextCleanup(WDFOBJECT object) noexcept {
     auto* ctx = getDeviceContext(object);
     ctx->stopModeWatcher.store(true, std::memory_order_release);
+    if (ctx->modeStopEvent) {
+        SetEvent(ctx->modeStopEvent);
+    }
     if (ctx->modeWatcher.joinable()) {
         ctx->modeWatcher.join();
+    }
+    if (ctx->modeStopEvent) {
+        CloseHandle(ctx->modeStopEvent);
+        ctx->modeStopEvent = nullptr;
     }
     ctx->~DeviceContext();
 }
@@ -732,6 +780,9 @@ NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_IN
     if (NT_SUCCESS(status) && !devCtx->modeWatcher.joinable()) {
         try {
             devCtx->stopModeWatcher.store(false, std::memory_order_release);
+            if (!devCtx->modeStopEvent) {
+                devCtx->modeStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            }
             devCtx->modeWatcher = std::thread(runModeWatcher, devCtx);
         } catch (...) {
         }

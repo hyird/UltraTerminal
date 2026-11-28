@@ -4,10 +4,10 @@
 #include <one_shot.h>
 #include <optional>
 #include <task.h>
-#include <task_scope.h>
 #include <tuple>
 #include <utility>
 
+#include "common/task_scope.h"
 #include "config/server.runtime.h"
 #include "modules/identity/identity.service.h"
 
@@ -87,13 +87,13 @@ ruvia::task<void> writeTerminalChannel(Connection& socket, TerminalChannelState&
                 ready.set_session_id(state.authorization->sessionId);
                 ready.set_channel_id(state.authorization->channelId);
                 ready.mutable_channel_ready()->set_purpose(wire::SSH_STREAM);
-                auto bytes = protocol::encodeMessage(ready);
+                auto bytes = protocol::encodeMessageValidated(ready);
                 if (!bytes) {
                     throw std::runtime_error("Invalid terminal channel readiness");
                 }
-                co_await socket.binary(*bytes);
+                co_await socket.binary(std::move(*bytes));
             } else {
-                co_await socket.binary(delivery->bytes());
+                co_await socket.binary(delivery->takeBytes());
             }
         }
     } catch (const std::exception&) {
@@ -116,6 +116,9 @@ ruvia::task<void> watchTerminalChannel(Context& context, Connection& socket, Ter
             }
             if (state.session && state.session->closed()) {
                 socket.abort();
+                co_return;
+            }
+            if (!state.owner && state.session && state.session->ready()) {
                 co_return;
             }
             if (state.owner && std::chrono::steady_clock::now() >= nextAuthorization) {
@@ -260,44 +263,28 @@ template <typename Context, typename Connection>
 ruvia::task<void> runTerminalChannel(Context& context, Connection& socket, protocol::ChannelSource source) {
     detail::TerminalChannelState state;
     state.source = source;
-    auto worker = context.worker();
-    const auto scopeWorker = worker;
-    ruvia::task_scope scope(scopeWorker);
-    bool scopeJoined = false;
-    std::exception_ptr scopeFailure;
-    try {
-        scope.spawn(detail::watchTerminalChannel(context, socket, state, scope));
-        try {
-            co_await detail::exchangeTerminalChannel(context, socket, source, state, scope);
-        } catch (const std::exception&) {
+    co_await runTaskScope(
+        context.worker(),
+        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
+            scope.spawn(detail::watchTerminalChannel(context, socket, state, scope));
+            try {
+                co_await detail::exchangeTerminalChannel(context, socket, source, state, scope);
+            } catch (const std::exception&) {
+                if (state.session) {
+                    detail::closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
+                }
+            }
+            if (state.session) {
+                detail::closeTerminalChannelSession(state, TerminalCloseReason::kPeerClosed);
+            }
+            socket.abort();
+        },
+        [&] {
             if (state.session) {
                 detail::closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
             }
-        }
-        if (state.session) {
-            detail::closeTerminalChannelSession(state, TerminalCloseReason::kPeerClosed);
-        }
-        socket.abort();
-        scope.request_stop();
-        scopeJoined = true;
-        co_await scope.join();
-    } catch (...) {
-        scopeFailure = std::current_exception();
-        if (state.session) {
-            detail::closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
-        }
-        socket.abort();
-    }
-    if (!scopeJoined) {
-        scope.request_stop();
-        try {
-            co_await scope.join();
-        } catch (...) {
-            if (!scopeFailure) {
-                scopeFailure = std::current_exception();
-            }
-        }
-    }
+            socket.abort();
+        });
     if (state.authorization) {
         auto& runtime = context.template worker_state<ServerRuntime>();
         if (state.owner || !state.endpoint) {
@@ -312,9 +299,6 @@ ruvia::task<void> runTerminalChannel(Context& context, Connection& socket, proto
             });
             sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
         }
-    }
-    if (scopeFailure) {
-        std::rethrow_exception(scopeFailure);
     }
 }
 } // namespace ultraterimal::server

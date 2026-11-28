@@ -22,7 +22,6 @@ class VideoEncoder {
     VideoEncoder(const VideoEncoder&) = delete;
     VideoEncoder& operator=(const VideoEncoder&) = delete;
     void setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
-    void setDetail(bool sharp);
     bool hardware() const;
     bool gpu() const;
     std::optional<VideoPixelFormat> preferredPixelFormat() const;

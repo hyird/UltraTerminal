@@ -159,7 +159,6 @@ function harness(
     };
   };
   const canvas = makeCanvas();
-  const overlay = makeCanvas();
   let visibilityChanged: (() => void) | undefined;
   const documentMock = {
     hidden: false,
@@ -272,7 +271,6 @@ function harness(
       ],
     },
     canvas as unknown as HTMLCanvasElement,
-    overlay as unknown as HTMLCanvasElement,
     (status) => statuses.push(status),
     (_hadFrame, retryable) => endings.push(retryable),
     (modes, customResolution) => modeUpdates.push({ modes, customResolution }),
@@ -300,7 +298,6 @@ function harness(
         codec,
         width,
         height,
-        desktopOptimization: true,
         desktopOptimizationContract: contract,
         continuousFrames,
         sessionCapabilities: {
@@ -359,7 +356,6 @@ function harness(
     canvas,
     stage,
     viewport,
-    overlay,
     control,
     video,
     config,
@@ -435,82 +431,41 @@ test("DesktopSession only reports paired after both channels are ready", async (
   }
 });
 
-test("DesktopSession retires a codec when its support probe stalls", async () => {
-  const codec = "hvc1.1.6.L123.B0";
-  const h = harness({ fastDecodeTimeout: true, stalledSupportCodec: codec });
+test("DesktopSession rejects non-H.264 video configurations and requests reconnect when decoder stalls", async () => {
+  const unsupported = harness();
   try {
-    await h.ready();
-    h.config(2, 2, codec);
-    await until(() => h.statuses.includes("正在切换兼容的视频编码…"));
-    expect(h.endings).toEqual([]);
-    const capabilities = h.control.sent
-      .filter((message) => message.desktopVideoCapabilities)
-      .at(-1)?.desktopVideoCapabilities;
-    expect(capabilities?.codecs).not.toContain(wire.VideoCodec.HEVC);
-    h.config(3);
-    await until(() => h.decoders.length === 2);
-    h.frame(3, 1);
-    await until(() => h.decoders[1].chunks.length === 1);
-    h.decoders[1].output();
-    expect(h.endings).toEqual([]);
+    await unsupported.ready();
+    unsupported.config(2, 2, "hvc1.1.6.L123.B0");
+    await until(() => unsupported.endings.length === 1);
+    expect(unsupported.endings).toEqual([false]);
   } finally {
-    await h.dispose();
+    await unsupported.dispose();
+  }
+
+  const stalled = harness({ fastDecodeTimeout: true });
+  try {
+    stalled.control.push({ channelReady: { purpose: 2 } });
+    stalled.video.push({ channelReady: { purpose: 3 } });
+    stalled.config(1);
+    await until(() => stalled.decoders.length === 1);
+    stalled.frame(1, 1);
+    await until(() => stalled.endings.length === 1);
+    expect(stalled.endings).toEqual([true]);
+    expect(stalled.statuses.at(-1)).toContain("视频解码首帧超时");
+  } finally {
+    await stalled.dispose();
   }
 });
 
-test("DesktopSession falls back when a decoder accepts frames without output", async () => {
-  const h = harness({ fastDecodeTimeout: true });
-  try {
-    await h.ready();
-    h.config(2, 2, "hvc1.1.6.L123.B0");
-    await until(() => h.decoders.length === 2);
-    h.frame(2, 1);
-    await until(() => h.statuses.includes("正在切换兼容的视频编码…"));
-    expect(h.decoders[1].state).toBe("closed");
-    expect(h.endings).toEqual([]);
-    h.config(3);
-    await until(() => h.decoders.length === 3);
-    h.frame(3, 1);
-    await until(() => h.decoders[2].chunks.length === 1);
-    h.decoders[2].output();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(h.endings).toEqual([]);
-  } finally {
-    await h.dispose();
-  }
-});
-
-test("DesktopSession requests reconnect when the baseline decoder stalls", async () => {
-  const h = harness({ fastDecodeTimeout: true });
+test("DesktopSession fails cleanly when decoder probe stalls", async () => {
+  const h = harness({ fastDecodeTimeout: true, stalledSupportCodec: "avc1.42E033" });
   try {
     h.control.push({ channelReady: { purpose: 2 } });
     h.video.push({ channelReady: { purpose: 3 } });
     h.config(1);
-    await until(() => h.decoders.length === 1);
-    h.frame(1, 1);
     await until(() => h.endings.length === 1);
     expect(h.endings).toEqual([true]);
     expect(h.statuses.at(-1)).toContain("视频解码首帧超时");
-  } finally {
-    await h.dispose();
-  }
-});
-
-test("DesktopSession delayed detection preserves a codec rejection", async () => {
-  const h = harness({ deferredCodecDetection: true });
-  try {
-    await h.ready();
-    h.config(2, 2, "hvc1.1.6.L123.B0");
-    await until(() => h.decoders.length === 2);
-    h.decoders[1].error();
-    h.releaseCodecDetection();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const capabilities = h.control.sent
-      .filter((message) => message.desktopVideoCapabilities)
-      .at(-1)?.desktopVideoCapabilities;
-    expect(capabilities?.codecs).not.toContain(wire.VideoCodec.HEVC);
-    expect(capabilities?.codecs).toContain(wire.VideoCodec.AV1);
-    expect(h.endings).toEqual([]);
   } finally {
     await h.dispose();
   }
@@ -526,8 +481,8 @@ test("DesktopSession fit preserves aspect ratio in both viewport orientations an
     h.viewport.clientHeight = 900;
     h.session.setScaleMode("fit");
     expect(h.stage.style).toEqual({ width: "300px", height: "150px" });
-    h.overlay.width = 1080;
-    h.overlay.height = 1920;
+    h.config(2, 2, "avc1.42E033", 1080, 1920);
+    await until(() => h.decoders.length === 2);
     h.viewport.clientWidth = 800;
     h.viewport.clientHeight = 600;
     h.session.setScaleMode("fit");
@@ -655,14 +610,12 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
   try {
     await h.activate();
     h.canvas.resetDimensionWrites();
-    h.overlay.resetDimensionWrites();
 
     h.session.setVisible(false);
     h.session.setVisible(true);
     h.config(3, 2, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 3);
     expect(h.canvas.dimensionWrites).toBe(0);
-    expect(h.overlay.dimensionWrites).toBe(0);
     h.frame(3, 1);
     await until(() => h.decoders[2].chunks.length === 1);
     h.decoders[2].output(0, 256, 128);
@@ -673,8 +626,8 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
     expect(h.canvas.dimensionWrites).toBe(0);
     expect(h.canvas.width).toBe(256);
     expect(h.canvas.height).toBe(128);
-    expect(h.overlay.width).toBe(512);
-    expect(h.overlay.height).toBe(256);
+    expect(h.canvas.dataset.sourceWidth).toBe("512");
+    expect(h.canvas.dataset.sourceHeight).toBe("256");
     h.frame(4, 1);
     await until(() => h.decoders[3].chunks.length === 1);
     h.decoders[3].output(0, 512, 256);
@@ -728,7 +681,6 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
         codec: "opus",
         sampleRate: 48000,
         channels: 2,
-        frameDurationMicroseconds: 20000,
       },
     });
     await until(() => capable.audioDecoders.length === 1);
@@ -775,8 +727,8 @@ test("DesktopSession preserves displayed canvas size across second VideoConfig a
     await until(() => h.decoders.length === 2);
     expect(h.canvas.width).toBe(256);
     expect(h.canvas.height).toBe(128);
-    expect(h.overlay.width).toBe(512);
-    expect(h.overlay.height).toBe(256);
+    expect(h.canvas.dataset.sourceWidth).toBe("512");
+    expect(h.canvas.dataset.sourceHeight).toBe("256");
   } finally {
     await h.dispose();
   }

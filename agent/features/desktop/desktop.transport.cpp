@@ -184,12 +184,12 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             const auto purpose = slot == 0 ? wire::DESKTOP_INPUT : wire::DESKTOP_VIDEO;
             open.mutable_channel_open()->set_purpose(purpose);
             open.mutable_channel_open()->set_ticket(std::move(tickets[slot]));
-            auto encoded = protocol::encodeMessage(open);
+            auto encoded = protocol::encodeFramedMessageValidated(open, protocol::kMaximumControlBytes);
             if (!encoded) {
                 throw std::runtime_error("Cannot encode desktop channel grant");
             }
             open.Clear();
-            co_await sockets[slot]->send(std::move(*encoded));
+            co_await sockets[slot]->sendFramed(std::move(*encoded));
             auto bytes = co_await sockets[slot]->receive();
             if (bytes.size() > protocol::kMaximumControlBytes) {
                 throw std::runtime_error("Oversized desktop readiness message");
@@ -265,7 +265,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (!self->outgoing[slot]->accept(message)) {
                 throw std::runtime_error("Invalid outgoing desktop message");
             }
-            auto encoded = protocol::encodeMessage(message);
+            auto encoded = protocol::encodeFramedMessageValidated(message);
             if (!encoded) {
                 throw std::runtime_error("Cannot encode desktop message");
             }
@@ -275,7 +275,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
                 }
             });
             const auto started = std::chrono::steady_clock::now();
-            co_await self->sockets[slot]->send(std::move(*encoded));
+            co_await self->sockets[slot]->sendFramed(std::move(*encoded));
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
             self->writeDeadlines[slot]->disarm();
             co_return elapsed;
@@ -291,7 +291,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             }
             const auto bytes = co_await self->sockets[0]->receive();
             auto message = protocol::decodeMessage(bytes);
-            if (!message || !self->incoming->accept(*message)) {
+            if (!message || !self->incoming->acceptValidated(*message)) {
                 throw std::runtime_error("Invalid incoming desktop input");
             }
             if (message->has_desktop_video_capabilities() && message->desktop_video_capabilities().desktop_optimization_contract() == 2) {

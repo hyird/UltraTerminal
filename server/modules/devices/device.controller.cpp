@@ -5,8 +5,7 @@
 #include <typeinfo>
 #include <utility>
 
-#include <spdlog/spdlog.h>
-
+#include "common/log.h"
 #include "features/desktop/access.runtime.h"
 #include "installer.script.h"
 #include "ultraterimal/protocol/platform.protocol.h"
@@ -60,7 +59,7 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
     } catch (const std::exception& error) {
         // Fixed phase and exception type identify failures without exposing
         // request bodies, credentials, database errors or exception messages.
-        spdlog::error("agent_update_failed stage={} exception_type={}", stage, typeid(error).name());
+        log::error("agent_update_failed stage={} exception_type={}", stage, typeid(error).name());
         throw;
     }
 }

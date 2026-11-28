@@ -157,7 +157,6 @@ asio::awaitable<void> exchange(agent::NamedPipeTransport& pipe, const Child& chi
                 if (!firstFrame) {
                     auto capabilities = message(++probeSequence);
                     capabilities.set_channel_id("input");
-                    capabilities.mutable_desktop_video_capabilities()->add_codecs(wire::AVC);
                     capabilities.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(2);
                     optimization.request(2);
                     incoming.setOptimizationContract(optimization.allowedContract());

@@ -72,22 +72,10 @@ class DesktopFrameFlow {
             recoveryRate_->bitrate = nextTarget;
         }
         scenePixels_.reset();
-        videoFrameBytes_ = videoPacingBytes_ = 0;
+        videoFrameBytes_ = 0;
         videoPacingActive_ = false;
-        videoBudgetFrames_ = 0;
         updateFrameRate();
         return true;
-    }
-    // V2 encoders obey VBV: a burst only redistributes bytes and its real
-    // size is already bounded by byte credit. Only a quality-floor encoder
-    // (legacy sharp QP bounds) has a fixed picture cost that bounds cadence.
-    void setFixedPictureCost(bool fixed) {
-        if (fixed == fixedPictureCost_) {
-            return;
-        }
-        fixedPictureCost_ = fixed;
-        videoPacingBytes_ = 0;
-        videoBudgetFrames_ = 0;
     }
     void reset(std::uint64_t generation) {
         generation_ = generation;
@@ -99,9 +87,8 @@ class DesktopFrameFlow {
         baseline_.reset();
         unloadedTransit_.reset();
         deliveryBytesPerSecond_ = 0;
-        videoFrameBytes_ = videoPacingBytes_ = 0;
+        videoFrameBytes_ = 0;
         videoPacingActive_ = false;
-        videoBudgetFrames_ = 0;
         clientFrameLimit_ = kLegacyMaximumInFlightFrames;
         receiverFrameRate_ = kMaximumFramesPerSecond;
         decodeMicroseconds_ = 0;
@@ -123,11 +110,9 @@ class DesktopFrameFlow {
     }
     void observeFrame(FrameType type, std::size_t bytes, std::uint64_t changedPixels, std::chrono::microseconds elapsed) {
         if (keyFrame(type)) {
-            videoBudgetFrames_ = 0;
             return; // Codec startup and refresh bursts do not describe steady frame cost.
         }
         if (repeatedFrame(type)) {
-            videoBudgetFrames_ = 0;
             return; // Delivery aliases cannot erase the next changed picture's clarity/cost budget.
         }
         if (elapsed.count() > 0) {
@@ -135,9 +120,6 @@ class DesktopFrameFlow {
         }
         const auto pixels = std::min(changedPixels, static_cast<std::uint64_t>(width_) * height_);
         scenePixels_ = static_cast<std::uint64_t>(width_) * height_;
-        // Ordinary changed pictures size the existing two-picture credit cushion,
-        // even when sharp's quality floor exceeds VBV. Keyframes, repeats and
-        // static snapshots must not inflate or dilute this steady-frame estimate.
         videoPacingActive_ = type == FrameType::kVideo && pixels != 0;
         if (videoPacingActive_) {
             const auto sample = std::min<std::uint64_t>(bytes, 4 * 1024 * 1024);
@@ -146,39 +128,6 @@ class DesktopFrameFlow {
             videoFrameBytes_ = !videoFrameBytes_ || sample > videoFrameBytes_
                                    ? sample
                                    : (videoFrameBytes_ * 15 + sample) / 16;
-            const auto nominalBytes = static_cast<std::uint64_t>(rate_.bitrate) / (8 * rate_.framesPerSecond);
-            // The observed wire picture includes metadata and modest VBV variation.
-            // This tolerance validates a cost probe; it never enlarges credit.
-            const auto budgetTolerance = std::max<std::uint64_t>(512, nominalBytes / 20);
-            // Only a quality-floor encoder learns a payload floor, from any real
-            // overrun of its per-picture budget: those bytes do not shrink with
-            // cadence. VBV pictures (setFixedPictureCost(false)) redistribute
-            // bytes as FPS changes and never learn one. A throttled cadence can
-            // make a revalidated picture look as expensive as the old one. Four
-            // budget-compliant changed pictures permit a bounded +1 FPS
-            // revalidation, not an unconditional floor reset. If the next
-            // picture exceeds that new budget, immediately restore its real cost.
-            if (fixedPictureCost_ && (sample > nominalBytes + budgetTolerance || (videoPacingBytes_ && sample * 4 >= videoPacingBytes_ * 3))) {
-                if (sample > nominalBytes + budgetTolerance) {
-                    videoPacingBytes_ = sample;
-                    videoBudgetFrames_ = 0;
-                } else {
-                    videoPacingBytes_ = std::min(nominalBytes, (videoPacingBytes_ * 7 + sample) / 8);
-                    videoBudgetFrames_ = std::min(kVideoCostProbeFrames, videoBudgetFrames_ + 1);
-                    const auto nextFps = rate_.framesPerSecond + 1;
-                    if (videoBudgetFrames_ == kVideoCostProbeFrames && !background_ && !congestionSamples_ && nextFps <= receiverFrameRate_ &&
-                        (!encodeMicroseconds_ || nextFps <= 800000ull / encodeMicroseconds_) &&
-                        (decodeMicroseconds_ <= 25000 || nextFps <= 800000ull / decodeMicroseconds_)) {
-                        videoPacingBytes_ = std::min(videoPacingBytes_, static_cast<std::uint64_t>(rate_.bitrate) / (8 * nextFps));
-                        videoBudgetFrames_ = 0;
-                    }
-                }
-            } else {
-                videoPacingBytes_ = 0;
-                videoBudgetFrames_ = 0;
-            }
-        } else {
-            videoBudgetFrames_ = 0;
         }
         // Capacity and codec/receiver pressure still bound this increase.
         updateFrameRate(true, 4);
@@ -334,7 +283,6 @@ class DesktopFrameFlow {
         congestionSamples_ = severeStall ? 3u : congested ? std::min(3u, congestionSamples_ + 1)
                                                           : 0;
         if (congested) {
-            videoBudgetFrames_ = 0;
             healthySince_.reset();
         } else if (!healthySince_) {
             healthySince_ = now;
@@ -406,7 +354,6 @@ class DesktopFrameFlow {
     }
 
   private:
-    static constexpr std::uint32_t kVideoCostProbeFrames = 4;
     static bool keyFrame(FrameType type) { return type == FrameType::kKeyFrame || type == FrameType::kRepeatedKeyFrame; }
     static bool repeatedFrame(FrameType type) { return type == FrameType::kRepeatedVideo || type == FrameType::kRepeatedKeyFrame; }
     struct Pending {
@@ -425,7 +372,6 @@ class DesktopFrameFlow {
     void setReceiver(bool background, std::uint32_t capacity) {
         clientFrameLimit_ = capacity ? capacity : kLegacyMaximumInFlightFrames;
         if (background != background_) {
-            videoBudgetFrames_ = 0;
             congestionSamples_ = 0;
             queueBacklogSamples_ = 0;
             healthySince_.reset();
@@ -437,10 +383,8 @@ class DesktopFrameFlow {
         // Prefer fewer readable frames on a narrow path. The bitrate remains
         // bounded by capacity even below the per-frame clarity budget.
         const auto pixels = scenePixels_.value_or(static_cast<std::uint64_t>(width_) * height_);
-        const auto nominalClarityBitsPerSecond = fixedPictureCost_ ? 8000000ull : 3000000ull;
-        const auto clarityBits = std::max<std::uint64_t>(1024, nominalClarityBitsPerSecond * pixels / (1920ull * 1080 * 60));
-        const auto bitsPerFrame = std::max({clarityBits, videoPacingActive_ ? videoPacingBytes_ * 8 : std::uint64_t{0}});
-        auto fps = std::min<std::uint64_t>(receiverFrameRate_, rate_.bitrate / bitsPerFrame);
+        const auto clarityBits = std::max<std::uint64_t>(1024, 3000000ull * pixels / (1920ull * 1080 * 60));
+        auto fps = std::min<std::uint64_t>(receiverFrameRate_, rate_.bitrate / clarityBits);
         if (encodeMicroseconds_) {
             fps = std::min<std::uint64_t>(fps, 800000ull / encodeMicroseconds_);
         }
@@ -458,9 +402,7 @@ class DesktopFrameFlow {
     std::uint64_t lastContentFrame_ = 0;
     std::uint64_t deliveryBytesPerSecond_ = 0, videoFrameBytes_ = 0, encodeMicroseconds_ = 0, decodeMicroseconds_ = 0;
     std::optional<std::uint64_t> scenePixels_;
-    std::uint64_t videoPacingBytes_ = 0;
-    bool videoPacingActive_ = false, fixedPictureCost_ = true;
-    std::uint32_t videoBudgetFrames_ = 0;
+    bool videoPacingActive_ = false;
     std::deque<Pending> pending_;
     std::size_t pendingBytes_ = 0;
     std::optional<std::chrono::microseconds> roundTrip_, baseline_, unloadedTransit_;

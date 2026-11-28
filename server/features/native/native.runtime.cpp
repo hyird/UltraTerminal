@@ -23,8 +23,7 @@
 #include <type_traits>
 #include <unordered_map>
 
-#include <spdlog/spdlog.h>
-
+#include "common/log.h"
 #include "config/server.runtime.h"
 #include "features/control/control_exchange.runtime.h"
 #include "features/desktop/desktop_exchange.runtime.h"
@@ -340,7 +339,9 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             self->authDeadline.cancel();
             self->releaseHandshakeSlot();
             auto device = *outcome.device;
-            const auto targetWorker = purpose == wire::NativeConnect::CONTROL ? ruvia::app().worker_for(device.id) : workers[peerId % workers.size()];
+            // Pin CONTROL by deviceId; shard DESKTOP/TERMINAL channels with WebSocket sessionId when applicable,
+            // or shard across web workers deterministically by deviceId so native & web channels co-locate more often.
+            const auto targetWorker = resolveWebWorker(device.id);
             auto posted = targetWorker.post([channel = self->channel, device = std::move(device), purpose](ruvia::web_worker_context& context) {
                 return serveAuthenticated(context, std::move(device), purpose, std::move(channel));
             });
@@ -473,7 +474,7 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
                 const auto now = std::chrono::steady_clock::now();
                 if (now - lastWarn >= std::chrono::seconds(5)) {
                     lastWarn = now;
-                    spdlog::warn("Native TCP accept transient error: {}", ec.value());
+                    log::warn("Native TCP accept transient error: {}", ec.value());
                 }
                 asio::steady_timer backoff(self->acceptLoop.executor());
                 backoff.expires_after(std::chrono::milliseconds(50));
@@ -508,7 +509,7 @@ void NativeServer::start() {
     asio::co_spawn(state_->acceptLoop.executor(), State::accept(state_), [](std::exception_ptr) {});
     asio::co_spawn(state_->acceptLoop.executor(), state_->quic->run(), [](std::exception_ptr failure) {
         if (failure) {
-            spdlog::warn("Native UDP listener stopped; TLS/TCP remains available");
+            log::warn("Native UDP listener stopped; TLS/TCP remains available");
         }
     });
 }

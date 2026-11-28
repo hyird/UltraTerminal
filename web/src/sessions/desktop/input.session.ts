@@ -12,7 +12,8 @@ export class DesktopInput {
   private inferredShift = false;
   private buttons = 0;
   private pointer: number | null = null;
-  private move: { x: number; y: number } | null = null;
+  private readonly move = { x: 0, y: 0 };
+  private hasMove = false;
   private moveTimer = 0;
   private animation = 0;
   private lastMoveSentAt = 0;
@@ -224,26 +225,25 @@ export class DesktopInput {
     const bounds = this.canvas.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     event.preventDefault();
-    this.move = {
-      x: Math.max(
-        0,
-        Math.min(
-          this.source.width - 1,
-          Math.floor(
-            ((event.clientX - bounds.left) * this.source.width) / bounds.width,
-          ),
+    this.move.x = Math.max(
+      0,
+      Math.min(
+        this.source.width - 1,
+        Math.floor(
+          ((event.clientX - bounds.left) * this.source.width) / bounds.width,
         ),
       ),
-      y: Math.max(
-        0,
-        Math.min(
-          this.source.height - 1,
-          Math.floor(
-            ((event.clientY - bounds.top) * this.source.height) / bounds.height,
-          ),
+    );
+    this.move.y = Math.max(
+      0,
+      Math.min(
+        this.source.height - 1,
+        Math.floor(
+          ((event.clientY - bounds.top) * this.source.height) / bounds.height,
         ),
       ),
-    };
+    );
+    this.hasMove = true;
     // Pointer events report chorded mouse button transitions through `buttons`.
     // Never adopt a drag started outside this canvas.
     const next = down || this.pointer !== null ? event.buttons & 31 : 0;
@@ -255,10 +255,11 @@ export class DesktopInput {
       this.flushMove();
       const previous = this.buttons;
       this.buttons = next;
-      buttonBits.forEach((bit, code) => {
+      for (let code = 0; code < buttonBits.length; code++) {
+        const bit = buttonBits[code]!;
         if ((previous & bit) !== (next & bit))
           this.send({ kind: Kind.BUTTON, code, pressed: !!(next & bit) });
-      });
+      }
     } else if (!this.moveTimer && !this.animation) {
       // Cap pointer-move cadence to ~60 Hz (16 ms) even on high-refresh displays
       // since the local cursor is rendered immediately; discrete input still flushes at once.
@@ -282,11 +283,16 @@ export class DesktopInput {
     this.animation = 0;
     if (this.moveTimer) clearTimeout(this.moveTimer);
     this.moveTimer = 0;
-    const move = this.move;
-    this.move = null;
-    if (move && !this.disposed) {
+    if (this.hasMove && !this.disposed) {
+      this.hasMove = false;
       this.lastMoveSentAt = performance.now();
-      this.send({ kind: Kind.POINTER_MOVE, ...move });
+      this.send({
+        kind: Kind.POINTER_MOVE,
+        x: this.move.x,
+        y: this.move.y,
+      });
+    } else {
+      this.hasMove = false;
     }
   }
   private wheel(event: WheelEvent): void {
@@ -299,14 +305,15 @@ export class DesktopInput {
         : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
           ? 120
           : 1;
-    [-event.deltaY, event.deltaX].forEach((delta, code) => {
+    for (let code = 0; code < 2; code++) {
+      const delta = code === 0 ? -event.deltaY : event.deltaX;
       const accumulated =
         (this.wheelRemainder[code] ?? 0) +
         Math.max(-12000, Math.min(12000, delta * scale));
       const wheelDelta = Math.trunc(accumulated);
       this.wheelRemainder[code] = accumulated - wheelDelta;
       if (wheelDelta) this.send({ kind: Kind.WHEEL, code, wheelDelta });
-    });
+    }
   }
   release(): void {
     if (this.disposed) return;
@@ -314,8 +321,9 @@ export class DesktopInput {
     this.heldKeys.clear();
     this.inferredShift = false;
     this.buttons = 0;
-    this.move = null;
-    this.wheelRemainder = [0, 0];
+    this.hasMove = false;
+    this.wheelRemainder[0] = 0;
+    this.wheelRemainder[1] = 0;
     if (this.animation) cancelAnimationFrame(this.animation);
     this.animation = 0;
     if (this.moveTimer) clearTimeout(this.moveTimer);

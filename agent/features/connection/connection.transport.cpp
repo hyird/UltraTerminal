@@ -40,12 +40,12 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
             request.set_protocol_version(protocol::kVersion);
             request.set_purpose(self->purpose);
             request.set_credential(std::move(credential));
-            const auto bytes = request.SerializeAsString();
+            auto bytes = request.SerializeAsString();
             if (!protocol::decodeNativeConnect(bytes)) {
                 throw std::runtime_error("Invalid native device authentication");
             }
             co_await self->native->connect();
-            co_await self->native->send(bytes);
+            co_await self->native->send(std::move(bytes));
             request.Clear();
             auto response = protocol::decodeNativeAccepted(co_await self->native->receive(), false);
             if (!response || !response->accepted() || response->device_id() != self->config.deviceId) {
@@ -67,6 +67,12 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
         }
         co_await self->native->send(std::move(bytes));
     }
+    static asio::awaitable<void> sendFramed(std::shared_ptr<State> self, std::string framedBytes) {
+        if (!self->connected) {
+            throw std::runtime_error("Device connection is not authenticated");
+        }
+        co_await self->native->sendFramed(std::move(framedBytes));
+    }
     static asio::awaitable<std::string> receive(std::shared_ptr<State> self) {
         if (!self->connected) {
             throw std::runtime_error("Device connection is not authenticated");
@@ -84,6 +90,7 @@ DeviceTransport::DeviceTransport(ruvia::event_loop loop, const ConnectionConfig&
 DeviceTransport::~DeviceTransport() { state_->cancel(); }
 asio::awaitable<void> DeviceTransport::connect(std::string credential) { return State::connect(state_, std::move(credential)); }
 asio::awaitable<void> DeviceTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }
+asio::awaitable<void> DeviceTransport::sendFramed(std::string framedBytes) { return State::sendFramed(state_, std::move(framedBytes)); }
 asio::awaitable<std::string> DeviceTransport::receive() { return State::receive(state_); }
 asio::awaitable<void> DeviceTransport::close() { return State::close(state_); }
 void DeviceTransport::cancel() { state_->cancel(); }

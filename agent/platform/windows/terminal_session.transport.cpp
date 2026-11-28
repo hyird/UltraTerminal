@@ -187,7 +187,7 @@ class WindowsTerminal final : public PlatformTerminal {
     ~WindowsTerminal() override { close(); }
 
     asio::awaitable<std::string> read() override {
-        std::array<char, 16384> buffer{};
+        std::array<char, 16384> buffer;
         asio::error_code ec;
         const auto count = co_await input_.async_read_some(asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, ec));
         if (ec || count == 0) {

@@ -126,9 +126,9 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
         try {
             wire::DesktopToolMessage toolRequest;
             *toolRequest.mutable_snapshot_request() = request;
-            const auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
+            auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
             if (reply.has_snapshot_result()) {
-                result = reply.snapshot_result();
+                result = std::move(*reply.mutable_snapshot_result());
             } else {
                 result.set_success(false);
                 result.set_error(wire::DESKTOP_TOOL_ERROR_FAILED);
@@ -170,9 +170,9 @@ asio::awaitable<wire::DesktopActionResult> runDesktopAction(ruvia::event_loop lo
     try {
         wire::DesktopToolMessage toolRequest;
         *toolRequest.mutable_action_request() = request;
-        const auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
+        auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
         if (reply.has_action_result()) {
-            co_return reply.action_result();
+            co_return std::move(*reply.mutable_action_result());
         }
         result.set_success(false);
         result.set_error(wire::DESKTOP_TOOL_ERROR_FAILED);

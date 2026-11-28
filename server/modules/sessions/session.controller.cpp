@@ -56,7 +56,6 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     command.set_session_id(issued->id);
     auto* open = command.mutable_session_open();
     open->set_kind(request.kind);
-    open->set_user_id(request.userId);
     open->set_write_control(request.writeControl);
     open->set_desktop_input_contract(request.desktopInputContract);
     SessionCreateResponse response;

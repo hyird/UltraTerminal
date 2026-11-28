@@ -122,9 +122,21 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
         self->writing = true;
         try {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            std::array<asio::const_buffer, 2> remaining{asio::buffer(*header), asio::buffer(bytes)};
+            std::array<char, protocol::kStreamHeaderBytes + 16384> coalesced;
+            std::array<asio::const_buffer, 2> remaining;
+            std::size_t bufferCount = 0;
+            if (bytes.size() <= 16384) {
+                std::memcpy(coalesced.data(), header->data(), header->size());
+                std::memcpy(coalesced.data() + header->size(), bytes.data(), bytes.size());
+                remaining[0] = asio::buffer(coalesced.data(), header->size() + bytes.size());
+                bufferCount = 1;
+            } else {
+                remaining[0] = asio::buffer(*header);
+                remaining[1] = asio::buffer(bytes);
+                bufferCount = 2;
+            }
             std::size_t index = 0;
-            while (index < remaining.size()) {
+            while (index < bufferCount) {
                 if (remaining[index].size() == 0) {
                     ++index;
                     continue;
@@ -141,7 +153,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
                     }
                 });
                 const auto written = co_await self->stream.async_write_some(
-                    std::span<const asio::const_buffer>(remaining.data() + index, remaining.size() - index),
+                    std::span<const asio::const_buffer>(remaining.data() + index, bufferCount - index),
                     asio::use_awaitable);
                 ++self->writeWaitGeneration;
                 self->writeDeadline.cancel();
@@ -149,7 +161,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
                     throw asio::system_error(asio::error::eof);
                 }
                 std::size_t advance = written;
-                while (index < remaining.size() && advance > 0) {
+                while (index < bufferCount && advance > 0) {
                     if (advance >= remaining[index].size()) {
                         advance -= remaining[index].size();
                         ++index;
@@ -158,6 +170,43 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
                         advance = 0;
                     }
                 }
+            }
+            self->writing = false;
+        } catch (...) {
+            self->writing = false;
+            self->cancel();
+            throw;
+        }
+    }
+    static asio::awaitable<void> sendFramed(std::shared_ptr<State> self, std::string framedBytes) {
+        if (!self->connected || self->writing || framedBytes.size() <= protocol::kStreamHeaderBytes || framedBytes.size() > protocol::kStreamHeaderBytes + self->maximum) {
+            throw std::runtime_error("Invalid native TLS framed write state or size");
+        }
+        self->writing = true;
+        try {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            std::size_t offset = 0;
+            while (offset < framedBytes.size()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    throw asio::system_error(asio::error::operation_aborted);
+                }
+                const auto generation = ++self->writeWaitGeneration;
+                self->writeDeadline.expires_at(std::min(deadline, now + std::chrono::seconds(10)));
+                self->writeDeadline.async_wait([self, generation](const asio::error_code& error) {
+                    if (!error && self->writeWaitGeneration == generation) {
+                        self->cancel();
+                    }
+                });
+                const auto written = co_await self->stream.async_write_some(
+                    asio::buffer(framedBytes.data() + offset, framedBytes.size() - offset),
+                    asio::use_awaitable);
+                ++self->writeWaitGeneration;
+                self->writeDeadline.cancel();
+                if (written == 0) {
+                    throw asio::system_error(asio::error::eof);
+                }
+                offset += written;
             }
             self->writing = false;
         } catch (...) {
@@ -205,7 +254,8 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
             if (!length) {
                 throw std::runtime_error("Invalid native TLS record length");
             }
-            std::string bytes(*length, '\0');
+            std::string bytes;
+            bytes.resize_and_overwrite(*length, [](char*, std::size_t n) noexcept { return n; });
             co_await readPart(self, asio::buffer(bytes), false);
             self->readDeadline.cancel();
             self->reading = false;
@@ -240,6 +290,7 @@ TlsTransport::TlsTransport(ruvia::event_loop loop, const ConnectionConfig& confi
 TlsTransport::~TlsTransport() { state_->cancel(); }
 asio::awaitable<void> TlsTransport::connect() { return State::connect(state_); }
 asio::awaitable<void> TlsTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }
+asio::awaitable<void> TlsTransport::sendFramed(std::string framedBytes) { return State::sendFramed(state_, std::move(framedBytes)); }
 asio::awaitable<std::string> TlsTransport::receive() { return State::receive(state_); }
 asio::awaitable<void> TlsTransport::close() { return State::close(state_); }
 void TlsTransport::cancel() { state_->cancel(); }

@@ -561,20 +561,29 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
         if (state_->finished || !state_->singleFile) {
             return std::string{};
         }
-        std::string chunk(maxBytes, '\0');
-        ssize_t readBytes = -1;
-        do {
-            readBytes = ::read(state_->singleFile.get(), chunk.data(), chunk.size());
-        } while (readBytes < 0 && errno == EINTR);
-        if (readBytes < 0) {
-            return std::unexpected(mapErrno(errno));
+        wire::FileErrorCode readError = wire::FILE_ERROR_NONE;
+        std::size_t bytesRead = 0;
+        std::string chunk;
+        chunk.resize_and_overwrite(maxBytes, [&](char* dst, std::size_t n) noexcept -> std::size_t {
+            ssize_t count = -1;
+            do {
+                count = ::read(state_->singleFile.get(), dst, n);
+            } while (count < 0 && errno == EINTR);
+            if (count < 0) {
+                readError = mapErrno(errno);
+                return 0;
+            }
+            bytesRead = static_cast<std::size_t>(count);
+            return bytesRead;
+        });
+        if (readError != wire::FILE_ERROR_NONE) {
+            return std::unexpected(readError);
         }
-        chunk.resize(static_cast<std::size_t>(readBytes));
-        if (readBytes == 0) {
+        if (bytesRead == 0) {
             state_->finished = true;
             state_->singleFile.reset();
         } else {
-            state_->bytesProduced += static_cast<std::uint64_t>(readBytes);
+            state_->bytesProduced += bytesRead;
         }
         return chunk;
     }

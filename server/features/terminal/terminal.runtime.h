@@ -38,13 +38,16 @@ class TerminalDelivery {
     TerminalDelivery(const TerminalDelivery&) = delete;
     TerminalDelivery& operator=(const TerminalDelivery&) = delete;
     const std::string& bytes() const { return bytes_; }
-    bool ready() const { return bytes_.empty(); }
+    std::string takeBytes() { return std::move(bytes_); }
+    bool ready() const { return ready_; }
 
   private:
     friend class TerminalSession;
     friend class TerminalEndpoint;
     TerminalDelivery() = default;
     std::string bytes_;
+    std::size_t budgetBytes_ = 0;
+    bool ready_ = true;
     std::shared_ptr<std::atomic<std::size_t>> budget_;
 };
 

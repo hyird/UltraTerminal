@@ -14,9 +14,8 @@
 #include <thread>
 #include <utility>
 
-#include <spdlog/spdlog.h>
-
 #include "common/http.h"
+#include "common/log.h"
 #include "config/gateway.runtime.h"
 #include "config/server.config.h"
 #include "config/server.runtime.h"
@@ -131,13 +130,13 @@ int main(int argc, char** argv) {
             .use<ruvia::security_headers_middleware>(securityHeaders)
             .use_worker_state<ServerRuntime>([config, shared] { return ServerRuntime(config, shared); })
             .on_error([](ruvia::context& context, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
-                spdlog::warn("http_request_failed status={} code={}", error.status().value(), error.code());
+                log::warn("http_request_failed status={} code={}", error.status().value(), error.code());
                 co_return context.error({.status_ = error.status(), .code_ = "request_failed", .message_ = "Request failed"});
             })
             .on_start([gateway, native, workers] {
                 gateway->start();
                 native->start();
-                spdlog::info("Gateway listening with HTTP behind reverse proxy workers={}", workers);
+                log::info("Gateway listening with HTTP behind reverse proxy workers={}", workers);
             })
             .on_stop([gateway, native] { native->stop(); gateway->stop(); })
             .run();
@@ -146,7 +145,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const std::exception&) {
-        spdlog::error("Gateway operation failed; check configuration, database availability and requested operation");
+        log::error("Gateway operation failed; check configuration, database availability and requested operation");
         return 1;
     }
 }

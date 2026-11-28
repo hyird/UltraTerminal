@@ -4,6 +4,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -13,13 +14,13 @@
 
 namespace ultraterimal::agent {
 namespace {
-std::wstring objectName(HANDLE object) {
-    wchar_t name[256]{};
+std::wstring_view objectName(HANDLE object, wchar_t (&buffer)[256]) {
     DWORD required = 0;
-    if (!object || !GetUserObjectInformationW(object, UOI_NAME, name, sizeof(name), &required)) {
+    if (!object || !GetUserObjectInformationW(object, UOI_NAME, buffer, sizeof(buffer), &required)) {
         throw std::runtime_error("Interactive desktop is inaccessible");
     }
-    return name;
+    buffer[255] = L'\0';
+    return buffer;
 }
 bool systemIdentity() {
     HANDLE raw = nullptr;
@@ -74,11 +75,14 @@ std::uint64_t requireInputDesktop() {
     if (!input.handle && system) {
         throw DesktopChanged("Input desktop is temporarily inaccessible");
     }
-    std::wstring target, current, station;
+    wchar_t targetBuf[256]{};
+    wchar_t currentBuf[256]{};
+    wchar_t stationBuf[256]{};
+    std::wstring_view target, current, station;
     try {
-        target = objectName(input.handle);
-        current = objectName(GetThreadDesktop(GetCurrentThreadId()));
-        station = objectName(GetProcessWindowStation());
+        target = objectName(input.handle, targetBuf);
+        current = objectName(GetThreadDesktop(GetCurrentThreadId()), currentBuf);
+        station = objectName(GetProcessWindowStation(), stationBuf);
     } catch (const std::runtime_error&) {
         if (system) {
             throw DesktopChanged("Interactive desktop is temporarily unavailable");

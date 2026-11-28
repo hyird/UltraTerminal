@@ -181,7 +181,8 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             if (!size || size > kMaximumBytes) {
                 throw std::runtime_error("Invalid pipe message length");
             }
-            std::string message(size, '\0');
+            std::string message;
+            message.resize_and_overwrite(size, [](char*, std::size_t n) noexcept { return n; });
             co_await asio::async_read(self->pipe, asio::buffer(message), asio::use_awaitable);
             ++self->readGeneration;
             self->readDeadline.cancel();
@@ -216,7 +217,7 @@ NamedPipeTransport::NamedPipeTransport(asio::any_io_executor executor, const std
     }
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.value, FALSE};
     UniqueHandle handle(CreateNamedPipeW(state_->name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, &attributes));
+                                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 524288, 524288, 0, &attributes));
     require(bool(handle), "Create local desktop pipe");
     state_->pipe.assign(handle.get());
     handle.release();

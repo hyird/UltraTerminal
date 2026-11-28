@@ -75,40 +75,36 @@ bool convertVideoPixelRows(std::span<const std::uint8_t> bgra, std::size_t strid
     auto* uPlane = yPlane + pixels;
     auto* vPlane = uPlane + (format == VideoPixelFormat::kI420 ? pixels / 4 : 1);
     const std::size_t chromaStep = format == VideoPixelFormat::kI420 ? 1 : 2;
-    // Keep luma linear so the compiler can vectorize it independently of the
-    // 2x2 chroma reduction. The matrix and rounding remain identical.
-    for (std::size_t y = rowBegin; y < rowEnd; ++y) {
-        const auto* row = bgra.data() + y * stride;
-        auto* luma = yPlane + y * width;
-        std::size_t x = 0;
-        const auto zero = _mm_setzero_si128();
-        const auto coefficients = _mm_setr_epi16(25, 129, 66, 0, 25, 129, 66, 0);
-        for (; x + 4 <= width; x += 4) {
-            const auto pixels4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x * 4));
-            const auto first = matrixPair(_mm_unpacklo_epi8(pixels4, zero), coefficients);
-            const auto second = matrixPair(_mm_unpackhi_epi8(pixels4, zero), coefficients);
-            const auto values = _mm_add_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_unpacklo_epi64(first, second), _mm_set1_epi32(128)), 8), _mm_set1_epi32(16));
-            const auto packed = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(values, zero), zero)));
-            std::memcpy(luma + x, &packed, sizeof(packed));
-        }
-        for (; x < width; ++x) {
-            const auto* pixel = row + x * 4;
-            // Byte inputs give Y in [16,235] and U/V in [16,240]. No
-            // saturation is needed, including after rounded chroma averaging.
-            luma[x] = static_cast<std::uint8_t>(((66 * pixel[2] + 129 * pixel[1] + 25 * pixel[0] + 128) >> 8) + 16);
-        }
-    }
+    const auto zero = _mm_setzero_si128();
+    const auto yCoeff = _mm_setr_epi16(25, 129, 66, 0, 25, 129, 66, 0);
+    const auto uCoeff = _mm_setr_epi16(112, -74, -38, 0, 112, -74, -38, 0);
+    const auto vCoeff = _mm_setr_epi16(-18, -94, 112, 0, -18, -94, 112, 0);
+    const auto round128 = _mm_set1_epi32(128);
+    const auto bias16 = _mm_set1_epi32(16);
+    const auto luma4 = [&](__m128i pixels4) noexcept -> std::uint32_t {
+        const auto first = matrixPair(_mm_unpacklo_epi8(pixels4, zero), yCoeff);
+        const auto second = matrixPair(_mm_unpackhi_epi8(pixels4, zero), yCoeff);
+        const auto values = _mm_add_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_unpacklo_epi64(first, second), round128), 8), bias16);
+        return static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(values, zero), zero)));
+    };
     for (std::size_t y = rowBegin; y < rowEnd; y += 2) {
         const auto* first = bgra.data() + y * stride;
         const auto* second = first + stride;
+        auto* lumaTop = yPlane + y * width;
+        auto* lumaBot = lumaTop + width;
+        const auto chromaRowBase = (y / 2) * (width / 2);
         std::size_t x = 0;
         for (; x + 4 <= width; x += 4) {
             const auto top4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(first + x * 4));
-            const auto bottom4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(second + x * 4));
-            const auto averaged = _mm_unpacklo_epi64(roundedChroma(top4, bottom4, false), roundedChroma(top4, bottom4, true));
-            const auto u = chromaBytes(averaged, _mm_setr_epi16(112, -74, -38, 0, 112, -74, -38, 0));
-            const auto v = chromaBytes(averaged, _mm_setr_epi16(-18, -94, 112, 0, -18, -94, 112, 0));
-            const auto index = ((y / 2) * (width / 2) + x / 2) * chromaStep;
+            const auto bot4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(second + x * 4));
+            const auto packedTop = luma4(top4);
+            const auto packedBot = luma4(bot4);
+            std::memcpy(lumaTop + x, &packedTop, sizeof(packedTop));
+            std::memcpy(lumaBot + x, &packedBot, sizeof(packedBot));
+            const auto averaged = _mm_unpacklo_epi64(roundedChroma(top4, bot4, false), roundedChroma(top4, bot4, true));
+            const auto u = chromaBytes(averaged, uCoeff);
+            const auto v = chromaBytes(averaged, vCoeff);
+            const auto index = (chromaRowBase + x / 2) * chromaStep;
             if (format == VideoPixelFormat::kI420) {
                 const auto packedU = static_cast<std::uint16_t>(_mm_cvtsi128_si32(u));
                 const auto packedV = static_cast<std::uint16_t>(_mm_cvtsi128_si32(v));
@@ -122,10 +118,16 @@ bool convertVideoPixelRows(std::span<const std::uint8_t> bgra, std::size_t strid
         for (; x < width; x += 2) {
             const auto* top = first + x * 4;
             const auto* bottom = second + x * 4;
+            // Byte inputs give Y in [16,235] and U/V in [16,240]. No
+            // saturation is needed, including after rounded chroma averaging.
+            lumaTop[x] = static_cast<std::uint8_t>(((66 * top[2] + 129 * top[1] + 25 * top[0] + 128) >> 8) + 16);
+            lumaTop[x + 1] = static_cast<std::uint8_t>(((66 * top[6] + 129 * top[5] + 25 * top[4] + 128) >> 8) + 16);
+            lumaBot[x] = static_cast<std::uint8_t>(((66 * bottom[2] + 129 * bottom[1] + 25 * bottom[0] + 128) >> 8) + 16);
+            lumaBot[x + 1] = static_cast<std::uint8_t>(((66 * bottom[6] + 129 * bottom[5] + 25 * bottom[4] + 128) >> 8) + 16);
             const int red = (top[2] + top[6] + bottom[2] + bottom[6] + 2) / 4;
             const int green = (top[1] + top[5] + bottom[1] + bottom[5] + 2) / 4;
             const int blue = (top[0] + top[4] + bottom[0] + bottom[4] + 2) / 4;
-            const auto index = ((y / 2) * (width / 2) + x / 2) * chromaStep;
+            const auto index = (chromaRowBase + x / 2) * chromaStep;
             uPlane[index] = static_cast<std::uint8_t>(((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128);
             vPlane[index] = static_cast<std::uint8_t>(((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128);
         }

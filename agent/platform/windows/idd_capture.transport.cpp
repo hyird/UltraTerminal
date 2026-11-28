@@ -42,6 +42,8 @@ struct SecurityDescriptorGuard {
 struct IddSharedCapture::State {
     HANDLE mapping = nullptr;
     HANDLE event = nullptr;
+    HANDLE modeRequestEvent = nullptr;
+    HANDLE modeAckEvent = nullptr;
     idd::SharedRegion* region = nullptr;
     std::uint64_t lastFrameSeq = 0;
     std::uint64_t lastDirectSeq = 0;
@@ -55,6 +57,12 @@ struct IddSharedCapture::State {
         }
         if (event) {
             CloseHandle(event);
+        }
+        if (modeRequestEvent) {
+            CloseHandle(modeRequestEvent);
+        }
+        if (modeAckEvent) {
+            CloseHandle(modeAckEvent);
         }
     }
 };
@@ -89,6 +97,8 @@ IddSharedCapture::IddSharedCapture() : state_(std::make_unique<State>()) {
         state_->region->header.version.store(idd::kShmVersion, std::memory_order_release);
     }
     state_->event = CreateEventW(sa.lpSecurityDescriptor ? &sa : nullptr, FALSE, FALSE, idd::kEventName);
+    state_->modeRequestEvent = CreateEventW(sa.lpSecurityDescriptor ? &sa : nullptr, FALSE, FALSE, idd::kModeRequestEventName);
+    state_->modeAckEvent = CreateEventW(sa.lpSecurityDescriptor ? &sa : nullptr, TRUE, FALSE, idd::kModeAckEventName);
 }
 
 IddSharedCapture::~IddSharedCapture() = default;
@@ -248,15 +258,29 @@ bool IddSharedCapture::requestCustomMode(std::uint32_t width, std::uint32_t heig
         return false;
     }
     auto& header = state_->region->header;
+    if (state_->modeAckEvent) {
+        ResetEvent(state_->modeAckEvent);
+    }
     header.requestedWidth.store(width, std::memory_order_relaxed);
     header.requestedHeight.store(height, std::memory_order_relaxed);
     const auto seq = header.requestedModeSeq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (state_->modeRequestEvent) {
+        SetEvent(state_->modeRequestEvent);
+    }
     const auto deadline = Clock::now() + timeout;
     while (Clock::now() < deadline) {
         if (header.appliedModeSeq.load(std::memory_order_acquire) == seq) {
             return true;
         }
-        Sleep(10);
+        const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (remainingMs <= 0) {
+            break;
+        }
+        if (state_->modeAckEvent) {
+            (void)WaitForSingleObject(state_->modeAckEvent, static_cast<DWORD>(remainingMs));
+        } else {
+            Sleep(std::min<DWORD>(static_cast<DWORD>(remainingMs), 10u));
+        }
     }
     return header.appliedModeSeq.load(std::memory_order_acquire) == seq;
 }

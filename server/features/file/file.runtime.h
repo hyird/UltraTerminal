@@ -21,7 +21,6 @@ struct ServerRuntime;
 struct FileTransferBridge {
     std::string transferId;
     std::string deviceId;
-    wire::FileTransferStart::Direction direction = wire::FileTransferStart::UNSPECIFIED;
     std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> toHttp;
     std::optional<std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>>> toAgent;
     std::optional<ruvia::one_shot_completion<bool>> connectedCompletion;
@@ -31,10 +30,9 @@ struct FileTransferBridge {
     bool paired = false;
     bool closed = false;
 
-    FileTransferBridge(std::string id, std::string device, wire::FileTransferStart::Direction dir, ruvia::worker_ref httpWorker, std::function<void()> release = {})
+    FileTransferBridge(std::string id, std::string device, ruvia::worker_ref httpWorker, std::function<void()> release = {})
         : transferId(std::move(id)),
           deviceId(std::move(device)),
-          direction(dir),
           toHttp(ruvia::make_channel<std::string>(httpWorker, {.capacity_ = 8})),
           onRelease(std::move(release)) {
         auto [completion, receiver] = ruvia::make_one_shot<bool>(httpWorker);
@@ -70,7 +68,7 @@ struct FileTransferBridge {
 
 class FileTransferHub {
   public:
-    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, wire::FileTransferStart::Direction direction, ruvia::worker_ref httpWorker);
+    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, ruvia::worker_ref httpWorker);
     std::shared_ptr<FileTransferBridge> pair(const std::string& transferId, const std::string& deviceId, ruvia::worker_ref agentWorker);
     void remove(const std::string& transferId);
 
@@ -195,7 +193,12 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
                 if (!msg || !msg->binary()) {
                     break;
                 }
-                std::string payload(msg->payload());
+                std::string payload;
+                if constexpr (requires { msg->takeBytes(); }) {
+                    payload = msg->takeBytes();
+                } else {
+                    payload.assign(msg->payload());
+                }
                 const auto sent = co_await bridge->toHttp.first.send_wait(std::move(payload), {.stop_token_ = scope.token()});
                 if (!sent.accepted()) {
                     break;

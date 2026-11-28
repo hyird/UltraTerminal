@@ -44,7 +44,7 @@ class Decoder {
     double lumaError(const EncodedVideoFrame& frame, std::span<const std::uint8_t> source, unsigned width, unsigned height) {
         unsigned char* planes[3]{};
         SBufferInfo info{};
-        if (decoder_->DecodeFrameNoDelay(frame.annexB.data(), static_cast<int>(frame.annexB.size()), planes, &info) != dsErrorFree || info.iBufferStatus != 1) {
+        if (decoder_->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(frame.annexB.data()), static_cast<int>(frame.annexB.size()), planes, &info) != dsErrorFree || info.iBufferStatus != 1) {
             throw std::runtime_error("Detail fixture failed to decode");
         }
         double error = 0;
@@ -61,7 +61,7 @@ class Decoder {
         unsigned char* planes[3]{};
         SBufferInfo info{};
         info.uiInBsTimeStamp = frame.timestampMicroseconds;
-        const auto status = decoder_->DecodeFrameNoDelay(frame.annexB.data(), static_cast<int>(frame.annexB.size()), planes, &info);
+        const auto status = decoder_->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(frame.annexB.data()), static_cast<int>(frame.annexB.size()), planes, &info);
         if (status != dsErrorFree || info.iBufferStatus != 1 || info.UsrData.sSystemBuffer.iWidth != width ||
             info.UsrData.sSystemBuffer.iHeight != height || info.uiOutYuvTimeStamp != frame.timestampMicroseconds) {
             std::cerr << "Decode status=" << status << " ready=" << info.iBufferStatus << " size=" << info.UsrData.sSystemBuffer.iWidth << "x" << info.UsrData.sSystemBuffer.iHeight << " expected=" << width << "x" << height << " timestamp=" << info.uiOutYuvTimeStamp << " expected=" << frame.timestampMicroseconds << '\n';
@@ -107,7 +107,6 @@ void verifyResolution(std::uint32_t width, std::uint32_t height, std::ofstream* 
     const auto stride = static_cast<std::size_t>(width) * 4 + 64;
     for (unsigned i = 0; i < 4; ++i) {
         encoder.setRate(i % 2 ? 120 : 20, i % 2 ? 8000000 : 4000000);
-        encoder.setDetail(i % 2 != 0);
         const auto image = pixels(width, height, stride, i != 0);
         const auto encoded = encoder.encode(image, stride, i * 33333, i == 3);
         if (!encoded || encoded->annexB.empty() || !encoded->codec.starts_with("avc1.42") ||
@@ -184,33 +183,6 @@ void verifyResolution(std::uint32_t width, std::uint32_t height, std::ofstream* 
 } // namespace
 int wmain(int argc, wchar_t** argv) {
     try {
-        // Dense one-pixel strokes exercise static text-like detail, independently
-        // decoded at identical bitrate. This catches a cosmetic bitrate-only mode.
-        constexpr unsigned width = 1280, height = 720;
-        std::vector<std::uint8_t> strokes(width * height * 4, 255);
-        for (unsigned y = 0; y < height; ++y) {
-            for (unsigned x = 0; x < width; ++x) {
-                const auto value = static_cast<std::uint8_t>((x % 11 == 2 || (y % 13 == 3 && x % 11 < 7)) ? 32 : 240);
-                for (unsigned c = 0; c < 3; ++c) {
-                    strokes[(y * width + x) * 4 + c] = value;
-                }
-            }
-        }
-        std::array<double, 2> errors{};
-        for (unsigned sharp = 0; sharp < 2; ++sharp) {
-            SoftwareVideoEncoder encoder({width, height, 8000000, 60});
-            encoder.setDetail(sharp != 0);
-            auto frame = encoder.encode(strokes, width * 4, 0, true);
-            if (!frame || !frame->keyFrame) {
-                throw std::runtime_error("Missing detail fixture IDR");
-            }
-            Decoder decoder;
-            errors[sharp] = decoder.lumaError(*frame, strokes, width, height);
-        }
-        std::cout << "Static stroke MSE balanced=" << errors[0] << " sharp=" << errors[1] << '\n';
-        if (errors[1] >= errors[0] * 0.8) {
-            throw std::runtime_error("Sharp mode did not materially improve static detail");
-        }
         std::filesystem::path directory;
         std::ofstream manifest;
         const bool automatic = argc == 3 && std::wstring_view(argv[1]) == L"--automatic-fixtures";

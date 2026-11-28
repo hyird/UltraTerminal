@@ -15,7 +15,10 @@ class TerminalController final {
 
   private:
     static ruvia::websocket_route_config socketOptions() {
-        return {.lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::seconds(15), .pong_timeout_ = std::chrono::seconds(15)}}};
+        return {
+            .lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::seconds(15), .pong_timeout_ = std::chrono::seconds(15)}},
+            .deflate_ = {.enabled_ = false},
+        };
     }
     ruvia::task<void> terminal(ruvia::context& context);
 };

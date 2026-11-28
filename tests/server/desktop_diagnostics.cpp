@@ -23,7 +23,6 @@ void stagePresence() {
     timing.set_source_age_microseconds(0);
     timing.set_pacing_credit_wait_microseconds(0);
     timing.set_gpu_sync_wait_microseconds(0);
-    timing.set_readback_ready_microseconds(0);
     timing.set_prepare_cpu_microseconds(0);
     timing.set_video_encode_microseconds(0);
     diagnostics.observe(timing);
@@ -34,7 +33,6 @@ void stagePresence() {
     }
     require(kDesktopStageNames[static_cast<std::size_t>(DesktopStage::kPrepareCpu)] == "prepare_cpu");
     require(kDesktopStageNames[static_cast<std::size_t>(DesktopStage::kGpuSyncWait)] == "gpu_sync_wait");
-    require(kDesktopStageNames[static_cast<std::size_t>(DesktopStage::kReadbackReady)] == "readback_ready");
 }
 void pipeline() {
     using namespace ultraterimal;
@@ -65,23 +63,23 @@ void pipeline() {
     diagnostics.report(report, now);
     require(diagnostics.pendingSamples() == 1 && summary(DesktopStage::kWorkerIpcWrite).samples == 0);
     diagnostics.generation(1, now);
-    diagnostics.frame({1, 5, 0}, now + std::chrono::milliseconds(100));
+    diagnostics.frame({1, 5}, now + std::chrono::milliseconds(100));
     require(diagnostics.pendingSamples() == 0 && summary(DesktopStage::kWorkerIpcWrite).samples == 1 && summary(DesktopStage::kWorkerIpcWrite).meanMicroseconds == 0);
     diagnostics.report(report, now + std::chrono::milliseconds(499));
     require(summary(DesktopStage::kWorkerIpcWrite).samples == 1 && diagnostics.dropped == 1);
     diagnostics.report(report, now + std::chrono::milliseconds(500));
     require(summary(DesktopStage::kWorkerIpcWrite).samples == 2);
-    sample->set_batch_id(7);
+    sample->set_frame_id(7);
     sample->set_ipc_write_microseconds(12);
     diagnostics.report(report, now + std::chrono::seconds(1));
     require(diagnostics.pendingSamples() == 1);
-    diagnostics.frame({1, 5, 7}, now + std::chrono::milliseconds(1100));
+    diagnostics.frame({1, 7}, now + std::chrono::milliseconds(1100));
     require(summary(DesktopStage::kWorkerIpcWrite).samples == 3 && summary(DesktopStage::kWorkerIpcWrite).meanMicroseconds == 4);
     sample->set_frame_id(6);
     diagnostics.report(report, now + std::chrono::milliseconds(1500));
     diagnostics.expire(now + std::chrono::milliseconds(3499));
     require(diagnostics.pendingSamples() == 1);
-    diagnostics.frame({1, 6, 7}, now + std::chrono::milliseconds(3500));
+    diagnostics.frame({1, 6}, now + std::chrono::milliseconds(3500));
     require(diagnostics.pendingSamples() == 0 && summary(DesktopStage::kWorkerIpcWrite).samples == 3);
     sample->set_source(wire::DesktopPipelineSample::AGENT_RELAY); // Field/source mismatch.
     diagnostics.report(report, now + std::chrono::seconds(4));

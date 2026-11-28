@@ -29,9 +29,6 @@ template <typename T>
 inline std::optional<T> dbOptional(const ruvia::db_field& field) {
     return field.as<T>();
 }
-inline ruvia::db_value dbNullableText(const std::optional<std::string>& value) {
-    return value ? ruvia::db_value(std::string_view(*value)) : ruvia::db_value(nullptr);
-}
 
 RUVIA_DB_ENTITY(
     AuditEventEntity,
@@ -44,11 +41,6 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(success, bool, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::boolean}),
     RUVIA_DB_COLUMN(reason, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 128}),
     RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}))
-
-RUVIA_DB_ENTITY(
-    OperationLockEntity,
-    "operation_locks",
-    RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 32}))
 
 RUVIA_DB_ENTITY(
     GatewayLeaseEntity,

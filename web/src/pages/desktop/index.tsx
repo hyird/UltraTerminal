@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   Button,
   Dropdown,
@@ -21,7 +21,7 @@ import {
   SessionFilesButton,
   SessionRestartControl,
 } from "../../components/session_actions";
-import { useDesktops, type DesktopEntry } from "../../store/desktops";
+import { useDesktops, type SessionEntry } from "../../store/desktops";
 import { useAuth } from "../../store/auth";
 import {
   loadDesktopPreferences,
@@ -39,7 +39,7 @@ import { requestApproval } from "../identity/identity.service";
 import { useApprovals } from "../../store/devices";
 import { TerminalPanel } from "../terminal";
 
-type DesktopOnlyEntry = Extract<DesktopEntry, { kind: "desktop" }>;
+type DesktopOnlyEntry = Extract<SessionEntry, { kind: "desktop" }>;
 
 export function DesktopWorkspace() {
   const { pathname } = useLocation();
@@ -116,7 +116,6 @@ function DesktopPanel({
   onClose: () => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const cursor = useRef<HTMLCanvasElement>(null);
   const session = useRef<DesktopSession | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -284,12 +283,11 @@ function DesktopPanel({
     setCustomResolutionSupported(false);
     setAudioState("unsupported");
     resolutionRestored.current = false;
-    if (!canvas.current || !cursor.current) return;
+    if (!canvas.current) return;
     try {
       session.current = new DesktopSession(
         currentTicket,
         canvas.current,
-        cursor.current,
         (message) => {
           if (live) setStatus(message);
         },
@@ -470,7 +468,7 @@ function DesktopPanel({
       aria-hidden={!visible}
     >
       <div
-        className="desktop-toolbar flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-1.5 max-md:px-2"
+        className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-1.5 max-md:px-2"
         hidden={fullscreen}
       >
         {entry.ticket.writeControl && (
@@ -653,29 +651,17 @@ function DesktopPanel({
             tabIndex={entry.ticket.writeControl ? 0 : -1}
             aria-label={`${entry.device.name} 远程画面`}
           />
-          <canvas
-            ref={cursor}
-            className="pointer-events-none absolute inset-0"
-            aria-hidden="true"
-          />
         </div>
-        <div
-          className={`pointer-events-none absolute inset-0 flex items-center justify-center bg-[#111317]/35 backdrop-blur-md transition-opacity duration-200 ease-out ${
-            resizingTarget && !ended && sample?.width
-              ? "opacity-100"
-              : "opacity-0"
-          }`}
-          aria-hidden={!resizingTarget}
-        >
-          <div className="flex items-center gap-2.5 rounded-full border border-white/15 bg-black/55 px-4 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-md">
-            <span className="size-3.5 animate-spin rounded-full border-2 border-white/25 border-t-white" />
-            <span>
-              {resizingTarget
-                ? `正在适配 ${resizingTarget.width} × ${resizingTarget.height}`
-                : ""}
-            </span>
+        {resizingTarget && !ended && sample?.width && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#111317]/35 backdrop-blur-md">
+            <div className="flex items-center gap-2.5 rounded-full border border-white/15 bg-black/55 px-4 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+              <span className="size-3.5 animate-spin rounded-full border-2 border-white/25 border-t-white" />
+              <span>
+                {`正在适配 ${resizingTarget.width} × ${resizingTarget.height}`}
+              </span>
+            </div>
           </div>
-        </div>
+        )}
         {(ended || !sample?.width) && (
           <div
             className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-[#111317] text-sm text-zinc-300"
@@ -738,7 +724,7 @@ function DesktopPanel({
   );
 }
 
-function DesktopStatsBadge({
+const DesktopStatsBadge = memo(function DesktopStatsBadge({
   sample,
   bitrate,
 }: {
@@ -752,4 +738,4 @@ function DesktopStatsBadge({
       </span>
     </div>
   );
-}
+});

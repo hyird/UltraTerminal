@@ -27,15 +27,19 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     asio::ip::udp::socket socket;
     asio::steady_timer connectDeadline;
     asio::steady_timer eventTimer;
+    asio::steady_timer readWaitTimer;
+    asio::steady_timer writeWaitTimer;
     asio::steady_timer* readWaiter = nullptr;
     asio::steady_timer* writeWaiter = nullptr;
     std::string sendBuffer;
+    Clock::time_point scheduledDeadline{Clock::time_point::min()};
     std::uint64_t eventGeneration = 0;
     bool started = false, connected = false, cancelled = false;
     bool reading = false, writing = false;
+    bool eventArmed = false, scheduledWrite = false;
 
     State(ruvia::event_loop loop, ConnectionConfig settings, std::size_t limit)
-        : config(std::move(settings)), maximum(limit), resolver(loop.executor()), socket(loop.executor()), connectDeadline(loop.executor()), eventTimer(loop.executor()) {
+        : config(std::move(settings)), maximum(limit), resolver(loop.executor()), socket(loop.executor()), connectDeadline(loop.executor()), eventTimer(loop.executor()), readWaitTimer(loop.executor()), writeWaitTimer(loop.executor()) {
         if (config.host.empty() || config.host.find('\0') != std::string::npos || maximum == 0 || maximum > protocol::kMaximumMessageBytes || config.connectTimeout <= std::chrono::seconds::zero()) {
             throw std::invalid_argument("Invalid QUIC configuration");
         }
@@ -58,9 +62,12 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         cancelled = true;
         connected = false;
+        eventArmed = false;
         resolver.cancel();
         connectDeadline.cancel();
         eventTimer.cancel();
+        readWaitTimer.cancel();
+        writeWaitTimer.cancel();
         if (readWaiter) {
             readWaiter->cancel();
         }
@@ -75,20 +82,36 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         if (!connected || cancelled) {
             return;
         }
-        const auto generation = ++eventGeneration;
-        asio::error_code ignored;
-        socket.cancel(ignored);
-        eventTimer.cancel();
         timeval timeout{};
         int infinite = 0;
         if (SSL_get_event_timeout(connection.get(), &timeout, &infinite) != 1) {
             throw std::runtime_error("Cannot read QUIC event deadline");
         }
-        eventTimer.expires_at(infinite ? Clock::time_point::max() : Clock::now() + std::chrono::seconds(timeout.tv_sec) + std::chrono::microseconds(timeout.tv_usec));
+        const auto now = Clock::now();
+        const auto nextDeadline = infinite ? Clock::time_point::max() : now + std::chrono::seconds(timeout.tv_sec) + std::chrono::microseconds(timeout.tv_usec);
+        const bool writeDesired = SSL_net_write_desired(connection.get()) != 0;
+        if (eventArmed && writeDesired == scheduledWrite) {
+            if (infinite && scheduledDeadline == Clock::time_point::max()) {
+                return;
+            }
+            if (!infinite && scheduledDeadline != Clock::time_point::max() &&
+                std::chrono::abs(nextDeadline - scheduledDeadline) <= std::chrono::milliseconds(1)) {
+                return;
+            }
+        }
+        const auto generation = ++eventGeneration;
+        asio::error_code ignored;
+        socket.cancel(ignored);
+        eventTimer.cancel();
+        scheduledDeadline = nextDeadline;
+        scheduledWrite = writeDesired;
+        eventArmed = true;
+        eventTimer.expires_at(nextDeadline);
         const auto ready = [self = shared_from_this(), generation](const asio::error_code& error) {
             if (self->cancelled || generation != self->eventGeneration || error == asio::error::operation_aborted) {
                 return;
             }
+            self->eventArmed = false;
             if (error) {
                 self->cancel();
                 return;
@@ -110,7 +133,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                 self->cancel();
             }
         };
-        socket.async_wait(SSL_net_write_desired(connection.get()) ? asio::ip::udp::socket::wait_write : asio::ip::udp::socket::wait_read, ready);
+        socket.async_wait(writeDesired ? asio::ip::udp::socket::wait_write : asio::ip::udp::socket::wait_read, ready);
         eventTimer.async_wait(ready);
     }
     asio::awaitable<bool> wait(Clock::time_point deadline, bool write = false) {
@@ -118,7 +141,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             co_return false;
         }
         if (connected) {
-            asio::steady_timer timer(socket.get_executor());
+            auto& timer = write ? writeWaitTimer : readWaitTimer;
             timer.expires_at(deadline);
             auto*& slot = write ? writeWaiter : readWaiter;
             slot = &timer;
@@ -358,6 +381,21 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
+    static asio::awaitable<void> sendFramed(std::shared_ptr<State> self, std::string framedBytes) {
+        if (!self->connected || self->writing || framedBytes.size() <= protocol::kStreamHeaderBytes || framedBytes.size() > protocol::kStreamHeaderBytes + self->maximum) {
+            throw std::runtime_error("Invalid QUIC framed write state or size");
+        }
+        self->writing = true;
+        try {
+            const auto deadline = Clock::now() + std::chrono::seconds(60);
+            co_await self->transfer(framedBytes.data(), framedBytes.size(), true, deadline);
+            self->writing = false;
+        } catch (...) {
+            self->writing = false;
+            self->cancel();
+            throw;
+        }
+    }
     static asio::awaitable<std::string> receive(std::shared_ptr<State> self) {
         if (!self->connected || self->reading) {
             throw std::runtime_error("Invalid QUIC read state");
@@ -365,12 +403,13 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         self->reading = true;
         try {
             protocol::StreamHeader header{};
-            co_await self->transfer(reinterpret_cast<char*>(header.data()), header.size(), false, Clock::time_point::max());
+            co_await self->transfer(reinterpret_cast<char*>(header.data()), header.size(), false, Clock::time_point::max(), false);
             const auto length = protocol::decodeStreamHeader(header, self->maximum);
             if (!length) {
                 throw std::runtime_error("Invalid QUIC record length");
             }
-            std::string bytes(*length, '\0');
+            std::string bytes;
+            bytes.resize_and_overwrite(*length, [](char*, std::size_t n) noexcept { return n; });
             // A lossy link may still make steady progress on a large record.
             // Bound stalls separately from total assembly time and byte limits.
             co_await self->transfer(bytes.data(), bytes.size(), false, Clock::now() + std::chrono::seconds(60));
@@ -387,6 +426,7 @@ QuicTransport::QuicTransport(ruvia::event_loop loop, const ConnectionConfig& con
 QuicTransport::~QuicTransport() { state_->cancel(); }
 asio::awaitable<bool> QuicTransport::connect() { return State::connect(state_); }
 asio::awaitable<void> QuicTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }
+asio::awaitable<void> QuicTransport::sendFramed(std::string framedBytes) { return State::sendFramed(state_, std::move(framedBytes)); }
 asio::awaitable<std::string> QuicTransport::receive() { return State::receive(state_); }
 asio::awaitable<void> QuicTransport::close() { return State::close(state_); }
 void QuicTransport::cancel() { state_->cancel(); }

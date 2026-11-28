@@ -25,7 +25,6 @@ class DesktopPipelineBuffer {
         wire::DesktopPipelineSample result;
         result.set_generation(message.generation());
         result.set_frame_id(message.frame_id());
-        result.set_batch_id(0);
         result.set_source(source);
         return result;
     }

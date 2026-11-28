@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -257,56 +258,68 @@ std::wstring queryDisplayDeviceString(std::wstring_view gdiDeviceName) {
     return {};
 }
 
-ComPtr<IDXGIFactory1> createDxgiFactory() noexcept {
-    ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        return nullptr;
-    }
-    return factory;
-}
-
-bool adapterIsHardwareGpu(const LUID& adapterId, std::wstring_view gdiDeviceName, IDXGIFactory1* cachedFactory = nullptr) {
-    ComPtr<IDXGIFactory1> ownedFactory;
-    IDXGIFactory1* factory = cachedFactory;
-    if (!factory) {
-        ownedFactory = createDxgiFactory();
-        factory = ownedFactory.Get();
-    }
-    if (factory) {
-        for (UINT i = 0;; ++i) {
-            ComPtr<IDXGIAdapter1> adapter;
-            if (factory->EnumAdapters1(i, &adapter) != S_OK) {
-                break;
-            }
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
-                desc.AdapterLuid.LowPart == adapterId.LowPart &&
-                desc.AdapterLuid.HighPart == adapterId.HighPart) {
-                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
-                    return false;
+class DisplayAdapterClassifier {
+  public:
+    DisplayAdapterClassifier() {
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory_))) && factory_) {
+            for (UINT i = 0;; ++i) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory_->EnumAdapters1(i, &adapter) != S_OK) {
+                    break;
                 }
-                if (isUltraterimalIddAdapter(desc.Description)) {
-                    return false;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                    const bool isIdd = isUltraterimalIddAdapter(desc.Description);
+                    const bool isHw = !isIdd && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                                      !isSoftwareDisplayAdapter(desc.Description, desc.VendorId);
+                    adapters_.push_back({desc.AdapterLuid, isIdd, isHw});
                 }
-                return !isSoftwareDisplayAdapter(desc.Description, desc.VendorId);
             }
         }
     }
-    const auto deviceString = queryDisplayDeviceString(gdiDeviceName);
-    if (deviceString.empty() || isUltraterimalIddAdapter(deviceString)) {
-        return false;
-    }
-    return !isSoftwareDisplayAdapter(deviceString, 0);
-}
 
-bool pathIsUltraterimalIdd(const DISPLAYCONFIG_PATH_INFO& path) {
-    const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-    if (!gdiName.empty() && isDisplayUltraterimalIdd(gdiName)) {
-        return true;
+    bool isHardwareGpu(const LUID& adapterId, std::wstring_view gdiDeviceName) const {
+        for (const auto& entry : adapters_) {
+            if (sameLuid(entry.luid, adapterId)) {
+                return entry.isHardware;
+            }
+        }
+        const auto deviceString = queryDisplayDeviceString(gdiDeviceName);
+        if (deviceString.empty() || isUltraterimalIddAdapter(deviceString)) {
+            return false;
+        }
+        return !isSoftwareDisplayAdapter(deviceString, 0);
     }
-    const auto adapterPath = queryDisplayAdapterName(path.sourceInfo.adapterId);
-    return containsIgnoreCase(adapterPath, L"ultraterimalidd");
-}
+
+    bool pathIsIdd(const DISPLAYCONFIG_PATH_INFO& path) {
+        const auto luid = path.sourceInfo.adapterId;
+        for (const auto& entry : adapters_) {
+            if (sameLuid(entry.luid, luid) && entry.isIdd) {
+                return true;
+            }
+        }
+        for (const auto& cached : iddLuidCache_) {
+            if (sameLuid(cached.first, luid)) {
+                return cached.second;
+            }
+        }
+        const auto gdiName = queryDisplaySourceGdiName(luid, path.sourceInfo.id);
+        const bool isIdd = (!gdiName.empty() && isDisplayUltraterimalIdd(gdiName)) ||
+                           containsIgnoreCase(queryDisplayAdapterName(luid), L"ultraterimalidd");
+        iddLuidCache_.push_back({luid, isIdd});
+        return isIdd;
+    }
+
+  private:
+    struct AdapterEntry {
+        LUID luid{};
+        bool isIdd = false;
+        bool isHardware = false;
+    };
+    ComPtr<IDXGIFactory1> factory_;
+    std::vector<AdapterEntry> adapters_;
+    std::vector<std::pair<LUID, bool>> iddLuidCache_;
+};
 
 } // namespace
 
@@ -373,7 +386,7 @@ bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth, std::uint32
         modes.resize(modeCount);
 
         bool hasHardwareActive = false;
-        const auto dxgiFactory = createDxgiFactory();
+        DisplayAdapterClassifier classifier;
         std::size_t activePathCount = 0;
         const DISPLAYCONFIG_PATH_INFO* iddCandidate = nullptr;
         bool iddAlreadyActive = false;
@@ -384,7 +397,7 @@ bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth, std::uint32
 
         for (const auto& path : paths) {
             const bool isActive = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
-            const bool isIdd = pathIsUltraterimalIdd(path);
+            const bool isIdd = classifier.pathIsIdd(path);
             if (isIdd) {
                 if (!iddCandidate || isActive) {
                     iddCandidate = &path;
@@ -407,7 +420,7 @@ bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth, std::uint32
                 ++activePathCount;
                 if (!isIdd) {
                     const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-                    if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
+                    if (classifier.isHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
                         hasHardwareActive = true;
                     }
                     if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
@@ -517,17 +530,17 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
 
         bool iddActive = false;
         bool hasHardwareActive = false;
-        const auto dxgiFactory = createDxgiFactory();
+        DisplayAdapterClassifier classifier;
         for (const auto& path : allPaths) {
             if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) {
                 continue;
             }
-            if (pathIsUltraterimalIdd(path)) {
+            if (classifier.pathIsIdd(path)) {
                 iddActive = true;
                 continue;
             }
             const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
+            if (classifier.isHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
                 hasHardwareActive = true;
             }
         }
@@ -559,7 +572,7 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
             if (!restorePaths.empty()) {
                 bool savedHasNonIdd = false;
                 for (const auto& path : restorePaths) {
-                    if (!pathIsUltraterimalIdd(path)) {
+                    if (!classifier.pathIsIdd(path)) {
                         savedHasNonIdd = true;
                         break;
                     }
@@ -601,11 +614,11 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
         };
 
         for (const auto& path : allPaths) {
-            if (!path.targetInfo.targetAvailable || pathIsUltraterimalIdd(path)) {
+            if (!path.targetInfo.targetAvailable || classifier.pathIsIdd(path)) {
                 continue;
             }
             const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
+            if (classifier.isHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
                 addUnique(hardwareCandidates, path);
             } else {
                 addUnique(fallbackCandidates, path);
@@ -641,13 +654,7 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
     }
 }
 
-struct DesktopDisplayTopologyLease::State {
-    DWORD pid = 0;
-    bool acquired = false;
-};
-
-DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std::make_unique<State>()) {
-    state_->pid = GetCurrentProcessId();
+DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : pid_(GetCurrentProcessId()) {
     ScopedSharedTopologyTable shared(2000);
     if (!shared.locked()) {
         return;
@@ -655,7 +662,7 @@ DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std
     auto* table = shared.table();
     bool present = false;
     for (auto& slot : table->pids) {
-        if (slot == state_->pid) {
+        if (slot == pid_) {
             present = true;
         } else if (slot != 0 && !isProcessAlive(slot)) {
             slot = 0;
@@ -664,17 +671,17 @@ DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std
     if (!present) {
         for (auto& slot : table->pids) {
             if (slot == 0) {
-                slot = state_->pid;
+                slot = pid_;
                 present = true;
                 break;
             }
         }
     }
-    state_->acquired = present;
+    acquired_ = present;
 }
 
 DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
-    if (!state_ || !state_->acquired) {
+    if (!acquired_) {
         return;
     }
     bool shouldRestore = false;
@@ -684,7 +691,7 @@ DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
             auto* table = shared.table();
             std::size_t liveCount = 0;
             for (auto& slot : table->pids) {
-                if (slot == state_->pid || (slot != 0 && !isProcessAlive(slot))) {
+                if (slot == pid_ || (slot != 0 && !isProcessAlive(slot))) {
                     slot = 0;
                 } else if (slot != 0) {
                     ++liveCount;

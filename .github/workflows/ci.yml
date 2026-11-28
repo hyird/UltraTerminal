@@ -105,7 +105,6 @@ jobs:
           toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
           toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
           vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
-          cache-scope: agent
           cache-scope: server
       - name: Check C++ formatting
         run: |
@@ -137,6 +136,7 @@ jobs:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: ${{ steps.setup.outputs.vcpkg-cache-key }}
       - name: Build
+        id: build
         run: |
           ccache --zero-stats
           cmake --build build/linux-server --parallel "$(nproc)"
@@ -144,7 +144,7 @@ jobs:
       - name: Functional unit tests
         run: ctest --test-dir build/linux-server --no-tests=error -L unit --output-on-failure --output-junit "$GITHUB_WORKSPACE/build/linux-server/test-results.xml"
       - name: Save compiler cache
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.setup.outputs.compiler-cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.setup.outputs.compiler-cache-hit != 'true' && steps.build.outcome == 'success' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -241,6 +241,7 @@ jobs:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: ${{ steps.setup.outputs.vcpkg-cache-key }}
       - name: Build
+        id: build
         run: |
           ccache --zero-stats
           cmake --build build/linux-agent --parallel "$(nproc)"
@@ -248,7 +249,7 @@ jobs:
       - name: Functional unit tests
         run: ctest --test-dir build/linux-agent --no-tests=error -L unit --output-on-failure --output-junit "$GITHUB_WORKSPACE/build/linux-agent/test-results.xml"
       - name: Save compiler cache
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.setup.outputs.compiler-cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.setup.outputs.compiler-cache-hit != 'true' && steps.build.outcome == 'success' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
@@ -365,7 +366,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/**') }}
+          key: vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-${{ hashFiles('vcpkg.json', 'cmake/**') }}
           restore-keys: |
             vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-
             vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-

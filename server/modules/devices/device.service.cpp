@@ -205,10 +205,6 @@ ruvia::task<std::optional<bool>> DeviceService::systemRestartPermission(ruvia::d
     }
     co_return dbField<bool>(rows[0][0]);
 }
-ruvia::task<bool> DeviceService::restartDispatchAllowed(ruvia::db_executor db, std::string userId, std::string deviceId) const {
-    const auto rows = co_await db.query("SELECT 1 FROM devices d JOIN device_grants g ON g.device_id=d.id JOIN users u ON u.id=g.user_id WHERE d.id=? AND g.user_id=? AND (g.desktop AND g.write_control AND d.owner_id=g.user_id) AND d.revoked_at IS NULL AND NOT u.disabled", deviceId, userId);
-    co_return !rows.empty();
-}
 ruvia::task<std::optional<RestartOperation>> DeviceService::restartByIdempotencyKey(ruvia::db_executor db, std::string userId, std::string deviceId, std::string idempotencyKey) const {
     if (idempotencyKey.empty() || idempotencyKey.size() > 128 || idempotencyKey.find('\0') != std::string_view::npos) {
         co_return std::nullopt;
@@ -301,12 +297,6 @@ ruvia::task<void> DeviceService::updateRestart(ruvia::db_executor db, std::strin
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',?,?)", dbField<std::string>(rows[0][0]), dbField<std::string>(rows[0][1]), status == "ACCEPTED", status);
     }
     co_await tx.commit();
-}
-ruvia::task<void> DeviceService::confirmRestart(ruvia::db_executor, std::string, std::uint64_t) const {
-    // Wall-clock/uptime deltas cannot prove a Windows reboot: clock correction and
-    // Agent-only restarts produce indistinguishable observations. Keep operations
-    // ACCEPTED until the control protocol carries reliable boot evidence.
-    co_return;
 }
 ruvia::task<void> DeviceService::recoverRestarts(ruvia::db_executor db) const {
     auto tx = co_await db.begin_transaction(kReadCommitted);

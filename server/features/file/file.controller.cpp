@@ -10,9 +10,8 @@
 #include <string_view>
 #include <vector>
 
-#include <spdlog/spdlog.h>
-
 #include "common/http.h"
+#include "common/log.h"
 #include "config/server.runtime.h"
 #include "middleware/authentication.h"
 #include "ultraterimal/protocol/file.protocol.h"
@@ -272,19 +271,20 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
         if (!frame) {
             throw std::runtime_error("file_download_protocol_error");
         }
-        if (frame->has_chunk()) {
-            if (!frame->chunk().data().empty()) {
-                const auto chunkBytes = frame->chunk().data().size();
+        auto mutableFrame = std::move(*frame);
+        if (mutableFrame.has_chunk()) {
+            if (!mutableFrame.chunk().data().empty()) {
+                const auto chunkBytes = mutableFrame.chunk().data().size();
                 if (!contentLength.empty() && totalWritten + chunkBytes > meta.size()) {
                     throw std::runtime_error("file_download_length_exceeded");
                 }
-                co_await writer.write(std::string(frame->chunk().data()));
+                co_await writer.write(std::move(*mutableFrame.mutable_chunk()->mutable_data()));
                 totalWritten += chunkBytes;
             }
-        } else if (frame->has_finish()) {
-            if (!frame->finish().success()) {
-                spdlog::warn("file_download_failed device_id={} user_id={} error={}", deviceId, user.id, protocol::fileErrorCodeName(frame->finish().error()));
-                co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", false, std::string(protocol::fileErrorCodeName(frame->finish().error())));
+        } else if (mutableFrame.has_finish()) {
+            if (!mutableFrame.finish().success()) {
+                log::warn("file_download_failed device_id={} user_id={} error={}", deviceId, user.id, protocol::fileErrorCodeName(mutableFrame.finish().error()));
+                co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", false, std::string(protocol::fileErrorCodeName(mutableFrame.finish().error())));
                 throw std::runtime_error("file_download_agent_error");
             }
             if (!contentLength.empty() && totalWritten != meta.size()) {
@@ -293,7 +293,7 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
             }
             co_await writer.finish();
             co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", true, meta.archive_zip() ? "zip" : "file");
-            spdlog::info("file_download_completed device_id={} user_id={} zip={} bytes={}", deviceId, user.id, meta.archive_zip(), frame->finish().bytes_transferred());
+            log::info("file_download_completed device_id={} user_id={} zip={} bytes={}", deviceId, user.id, meta.archive_zip(), mutableFrame.finish().bytes_transferred());
             co_return;
         } else {
             throw std::runtime_error("file_download_unexpected_frame");
@@ -404,7 +404,7 @@ ruvia::task<ruvia::http_response> FileController::upload(ruvia::context& context
     }
 
     co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.upload", true, overwrite ? "overwrite" : "create");
-    spdlog::info("file_upload_completed device_id={} user_id={} bytes={}", deviceId, user.id, finalFrame->finish().bytes_transferred());
+    log::info("file_upload_completed device_id={} user_id={} bytes={}", deviceId, user.id, finalFrame->finish().bytes_transferred());
     FileUploadResponse response;
     response.set<"filename">(filename);
     response.set<"bytes_transferred">(finalFrame->finish().bytes_transferred());

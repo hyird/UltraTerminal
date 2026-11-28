@@ -211,7 +211,8 @@ ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia:
     }
     const std::string hash = tokenHash(bearerToken);
     const auto rows = co_await db.query(
-        "SELECT t.id,t.name,t.scopes,t.device_ids,u.id,u.username,u.role "
+        "SELECT t.id,t.scopes,t.device_ids,u.id,u.username,u.role,"
+        "(t.last_used_at IS NULL OR t.last_used_at<=UTC_TIMESTAMP(6)-INTERVAL 60 SECOND) "
         "FROM api_tokens t JOIN users u ON u.id=t.user_id "
         "WHERE t.token_hash=? AND t.revoked_at IS NULL "
         "AND (t.expires_at IS NULL OR t.expires_at>UTC_TIMESTAMP(6)) AND NOT u.disabled",
@@ -221,26 +222,27 @@ ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia:
     }
     AuthenticatedToken auth;
     auth.id = dbField<std::string>(rows[0][0]);
-    auth.name = dbField<std::string>(rows[0][1]);
-    auth.scopes = splitCsv(dbField<std::string>(rows[0][2]));
-    auth.deviceIds = splitCsv(dbField<std::string>(rows[0][3]));
+    auth.scopes = splitCsv(dbField<std::string>(rows[0][1]));
+    auth.deviceIds = splitCsv(dbField<std::string>(rows[0][2]));
     auth.user = UserIdentity{
+        dbField<std::string>(rows[0][3]),
         dbField<std::string>(rows[0][4]),
         dbField<std::string>(rows[0][5]),
-        dbField<std::string>(rows[0][6]),
         {},
     };
-    try {
-        (void)co_await db.execute(
-            "UPDATE api_tokens SET last_used_at=UTC_TIMESTAMP(6) "
-            "WHERE id=? AND (last_used_at IS NULL OR last_used_at<=UTC_TIMESTAMP(6)-INTERVAL 60 SECOND)",
-            auth.id);
-    } catch (...) {
+    if (dbField<bool>(rows[0][6])) {
+        try {
+            (void)co_await db.execute(
+                "UPDATE api_tokens SET last_used_at=UTC_TIMESTAMP(6) "
+                "WHERE id=? AND (last_used_at IS NULL OR last_used_at<=UTC_TIMESTAMP(6)-INTERVAL 60 SECOND)",
+                auth.id);
+        } catch (...) {
+        }
     }
     co_return auth;
 }
 
-ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
+ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, const AuthenticatedToken& token, std::string deviceId,
                                                 std::string_view requiredScope, bool requireWrite) const {
     if (!validIdentifier(deviceId) || !token.hasScope(requiredScope) || !token.allowsDevice(deviceId)) {
         co_return false;
@@ -259,7 +261,7 @@ ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, Authentic
     co_return !rows.empty();
 }
 
-ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
+ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, const AuthenticatedToken& token, std::string deviceId,
                                               std::string toolName, bool success, std::string reason) const {
     try {
         const std::string event = ("mcp." + toolName).substr(0, 128);

@@ -15,7 +15,6 @@ class SoftwareVideoEncoder {
     explicit SoftwareVideoEncoder(VideoEncoderConfig config);
     ~SoftwareVideoEncoder();
     void setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
-    void setDetail(bool sharp);
     SoftwareVideoEncoder(const SoftwareVideoEncoder&) = delete;
     SoftwareVideoEncoder& operator=(const SoftwareVideoEncoder&) = delete;
     std::expected<EncodedVideoFrame, VideoEncodeError> encodeI420(std::span<const std::uint8_t> i420,

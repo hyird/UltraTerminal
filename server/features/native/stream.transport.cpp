@@ -5,6 +5,7 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <cstring>
 #include <stdexcept>
 
 #include <openssl/ssl.h>
@@ -40,6 +41,15 @@ class TlsStream final : public NativeStream {
         co_await asio::async_write(socket_, asio::buffer(bytes.data(), bytes.size()), asio::use_awaitable);
     }
     asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
+        if (header.size() + payload.size() <= 16384) {
+            std::array<std::byte, 16384> combined;
+            std::memcpy(combined.data(), header.data(), header.size());
+            if (!payload.empty()) {
+                std::memcpy(combined.data() + header.size(), payload.data(), payload.size());
+            }
+            co_await write(std::span<const std::byte>(combined.data(), header.size() + payload.size()));
+            co_return;
+        }
         const std::array<asio::const_buffer, 2> buffers{
             asio::buffer(header.data(), header.size()),
             asio::buffer(payload.data(), payload.size()),

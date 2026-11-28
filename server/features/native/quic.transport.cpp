@@ -30,6 +30,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     struct Waiter {
         SSL* connection = nullptr;
         asio::steady_timer* timer = nullptr;
+        std::uint64_t events = 0;
     };
     std::vector<Waiter> waiters;
     std::vector<SSL*> connections;
@@ -84,6 +85,46 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             }
         }
     }
+    void wakeReadyWaiters() {
+        if (waiters.empty()) {
+            return;
+        }
+        std::vector<SSL_POLL_ITEM> items;
+        std::vector<std::size_t> pollIndices;
+        items.reserve(waiters.size());
+        pollIndices.reserve(waiters.size());
+        for (std::size_t i = 0; i < waiters.size(); ++i) {
+            if (waiters[i].events == 0) {
+                waiters[i].timer->cancel();
+                continue;
+            }
+            SSL_POLL_ITEM item{};
+            item.desc = SSL_as_poll_descriptor(waiters[i].connection);
+            item.events = waiters[i].events;
+            items.push_back(item);
+            pollIndices.push_back(i);
+        }
+        if (items.empty()) {
+            return;
+        }
+        static constexpr timeval kZeroTimeout{0, 0};
+        std::size_t readyCount = 0;
+        if (SSL_poll(items.data(), items.size(), sizeof(SSL_POLL_ITEM), &kZeroTimeout, SSL_POLL_FLAG_NO_HANDLE_EVENTS, &readyCount) != 1) {
+            for (const auto idx : pollIndices) {
+                waiters[idx].timer->cancel();
+            }
+            return;
+        }
+        if (readyCount == 0) {
+            return;
+        }
+        // Snapshot waiter timers by index while canceling because cancellations only post onto the same loop.
+        for (std::size_t k = 0; k < items.size(); ++k) {
+            if (items[k].revents != 0) {
+                waiters[pollIndices[k]].timer->cancel();
+            }
+        }
+    }
     void wake() {
         for (const auto& entry : waiters) {
             entry.timer->cancel();
@@ -108,13 +149,28 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 SSL_set_event_handling_mode(connection_.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
                 throw std::runtime_error("Cannot configure nonblocking QUIC stream");
             }
+            if (BIO* rbio = SSL_get_rbio(connection_.get())) {
+                std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> addr(BIO_ADDR_new(), BIO_ADDR_free);
+                if (addr && BIO_dgram_get_peer(rbio, addr.get()) > 0) {
+                    if (char* host = BIO_ADDR_hostname_string(addr.get(), 1)) {
+                        peerAddress_.assign(host);
+                        OPENSSL_free(host);
+                    }
+                }
+            }
             owner_->addConnection(connection_.get());
         }
+        std::string remoteAddress() const override { return peerAddress_; }
         ~Stream() override {
             abortConnection();
             owner_->removeConnection(connection_.get());
             owner_->timer.cancel();
         }
+        static constexpr std::uint64_t kAlwaysWake = 0;
+        static constexpr std::uint64_t kReadEvents =
+            SSL_POLL_EVENT_RE | SSL_POLL_EVENT_ISB | SSL_POLL_EVENT_ISU | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ECD | SSL_POLL_EVENT_F;
+        static constexpr std::uint64_t kWriteEvents =
+            SSL_POLL_EVENT_WE | SSL_POLL_EVENT_OSB | SSL_POLL_EVENT_OSU | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ECD | SSL_POLL_EVENT_F;
         asio::awaitable<void> handshake() override {
             while (!SSL_is_init_finished(connection_.get())) {
                 requireOpen();
@@ -122,7 +178,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 const int result = SSL_do_handshake(connection_.get());
                 if (result != 1) {
                     requireRetry(result);
-                    co_await wait(readWake_);
+                    co_await wait(readWake_, kAlwaysWake);
                 }
             }
             const unsigned char* selected = nullptr;
@@ -144,7 +200,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                     owner_->timer.cancel();
                 } else {
                     requireRetry(result);
-                    co_await wait(readWake_);
+                    co_await wait(readWake_, kReadEvents);
                 }
             }
         }
@@ -163,13 +219,13 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                     bytes = bytes.subspan(sent);
                 } else {
                     requireRetry(result);
-                    co_await wait(writeWake_);
+                    co_await wait(writeWake_, kWriteEvents);
                 }
             }
         }
         asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
             if (header.size() + payload.size() <= 4096) {
-                std::array<std::byte, 4096> combined{};
+                std::array<std::byte, 4096> combined;
                 std::memcpy(combined.data(), header.data(), header.size());
                 if (!payload.empty()) {
                     std::memcpy(combined.data() + header.size(), payload.data(), payload.size());
@@ -212,7 +268,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                     previousShutdown = shutdown;
                     owner_->timer.cancel();
                 }
-                co_await wait(readWake_, deadline);
+                co_await wait(readWake_, kAlwaysWake, deadline);
             }
             abortConnection();
         }
@@ -238,14 +294,14 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 throw std::runtime_error("Native QUIC stream failed");
             }
         }
-        asio::awaitable<void> wait(asio::steady_timer& timer) {
+        asio::awaitable<void> wait(asio::steady_timer& timer, std::uint64_t events) {
             requireOpen();
-            co_await wait(timer, std::chrono::steady_clock::time_point::max());
+            co_await wait(timer, events, std::chrono::steady_clock::time_point::max());
             requireOpen();
         }
-        asio::awaitable<void> wait(asio::steady_timer& timer, std::chrono::steady_clock::time_point deadline) {
+        asio::awaitable<void> wait(asio::steady_timer& timer, std::uint64_t events, std::chrono::steady_clock::time_point deadline) {
             timer.expires_at(deadline);
-            owner_->waiters.push_back({connection_.get(), &timer});
+            owner_->waiters.push_back({connection_.get(), &timer, events});
             struct Registration {
                 State& owner;
                 asio::steady_timer* timer;
@@ -266,6 +322,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         std::shared_ptr<State> owner_;
         std::unique_ptr<SSL, decltype(&SSL_free)> connection_;
         asio::steady_timer readWake_, writeWake_;
+        std::string peerAddress_;
         bool closed_ = false;
     };
     static asio::awaitable<void> run(std::shared_ptr<State> self) {
@@ -285,7 +342,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 for (auto* connection : self->connections) {
                     (void)SSL_handle_events(connection);
                 }
-                self->wake();
+                self->wakeReadyWaiters();
                 auto deadline = std::chrono::steady_clock::time_point::max();
                 bool writeDesired = false;
                 const auto inspect = [&](SSL* connection) {

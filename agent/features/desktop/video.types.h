@@ -14,8 +14,6 @@ struct VideoEncoderConfig {
     std::uint32_t height = 0;
     std::uint32_t bitrate = 4000000;
     std::uint32_t framesPerSecond = 30;
-    bool sharp = false;
-    std::vector<wire::VideoCodec> codecs{wire::AVC};
 };
 enum class VideoEncodeError { kInvalidPixels,
                               kInvalidTimestamp,
@@ -24,7 +22,7 @@ enum class VideoEncodeError { kInvalidPixels,
                               kFrameTooLarge,
                               kGpuUnavailable };
 struct EncodedVideoFrame {
-    std::vector<std::uint8_t> annexB;
+    std::string annexB;
     std::string codec; // WebCodecs codec string derived from emitted headers.
     std::uint64_t timestampMicroseconds = 0;
     bool keyFrame = false;
@@ -37,7 +35,6 @@ struct VideoFrameDescription {
 struct DesktopVideoStages {
     std::optional<std::uint32_t> workerQueue, acquireWait, sourceAge, pacingCreditWait;
     std::optional<std::uint32_t> gpuSyncWait, prepareCpu, videoEncode;
-    std::uint32_t coalescedCaptures = 0;
     std::uint32_t productionMicroseconds() const {
         const auto total = static_cast<std::uint64_t>(gpuSyncWait.value_or(0)) +
                            static_cast<std::uint64_t>(prepareCpu.value_or(0)) +

@@ -81,6 +81,12 @@ export class TerminalSession {
       if (this.closed) return;
       this.ready = false;
       this.closed = true;
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = undefined;
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+      this.outboundQueue.length = 0;
+      this.socket = null;
       if (!this.exited) {
         this.callbacks.onStatus(
           "disconnected",

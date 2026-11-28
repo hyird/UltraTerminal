@@ -185,13 +185,11 @@ enum class DesktopStage : std::size_t {
     kSourceAge,
     kPacingCreditWait,
     kGpuSyncWait,
-    kReadbackReady,
     kPrepareCpu,
     kVideoEncode,
     kBrowserReceiveQueue,
     kBrowserDecode,
     kBrowserCanvasSubmit,
-    kBrowserBaselineWait,
     kWorkerIpcWrite,
     kRelaySendQueueWait,
     kRelayNativeWrite,
@@ -202,12 +200,12 @@ enum class DesktopStage : std::size_t {
 };
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(DesktopStage::kCount)> kDesktopStageNames{
     "worker_queue", "acquire_wait", "source_age", "pacing_credit_wait", "gpu_sync_wait",
-    "readback_ready", "prepare_cpu", "video_encode",
-    "browser_receive_queue", "browser_decode", "browser_canvas_submit", "browser_baseline_wait",
+    "prepare_cpu", "video_encode",
+    "browser_receive_queue", "browser_decode", "browser_canvas_submit",
     "worker_ipc_write", "relay_send_queue_wait", "relay_native_write",
     "server_video_admission", "server_video_queue_wait", "server_video_ws_write"};
 struct DesktopFrameKey {
-    std::uint64_t generation = 0, frame = 0, batch = 0;
+    std::uint64_t generation = 0, frame = 0;
     bool operator==(const DesktopFrameKey&) const = default;
 };
 class DesktopPipelineDiagnostics {
@@ -229,7 +227,6 @@ class DesktopPipelineDiagnostics {
         DESKTOP_STAGE(source_age_microseconds, kSourceAge)
         DESKTOP_STAGE(pacing_credit_wait_microseconds, kPacingCreditWait)
         DESKTOP_STAGE(gpu_sync_wait_microseconds, kGpuSyncWait)
-        DESKTOP_STAGE(readback_ready_microseconds, kReadbackReady)
         DESKTOP_STAGE(prepare_cpu_microseconds, kPrepareCpu)
         DESKTOP_STAGE(video_encode_microseconds, kVideoEncode)
 #undef DESKTOP_STAGE
@@ -242,7 +239,6 @@ class DesktopPipelineDiagnostics {
         DESKTOP_STAGE(receive_queue_microseconds, kBrowserReceiveQueue)
         DESKTOP_STAGE(decode_microseconds, kBrowserDecode)
         DESKTOP_STAGE(canvas_submit_microseconds, kBrowserCanvasSubmit)
-        DESKTOP_STAGE(baseline_wait_microseconds, kBrowserBaselineWait)
 #undef DESKTOP_STAGE
     }
     bool known(DesktopFrameKey key) const {
@@ -252,10 +248,14 @@ class DesktopPipelineDiagnostics {
         expire(now);
         known_[nextKnown_] = key;
         nextKnown_ = (nextKnown_ + 1) % known_.size();
+        if (!pendingCount_) {
+            return;
+        }
         for (auto& entry : pending_) {
             if (entry && entry->key == key) {
                 observe(*entry);
                 entry.reset();
+                --pendingCount_;
             }
         }
     }
@@ -264,9 +264,13 @@ class DesktopPipelineDiagnostics {
         known_ = {};
         nextKnown_ = 0;
         expire(now);
+        if (!pendingCount_) {
+            return;
+        }
         for (auto& entry : pending_) {
             if (entry && entry->key.generation < value) {
                 entry.reset();
+                --pendingCount_;
                 ++dropped;
             }
         }
@@ -280,7 +284,7 @@ class DesktopPipelineDiagnostics {
         lastReport_ = now;
         dropped += report.dropped_samples();
         for (const auto& sample : report.samples()) {
-            const DesktopFrameKey key{sample.generation(), sample.frame_id(), sample.batch_id()};
+            const DesktopFrameKey key{sample.generation(), sample.frame_id()};
             // Source/field combinations are closed, not a generic trace surface.
             const bool worker = sample.source() == wire::DesktopPipelineSample::DESKTOP_WORKER;
             const bool relay = sample.source() == wire::DesktopPipelineSample::AGENT_RELAY;
@@ -319,20 +323,23 @@ class DesktopPipelineDiagnostics {
                 ++dropped;
             } else {
                 *vacant = entry;
+                ++pendingCount_;
             }
         }
     }
     void expire(Clock::time_point now = Clock::now()) {
+        if (!pendingCount_) {
+            return;
+        }
         for (auto& entry : pending_) {
             if (entry && now - entry->arrived >= std::chrono::seconds(2)) {
                 entry.reset();
+                --pendingCount_;
                 ++dropped;
             }
         }
     }
-    std::size_t pendingSamples() const {
-        return std::ranges::count_if(pending_, [](const auto& item) { return item.has_value(); });
-    }
+    std::size_t pendingSamples() const { return pendingCount_; }
     // 256 recent local durations per stage, independent of the legacy encoding
     // window. Fixed storage keeps per-session telemetry small and allocation-free.
     std::array<DesktopDurationWindow<256>, static_cast<std::size_t>(DesktopStage::kCount)> stages;
@@ -361,6 +368,7 @@ class DesktopPipelineDiagnostics {
     std::size_t nextKnown_ = 0;
     std::uint64_t generation_ = 0;
     std::array<std::optional<Pending>, 32> pending_{};
+    std::size_t pendingCount_ = 0;
     std::optional<Clock::time_point> lastReport_;
 };
 struct DesktopDiagnostics {

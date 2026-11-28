@@ -101,12 +101,9 @@ struct MediaEncoder::State {
         std::shared_ptr<std::atomic_bool> available = std::make_shared<std::atomic_bool>(true);
         ComPtr<IMFAsyncCallback> released;
     };
-    struct CachedInputView {
-        ID3D11Texture2D* texture = nullptr;
-        ComPtr<ID3D11VideoProcessorInputView> view;
-    };
     std::array<Surface, 4> surfaces;
-    std::vector<CachedInputView> inputViews;
+    ComPtr<IMFMediaBuffer> cpuInputBuffer;
+    DWORD cpuInputBufferSize = 0;
 
     explicit State(MediaEncoderConfig settings, ID3D11Device* graphicsDevice) : config(settings), device(graphicsDevice) {
         if (settings.width < 16 || settings.height < 16 || settings.width % 2 || settings.height % 2 ||
@@ -128,8 +125,7 @@ struct MediaEncoder::State {
         }
     }
     void initialize() {
-        const GUID format = config.codec == wire::HEVC ? MFVideoFormat_HEVC : config.codec == wire::AV1 ? MFVideoFormat_AV1
-                                                                                                        : MFVideoFormat_H264;
+        const GUID format = MFVideoFormat_H264;
         MFT_REGISTER_TYPE_INFO inputInfo{MFMediaType_Video, MFVideoFormat_NV12};
         MFT_REGISTER_TYPE_INFO outputInfo{MFMediaType_Video, format};
         struct Candidates {
@@ -177,10 +173,6 @@ struct MediaEncoder::State {
         if (SUCCEEDED(codec->IsSupported(&CODECAPI_AVEncMPVDefaultBPictureCount))) {
             require(codecValue(*codec.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0));
         }
-        if (config.sharp) {
-            // MaxQP is static: configure before streaming, recreate on changes.
-            require(codecValue(*codec.Get(), CODECAPI_AVEncVideoMaxQP, 18));
-        }
         DWORD inputs = 0, outputs = 0;
         require(transform->GetStreamCount(&inputs, &outputs));
         if (inputs != 1 || outputs != 1) {
@@ -195,8 +187,7 @@ struct MediaEncoder::State {
         require(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
         require(output->SetGUID(MF_MT_SUBTYPE, format));
         require(output->SetUINT32(MF_MT_AVG_BITRATE, config.bitrate));
-        const auto profile = config.codec == wire::HEVC ? static_cast<UINT32>(eAVEncH265VProfile_Main_420_8) : config.codec == wire::AV1 ? 0u
-                                                                                                                                         : static_cast<UINT32>(eAVEncH264VProfile_Base);
+        const auto profile = static_cast<UINT32>(eAVEncH264VProfile_Base);
         require(output->SetUINT32(MF_MT_MPEG2_PROFILE, profile));
         require(output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
         require(output->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
@@ -285,29 +276,6 @@ struct MediaEncoder::State {
 MediaEncoder::MediaEncoder(MediaEncoderConfig config, ID3D11Device* device) : state_(std::make_unique<State>(config, device)) { state_->initialize(); }
 MediaEncoder::~MediaEncoder() = default;
 bool MediaEncoder::gpu() const { return state_->device != nullptr; }
-std::expected<void, HRESULT> MediaEncoder::setDetail(bool sharp) {
-    auto& state = *state_;
-    if (state.failed) {
-        return std::unexpected(E_UNEXPECTED);
-    }
-    if (state.config.sharp == sharp) {
-        return {};
-    }
-    try {
-        auto config = state.config;
-        config.sharp = sharp;
-        MediaEncoder replacement(config, state.device.Get());
-        replacement.state_->lastTimestamp = state.lastTimestamp;
-        state_.swap(replacement.state_);
-        return {};
-    } catch (const std::system_error& error) {
-        state.failed = true;
-        return std::unexpected(static_cast<HRESULT>(error.code().value()));
-    } catch (const std::runtime_error&) {
-        state.failed = true;
-        return std::unexpected(E_FAIL);
-    }
-}
 std::expected<void, HRESULT> MediaEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
     auto& state = *state_;
     if (state.failed || !framesPerSecond || framesPerSecond > 120 || bitrate < 64000 || bitrate > 100000000) {
@@ -326,28 +294,41 @@ std::expected<void, HRESULT> MediaEncoder::setRate(std::uint32_t framesPerSecond
     return {};
 }
 std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encode(std::span<const std::uint8_t> nv12, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
-    if (nv12.size() != static_cast<std::size_t>(state_->config.width) * state_->config.height * 3 / 2 || gpu()) {
+    auto& state = *state_;
+    if (nv12.size() != static_cast<std::size_t>(state.config.width) * state.config.height * 3 / 2 || gpu()) {
         return std::unexpected(E_INVALIDARG);
     }
-    ComPtr<IMFMediaBuffer> memory;
     const auto size = static_cast<DWORD>(nv12.size());
-    auto status = state_->runtime.createBuffer(size, &memory);
+    bool reusable = false;
+    if (state.cpuInputBuffer && state.cpuInputBufferSize == size) {
+        state.cpuInputBuffer->AddRef();
+        reusable = state.cpuInputBuffer->Release() == 1;
+    }
+    HRESULT status = S_OK;
+    if (!reusable) {
+        state.cpuInputBuffer.Reset();
+        state.cpuInputBufferSize = 0;
+        status = state.runtime.createBuffer(size, &state.cpuInputBuffer);
+        if (SUCCEEDED(status)) {
+            state.cpuInputBufferSize = size;
+        }
+    }
     BYTE* data = nullptr;
     if (SUCCEEDED(status)) {
-        status = memory->Lock(&data, nullptr, nullptr);
+        status = state.cpuInputBuffer->Lock(&data, nullptr, nullptr);
     }
     if (FAILED(status)) {
         return std::unexpected(status);
     }
     std::memcpy(data, nv12.data(), size);
-    status = memory->Unlock();
+    status = state.cpuInputBuffer->Unlock();
     if (SUCCEEDED(status)) {
-        status = memory->SetCurrentLength(size);
+        status = state.cpuInputBuffer->SetCurrentLength(size);
     }
     if (FAILED(status)) {
         return std::unexpected(status);
     }
-    return encodeBuffer(memory.Get(), timestampMicroseconds, forceKeyFrame);
+    return encodeBuffer(state.cpuInputBuffer.Get(), timestampMicroseconds, forceKeyFrame);
 }
 std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
     auto& state = *state_;
@@ -366,25 +347,10 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Text
         if (!surface.available->exchange(false, std::memory_order_acquire)) {
             continue;
         }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
+        inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11VideoProcessorInputView> view;
-        for (auto it = state.inputViews.begin(); it != state.inputViews.end(); ++it) {
-            if (it->texture == bgra) {
-                view = it->view;
-                break;
-            }
-        }
-        HRESULT status = S_OK;
-        if (!view) {
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
-            inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            status = state.videoDevice->CreateVideoProcessorInputView(bgra, state.processorEnumerator.Get(), &inputDescription, &view);
-            if (SUCCEEDED(status) && view) {
-                if (state.inputViews.size() >= 8) {
-                    state.inputViews.erase(state.inputViews.begin());
-                }
-                state.inputViews.push_back({bgra, view});
-            }
-        }
+        HRESULT status = state.videoDevice->CreateVideoProcessorInputView(bgra, state.processorEnumerator.Get(), &inputDescription, &view);
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = view.Get();
@@ -473,9 +439,11 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeBuffer(IMFMediaBuf
             require(E_UNEXPECTED);
         }
         MediaEncodedFrame frame{{}, timestampMicroseconds, false};
-        frame.bytes.resize(length);
         require(encoded->Lock(&data, nullptr, nullptr));
-        std::memcpy(frame.bytes.data(), data, length);
+        frame.bytes.resize_and_overwrite(length, [data, length](char* dst, std::size_t) noexcept {
+            std::memcpy(dst, data, length);
+            return length;
+        });
         require(encoded->Unlock());
         UINT32 clean = 0;
         sample->GetUINT32(MFSampleExtension_CleanPoint, &clean);

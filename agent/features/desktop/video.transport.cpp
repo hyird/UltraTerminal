@@ -6,7 +6,7 @@
 #include <optional>
 #include <stdexcept>
 
-#include "codecs.protocol.h"
+#include "avc.protocol.h"
 #include "platform/windows/media_encoder.transport.h"
 #include "software_video.transport.h"
 #include "video_color.protocol.h"
@@ -22,14 +22,12 @@ struct VideoEncoder::State {
     bool baselinePending = false;
     bool hardwareValidated = false;
     bool refreshRebuilt = false;
-    wire::VideoCodec hardwareCodec = wire::AVC;
     ID3D11Device* device = nullptr; // Capture owns it until this encoder is destroyed.
 
-    bool initialize(wire::VideoCodec family, bool preferGpu) {
+    bool initialize(bool preferGpu) {
         media.reset();
         hardwareValidated = false;
-        hardwareCodec = family;
-        const MediaEncoderConfig settings{config.width, config.height, config.bitrate, config.framesPerSecond, config.sharp, family};
+        const MediaEncoderConfig settings{config.width, config.height, config.bitrate, config.framesPerSecond};
         if (device && preferGpu) {
             try {
                 media = std::make_unique<MediaEncoder>(settings, device);
@@ -48,24 +46,16 @@ struct VideoEncoder::State {
 
     void fallback() {
         media.reset();
-        std::vector<std::uint8_t>().swap(nv12);
+        hardwareValidated = false;
         software = std::make_unique<SoftwareVideoEncoder>(config);
         baselinePending = !codec.empty();
     }
-    bool fallbackHardware(bool preferGpu) {
-        if (hardwareCodec != wire::AVC && initialize(wire::AVC, preferGpu)) {
-            baselinePending = !codec.empty();
-            return true;
-        }
-        fallback();
-        return false;
-    }
     std::optional<EncodedVideoFrame> acceptHardware(std::expected<MediaEncodedFrame, HRESULT> result, std::uint64_t timestamp, bool keyRequired) {
         if (result && result->timestampMicroseconds == timestamp) {
-            auto description = describeVideoFrame(hardwareCodec, result->bytes, codec, result->keyFrame);
-            const bool needsValidation = !hardwareValidated || keyRequired || (description && codec != description->codec) || (hardwareCodec == wire::AV1 && result->keyFrame);
+            auto description = describeAvcFrame(result->bytes, codec);
+            const bool needsValidation = !hardwareValidated || keyRequired || (description && codec != description->codec);
             if (description && description->keyFrame == result->keyFrame && (!keyRequired || description->keyFrame) &&
-                (!needsValidation || (description->keyFrame && verifyVideoBaseline(hardwareCodec, result->bytes, config.width, config.height)))) {
+                (!needsValidation || (description->keyFrame && verifyAvcBaseline(result->bytes, config.width, config.height)))) {
                 hardwareValidated = true;
                 const bool changed = baselinePending || (!codec.empty() && codec != description->codec);
                 baselinePending = false;
@@ -75,10 +65,6 @@ struct VideoEncoder::State {
             }
         }
         return std::nullopt;
-    }
-    bool withinLatencyBudget(std::chrono::steady_clock::time_point started) const {
-        return hardwareCodec == wire::AVC || std::chrono::steady_clock::now() - started <=
-                                                 std::chrono::microseconds(std::max(10000u, 1000000u / config.framesPerSecond));
     }
 };
 VideoEncoder::VideoEncoder(VideoEncoderConfig config, ID3D11Device* device) : state_(std::make_unique<State>()) {
@@ -90,10 +76,8 @@ VideoEncoder::VideoEncoder(VideoEncoderConfig config, ID3D11Device* device) : st
     }
     state_->config = config;
     state_->device = device;
-    for (const auto family : {wire::AV1, wire::HEVC, wire::AVC}) {
-        if ((family == wire::AVC || std::find(config.codecs.begin(), config.codecs.end(), family) != config.codecs.end()) && state_->initialize(family, true)) {
-            return;
-        }
+    if (state_->initialize(true)) {
+        return;
     }
     state_->fallback();
 }
@@ -115,30 +99,22 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodeTexture(I
         return std::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     const bool keyRequired = forceKeyFrame || state.codec.empty() || state.baselinePending;
-    const auto started = std::chrono::steady_clock::now();
     auto encoded = state.media->encodeTexture(bgra, timestamp, keyRequired);
-    if (state.withinLatencyBudget(started)) {
-        if (auto result = state.acceptHardware(std::move(encoded), timestamp, keyRequired)) {
-            return std::move(*result);
-        }
+    if (auto result = state.acceptHardware(std::move(encoded), timestamp, keyRequired)) {
+        return std::move(*result);
     }
     // Some hardware encoders emit invalid forced refreshes after rate changes.
     // A fresh transform can restore its independently decodable first frame.
     if (bgra && keyRequired && !state.codec.empty() && !state.refreshRebuilt) {
         state.refreshRebuilt = true;
-        if (state.initialize(state.hardwareCodec, true) && state.media->gpu()) {
+        if (state.initialize(true) && state.media->gpu()) {
             state.baselinePending = true;
             if (auto result = state.acceptHardware(state.media->encodeTexture(bgra, timestamp, true), timestamp, true)) {
                 return std::move(*result);
             }
         }
     }
-    if (state.fallbackHardware(true) && state.media->gpu()) {
-        if (auto result = state.acceptHardware(state.media->encodeTexture(bgra, timestamp, true), timestamp, true)) {
-            return std::move(*result);
-        }
-        state.fallback();
-    }
+    state.fallback();
     return std::unexpected(VideoEncodeError::kGpuUnavailable); // Caller reads back and re-encodes this same snapshot.
 }
 void VideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
@@ -148,30 +124,19 @@ void VideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate)
     state_->config.framesPerSecond = framesPerSecond;
     state_->config.bitrate = bitrate;
     if (state_->media && !state_->media->setRate(framesPerSecond, bitrate)) {
-        state_->fallbackHardware(state_->media->gpu());
+        state_->fallback();
     }
     if (state_->software) {
         state_->software->setRate(framesPerSecond, bitrate);
     }
 }
-void VideoEncoder::setDetail(bool sharp) {
-    if (state_->config.sharp != sharp) {
-        state_->hardwareValidated = false;
-    }
-    state_->config.sharp = sharp;
-    if (state_->media && !state_->media->setDetail(sharp)) {
-        state_->fallbackHardware(state_->media->gpu());
-    }
-    if (state_->software) {
-        state_->software->setDetail(sharp);
-    }
-}
 std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconverted(std::span<const std::uint8_t> bgra, std::size_t stride, std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
     auto& state = *state_;
-    const auto yuvBytes = static_cast<std::size_t>(state.config.width) * state.config.height * 3 / 2;
-    const bool directI420Only = !state.media && format == VideoPixelFormat::kI420 && bgra.empty();
+    const auto pixels = static_cast<std::size_t>(state.config.width) * state.config.height;
+    const auto yuvBytes = pixels * 3 / 2;
+    const bool directYuvOnly = bgra.empty() && ((state.media && format == VideoPixelFormat::kNv12) || (!state.media && format == VideoPixelFormat::kI420));
     if (yuv.size() < yuvBytes ||
-        (!directI420Only && (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height))) {
+        (!directYuvOnly && (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height))) {
         return std::unexpected(VideoEncodeError::kInvalidPixels);
     }
     if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 ||
@@ -188,31 +153,41 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
             nv12Input = state.nv12;
         }
         const bool keyRequired = forceKeyFrame || state.codec.empty() || state.baselinePending;
-        const auto started = std::chrono::steady_clock::now();
         auto encoded = state.media->encode(nv12Input, timestampMicroseconds, keyRequired);
-        if (state.withinLatencyBudget(started)) {
-            if (auto result = state.acceptHardware(std::move(encoded), timestampMicroseconds, keyRequired)) {
-                return std::move(*result);
-            }
-        }
-        if (state.fallbackHardware(false)) {
-            if (auto result = state.acceptHardware(state.media->encode(nv12Input, timestampMicroseconds, true), timestampMicroseconds, true)) {
-                return std::move(*result);
-            }
+        if (auto result = state.acceptHardware(std::move(encoded), timestampMicroseconds, keyRequired)) {
+            return std::move(*result);
         }
         if (!state.software) {
             state.fallback();
         }
         forceKeyFrame = true;
     }
-    auto result = (!state.media && format == VideoPixelFormat::kI420)
-                      ? state.software->encodeI420(yuv, timestampMicroseconds, forceKeyFrame || state.baselinePending)
-                      : state.software->encode(bgra, stride, timestampMicroseconds, forceKeyFrame || state.baselinePending);
+    std::expected<EncodedVideoFrame, VideoEncodeError> result = std::unexpected(VideoEncodeError::kInvalidPixels);
+    if (!state.media && format == VideoPixelFormat::kI420) {
+        result = state.software->encodeI420(yuv, timestampMicroseconds, forceKeyFrame || state.baselinePending);
+    } else if (!state.media && bgra.empty() && format == VideoPixelFormat::kNv12) {
+        std::vector<std::uint8_t> i420(yuvBytes);
+        std::memcpy(i420.data(), yuv.data(), pixels);
+        const auto chromaCount = pixels / 4;
+        const auto* uv = yuv.data() + pixels;
+        auto* u = i420.data() + pixels;
+        auto* v = u + chromaCount;
+        for (std::size_t i = 0; i < chromaCount; ++i) {
+            u[i] = uv[i * 2];
+            v[i] = uv[i * 2 + 1];
+        }
+        result = state.software->encodeI420(i420, timestampMicroseconds, forceKeyFrame || state.baselinePending);
+    } else if (!bgra.empty()) {
+        result = state.software->encode(bgra, stride, timestampMicroseconds, forceKeyFrame || state.baselinePending);
+    }
     if (result) {
         result->baselineReset = state.baselinePending;
         state.baselinePending = false;
         state.codec = result->codec;
         state.lastTimestamp = timestampMicroseconds;
+    }
+    if (!state.media && !state.nv12.empty()) {
+        std::vector<std::uint8_t>().swap(state.nv12);
     }
     return result;
 }
@@ -238,6 +213,9 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encode(std::spa
         state.baselinePending = false;
         state.codec = result->codec;
         state.lastTimestamp = timestampMicroseconds;
+    }
+    if (!state.media && !state.nv12.empty()) {
+        std::vector<std::uint8_t>().swap(state.nv12);
     }
     return result;
 }

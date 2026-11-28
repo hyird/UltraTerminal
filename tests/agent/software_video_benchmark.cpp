@@ -301,11 +301,11 @@ void verifyLiveScrollCapture(bool forceStaging) {
               << "}\n";
 }
 template <typename Encoder = ultraterimal::agent::SoftwareVideoEncoder>
-void measure(std::uint32_t width, std::uint32_t height, bool scrolling, bool sharp = false, std::uint32_t bitrate = 8000000, bool motionStress = false, std::uint32_t frameRate = 60) {
+void measure(std::uint32_t width, std::uint32_t height, bool scrolling, std::uint32_t bitrate = 8000000, bool motionStress = false, std::uint32_t frameRate = 60) {
     constexpr unsigned warmup = 10, samples = 180;
     const auto stride = static_cast<std::size_t>(width) * 4;
     std::vector<std::uint8_t> pixels(stride * height);
-    Encoder encoder({width, height, bitrate, frameRate, sharp});
+    Encoder encoder({width, height, bitrate, frameRate});
     ISVCDecoder* decoder = nullptr;
     if (WelsCreateDecoder(&decoder) != 0 || !decoder) {
         throw std::runtime_error("Cannot create benchmark decoder");
@@ -397,7 +397,7 @@ void measure(std::uint32_t width, std::uint32_t height, bool scrolling, bool sha
         throw std::runtime_error("Cannot read benchmark resource usage");
     }
     const auto workload = motionStress ? "motion_stress" : (scrolling ? "scroll" : "window");
-    std::cout << "{\"width\":" << width << ",\"height\":" << height << ",\"bitrate\":" << bitrate << ",\"nominal_fps\":" << frameRate << ",\"sharp\":" << (sharp ? "true" : "false") << ",\"workload\":\"" << workload
+    std::cout << "{\"width\":" << width << ",\"height\":" << height << ",\"bitrate\":" << bitrate << ",\"nominal_fps\":" << frameRate << ",\"workload\":\"" << workload
               << "\",\"samples\":" << samples << ",\"mean_ms\":" << total / samples
               << ",\"p95_ms\":" << elapsed[samples * 95 / 100 - 1] << ",\"p99_ms\":" << elapsed[samples * 99 / 100 - 1]
               << ",\"encoder_fps\":" << samples * 1000 / total << ",\"cpu_ms_per_frame\":" << cpu / 10000.0 / samples
@@ -478,22 +478,18 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--motion-stress") {
-            measure(1920, 1080, false, false, 8000000, true, 30);
-            measure(1920, 1080, false, true, 8000000, true, 30);
-            measure(1920, 1080, false, true, 24000000, true, 30);
+            measure(1920, 1080, false, 8000000, true, 30);
+            measure(1920, 1080, false, 24000000, true, 30);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--detail-live-rate") {
             for (bool scrolling : {false, true}) {
-                measure(1920, 1080, scrolling, true, 24000000);
+                measure(1920, 1080, scrolling, 24000000);
             }
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--detail") {
-            for (bool sharp : {false, true}) {
-                std::cout << (sharp ? "Sharp\n" : "Balanced\n");
-                measure(1920, 1080, true, sharp);
-            }
+            measure(1920, 1080, true);
             return 0;
         }
         if (argc != 1) {

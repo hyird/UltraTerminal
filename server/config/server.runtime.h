@@ -71,7 +71,6 @@ struct DeviceOnlineState {
     bool fileTransferAvailable = false;
 };
 struct DeviceSessionCapabilities {
-    bool ready = false;
     bool inputSupported = false;
     bool requestedSupported = false;
 };

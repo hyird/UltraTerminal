@@ -6,13 +6,13 @@
 #include "modules/identity/identity.service.h"
 
 namespace ultraterimal::server {
-std::shared_ptr<FileTransferBridge> FileTransferHub::create(const std::string& deviceId, wire::FileTransferStart::Direction direction, ruvia::worker_ref httpWorker) {
+std::shared_ptr<FileTransferBridge> FileTransferHub::create(const std::string& deviceId, ruvia::worker_ref httpWorker) {
     std::lock_guard lock(mutex_);
     if (activeCount_->load(std::memory_order_relaxed) >= 64) {
         return nullptr;
     }
     std::string id = randomToken();
-    auto bridge = std::make_shared<FileTransferBridge>(id, deviceId, direction, std::move(httpWorker));
+    auto bridge = std::make_shared<FileTransferBridge>(id, deviceId, std::move(httpWorker));
     pending_.emplace(std::move(id), bridge);
     auto counter = activeCount_;
     activeCount_->fetch_add(1, std::memory_order_relaxed);
@@ -72,7 +72,7 @@ ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_r
                                                            ruvia::stop_token stop,
                                                            std::chrono::seconds metadataTimeout) {
     FileSessionOpenResult out;
-    auto bridge = runtime.shared->fileTransfers->create(deviceId, direction, worker);
+    auto bridge = runtime.shared->fileTransfers->create(deviceId, worker);
     if (!bridge) {
         out.status = FileSessionOpenStatus::kTooManyTransfers;
         co_return out;

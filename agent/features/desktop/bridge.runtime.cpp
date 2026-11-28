@@ -53,7 +53,7 @@ class Bridge {
         if (!outgoing_.accept(message)) {
             throw std::runtime_error("Invalid service desktop command");
         }
-        auto bytes = protocol::encodeMessage(message);
+        auto bytes = protocol::encodeMessageValidated(message);
         if (!bytes) {
             throw std::runtime_error("Cannot encode service desktop command");
         }
@@ -68,7 +68,7 @@ class Bridge {
     asio::awaitable<wire::Envelope> receiveLocal() {
         auto bytes = co_await pipe_.receive();
         auto message = protocol::decodeMessage(bytes);
-        if (!message || !incoming_.accept(*message)) {
+        if (!message || !incoming_.acceptValidated(*message)) {
             throw std::runtime_error("Invalid desktop process output");
         }
         if (message->has_video_config()) {

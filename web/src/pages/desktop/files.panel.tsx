@@ -169,6 +169,7 @@ export function DesktopFilesPanel({
           continue;
         }
 
+        let lastProgressAt = 0;
         setUploading({ name: file.name, loaded: 0, total: file.size });
         const handle = uploadDeviceFile(
           deviceId,
@@ -177,9 +178,11 @@ export function DesktopFilesPanel({
           file,
           overwrite,
           (loaded, total) => {
-            if (mounted.current) {
-              setUploading({ name: file.name, loaded, total });
-            }
+            if (!mounted.current) return;
+            const now = performance.now();
+            if (loaded < total && now - lastProgressAt < 50) return;
+            lastProgressAt = now;
+            setUploading({ name: file.name, loaded, total });
           },
         );
         let abortedByUser = false;

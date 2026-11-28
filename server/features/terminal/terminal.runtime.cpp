@@ -4,12 +4,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <spdlog/spdlog.h>
+#include "common/log.h"
 
 namespace ultraterimal::server {
 TerminalDelivery::~TerminalDelivery() {
     if (budget_) {
-        budget_->fetch_sub(bytes_.size(), std::memory_order_acq_rel);
+        budget_->fetch_sub(budgetBytes_, std::memory_order_acq_rel);
     }
 }
 
@@ -72,7 +72,7 @@ std::shared_ptr<TerminalEndpoint> TerminalSession::attach(const ChannelAuthoriza
             }
         }
         ready_.store(true, std::memory_order_release);
-        spdlog::info("terminal_session_ready session_id={} device_id={}", identity_.sessionId, identity_.deviceId);
+        log::info("terminal_session_ready session_id={} device_id={}", identity_.sessionId, identity_.deviceId);
     }
     return endpoint;
 }
@@ -107,7 +107,7 @@ ruvia::task<bool> TerminalSession::forward(std::shared_ptr<TerminalEndpoint> sen
 
     message.set_protocol_version(protocol::kVersion);
     message.set_sequence(++outgoingSequences_[targetSlot]);
-    auto encoded = protocol::encodeMessage(message);
+    auto encoded = protocol::encodeMessageValidated(message);
     if (!encoded) {
         close(TerminalCloseReason::kMalformedMessage);
         co_return false;
@@ -119,6 +119,8 @@ ruvia::task<bool> TerminalSession::forward(std::shared_ptr<TerminalEndpoint> sen
     while (size <= kMaximumSessionBytes && used <= kMaximumSessionBytes - size) {
         if (budget_->compare_exchange_weak(used, used + size, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             delivery->budget_ = budget_;
+            delivery->budgetBytes_ = size;
+            delivery->ready_ = false;
             delivery->bytes_ = std::move(*encoded);
             break;
         }

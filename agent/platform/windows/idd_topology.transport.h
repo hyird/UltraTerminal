@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <string_view>
 
 namespace ultraterimal::agent {
@@ -43,8 +42,8 @@ class DesktopDisplayTopologyLease {
     DesktopDisplayTopologyLease& operator=(const DesktopDisplayTopologyLease&) = delete;
 
   private:
-    struct State;
-    std::unique_ptr<State> state_;
+    std::uint32_t pid_ = 0;
+    bool acquired_ = false;
 };
 
 } // namespace ultraterimal::agent

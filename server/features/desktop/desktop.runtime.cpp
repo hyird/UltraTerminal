@@ -5,7 +5,7 @@
 #include <string_view>
 #include <utility>
 
-#include <spdlog/spdlog.h>
+#include "common/log.h"
 
 namespace ultraterimal::server {
 namespace {
@@ -97,13 +97,12 @@ DesktopCloseReason validationReason(protocol::DesktopMessageError error) {
 } // namespace
 DesktopDelivery::~DesktopDelivery() {
     if (local_) {
-        local_->release(bytes_.size());
-        global_->release(bytes_.size());
+        local_->release(budgetBytes_);
+        global_->release(budgetBytes_);
     }
 }
-DesktopEndpoint::DesktopEndpoint(ruvia::worker_ref sessionWorker, ruvia::worker_ref ioWorker, protocol::DesktopChannelBinding binding)
-    : validator_(binding), queue_(ruvia::make_channel<std::unique_ptr<DesktopDelivery>>(std::move(ioWorker), {.capacity_ = binding.purpose == wire::DESKTOP_VIDEO ? 2u : (binding.source == protocol::ChannelSource::kBrowser ? 32u : 8u)})),
-      space_(ruvia::make_channel<bool>(std::move(sessionWorker), {.capacity_ = 1})) {}
+DesktopEndpoint::DesktopEndpoint(ruvia::worker_ref ioWorker, protocol::DesktopChannelBinding binding)
+    : validator_(binding), queue_(ruvia::make_channel<std::unique_ptr<DesktopDelivery>>(std::move(ioWorker), {.capacity_ = binding.purpose == wire::DESKTOP_VIDEO ? 2u : (binding.source == protocol::ChannelSource::kBrowser ? 32u : 8u)})) {}
 ruvia::task<std::unique_ptr<DesktopDelivery>> DesktopEndpoint::receive(ruvia::stop_token stop) {
     auto result = co_await queue_.second.receive({.stop_token_ = std::move(stop)});
     if (!result.has_value()) {
@@ -111,9 +110,6 @@ ruvia::task<std::unique_ptr<DesktopDelivery>> DesktopEndpoint::receive(ruvia::st
     }
     auto delivery = std::move(result).take_value();
     delivery->received_ = std::chrono::steady_clock::now();
-    if (waiting_.load(std::memory_order_seq_cst)) {
-        (void)space_.first.send(true);
-    }
     if (closed_.load(std::memory_order_acquire)) {
         delivery.reset();
         // close() wakes the single writer; release its remaining queue before it exits.
@@ -126,7 +122,6 @@ ruvia::task<std::unique_ptr<DesktopDelivery>> DesktopEndpoint::receive(ruvia::st
 void DesktopEndpoint::close() {
     closed_.store(true, std::memory_order_release);
     queue_.first.close();
-    space_.first.close();
 }
 DesktopSession::DesktopSession(ruvia::worker_ref worker, std::shared_ptr<DesktopBudget> global)
     : worker_(std::move(worker)), global_(std::move(global)) {
@@ -155,7 +150,7 @@ std::shared_ptr<DesktopEndpoint> DesktopSession::attach(const ChannelAuthorizati
         return {};
     }
     auto endpointWorker = ioWorker.valid() ? std::move(ioWorker) : worker_;
-    auto endpoint = std::shared_ptr<DesktopEndpoint>(new DesktopEndpoint(worker_, std::move(endpointWorker), {authorization.sessionId, authorization.channelId, authorization.purpose, source, authorization.writeControl}));
+    auto endpoint = std::shared_ptr<DesktopEndpoint>(new DesktopEndpoint(std::move(endpointWorker), {authorization.sessionId, authorization.channelId, authorization.purpose, source, authorization.writeControl}));
     if (!bound_) {
         identity_ = authorization;
         bound_ = true;
@@ -170,11 +165,11 @@ std::shared_ptr<DesktopEndpoint> DesktopSession::attach(const ChannelAuthorizati
             }
         }
         ready_.store(true, std::memory_order_release);
-        spdlog::info("desktop_session_ready session_id={} device_id={}", identity_.sessionId, identity_.deviceId);
+        log::info("desktop_session_ready session_id={} device_id={}", identity_.sessionId, identity_.deviceId);
     }
     return endpoint;
 }
-ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop, std::string rawBytes) {
+ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop, std::string rawBytes, std::size_t omittedPayloadBytes) {
     if (!worker_.is_current()) {
         throw std::logic_error("Desktop session accessed outside its Worker");
     }
@@ -215,8 +210,8 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
         // capability-missing/high-version frames never match buffered samples.
         diagnostics_.pipeline.report(message.desktop_pipeline_report());
         for (const auto& sample : message.desktop_pipeline_report().samples()) {
-            if (sample.has_flow_sample() && sample.source() == wire::DesktopPipelineSample::DESKTOP_WORKER && !sample.batch_id() &&
-                sample.generation() == diagnostics_.videoGeneration && diagnostics_.pipeline.known({sample.generation(), sample.frame_id(), 0})) {
+            if (sample.has_flow_sample() && sample.source() == wire::DesktopPipelineSample::DESKTOP_WORKER &&
+                sample.generation() == diagnostics_.videoGeneration && diagnostics_.pipeline.known({sample.generation(), sample.frame_id()})) {
                 cadence_.observeFlow(sample.flow_sample(), sample.generation(), sample.frame_id());
             }
         }
@@ -225,14 +220,14 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     }
     // Browser diagnostics terminate here; they never consume worker IPC or
     // influence Agent QoS. Strip only present diagnostics, preserving QoS fields.
-    std::optional<wire::Envelope> forwarded;
+    bool modified = false;
     if (message.has_quality_feedback() && message.quality_feedback().has_browser_timing()) {
         const auto& feedback = message.quality_feedback();
-        if (optimizationActive_ && !feedback.background() && diagnostics_.pipeline.known({feedback.displayed_generation(), feedback.displayed_frame(), 0})) {
+        if (optimizationActive_ && !feedback.background() && diagnostics_.pipeline.known({feedback.displayed_generation(), feedback.displayed_frame()})) {
             diagnostics_.pipeline.observe(feedback.browser_timing());
         }
-        forwarded = message;
-        forwarded->mutable_quality_feedback()->clear_browser_timing();
+        message.mutable_quality_feedback()->clear_browser_timing();
+        modified = true;
     }
     if (message.has_quality_feedback() && message.quality_feedback().has_visible_frame_timing()) {
         const auto& feedback = message.quality_feedback();
@@ -244,16 +239,14 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
             diagnostics_.visibleFrames.observe(report.sample_count(), report.p95_microseconds(), report.p99_microseconds(), report.long_gap_count(), report.observed_fps_milli());
             diagnostics_.renderReportedAt = now;
         }
-        if (!forwarded) {
-            forwarded = message;
-        }
-        forwarded->mutable_quality_feedback()->clear_visible_frame_timing();
+        message.mutable_quality_feedback()->clear_visible_frame_timing();
+        modified = true;
     }
     std::string encodedBytes;
-    if (!forwarded && !rawBytes.empty()) {
+    if (!modified && !rawBytes.empty()) {
         encodedBytes = std::move(rawBytes);
     } else {
-        auto bytes = forwarded ? protocol::encodeMessage(*forwarded) : protocol::encodeMessageValidated(message);
+        auto bytes = protocol::encodeMessageValidated(message);
         if (!bytes) {
             close(DesktopCloseReason::kMalformedMessage, origin);
             co_return false;
@@ -272,115 +265,96 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     }
     auto delivery = std::unique_ptr<DesktopDelivery>(new DesktopDelivery());
     delivery->bytes_ = std::move(encodedBytes);
+    delivery->budgetBytes_ = payloadBytes;
+    delivery->ready_ = false;
     delivery->browserVideo_ = slot == 3;
     delivery->primaryVideo_ = message.has_video_frame();
-    const std::size_t videoDataSize = message.has_video_frame() ? message.video_frame().data().size() : 0;
-    if (message.has_video_frame()) {
-        message.mutable_video_frame()->clear_data();
-    }
+    const std::size_t videoDataSize = message.has_video_frame() ? (omittedPayloadBytes ? omittedPayloadBytes : message.video_frame().data().size()) : 0;
     delivery->local_ = local_;
     delivery->global_ = global_;
     diagnostics_.peakPendingBytes = std::max(diagnostics_.peakPendingBytes, local_->used.load(std::memory_order_relaxed));
     const auto target = endpoints_[slot ^ 1];
-    while (ready() && !stop.stop_requested()) {
-        const auto size = delivery->bytes_.size();
-        delivery->enqueued_ = std::chrono::steady_clock::now();
-        bool admitted = false;
-        if (auto first = target->queue_.first.send(std::move(delivery)); first.accepted()) {
-            admitted = true;
-        } else if (first.status() == ruvia::channel_send_status::full) {
-            delivery = std::move(first).take_rejected();
-            target->waiting_.store(true, std::memory_order_seq_cst);
-            if (auto second = target->queue_.first.send(std::move(delivery)); second.accepted()) {
-                admitted = true;
-            } else if (second.status() == ruvia::channel_send_status::full) {
-                delivery = std::move(second).take_rejected();
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-        if (admitted) {
-            target->waiting_.store(false, std::memory_order_relaxed);
-            const auto admittedAt = std::chrono::steady_clock::now();
-            if (slot == 3) {
-                diagnostics_.pipeline.observe(DesktopStage::kServerVideoAdmission, static_cast<std::uint32_t>(std::min<std::int64_t>(60000000, std::chrono::duration_cast<std::chrono::microseconds>(admittedAt - admissionStarted).count())));
-            }
-            ++diagnostics_.forwardedMessages;
-            diagnostics_.forwardedBytes += size;
-            diagnostics_.videoFrames += message.has_video_frame();
-            diagnostics_.inputEvents += message.has_input_event();
-            if (message.has_video_config()) {
-                cadence_ = {};
-                diagnostics_.videoGeneration = message.generation();
-                diagnostics_.latestVideoFrame = 0;
-                diagnostics_.renderReportedAt = {};
-                diagnostics_.visibleFrames.clear();
-                diagnostics_.encoding.clear();
-                diagnostics_.videoWidth = message.video_config().width();
-                diagnostics_.videoHeight = message.video_config().height();
-                diagnostics_.latestKeyFrameEncodeMicroseconds = 0;
-                diagnostics_.latestTargetFramesPerSecond = 0;
-                diagnostics_.latestTargetBitrate = 0;
-                diagnostics_.latestHardwareEncoding = false;
-                diagnostics_.latestGpuEncoding = false;
-            }
-            if (message.has_video_frame()) {
-                if (optimizationActive_) {
-                    diagnostics_.pipeline.frame({message.generation(), message.frame_id(), 0}, admittedAt);
-                }
-                const auto& video = message.video_frame();
-                cadence_.frame(video.stage_timing(), admittedAt);
-                cadence_.keyFrames += video.key_frame();
-                cadence_.keyBytes += video.key_frame() ? videoDataSize : 0;
-                cadence_.videoBytes += videoDataSize;
-                cadence_.repeatedFrames += video.repeated();
-                if (optimizationActive_ && video.has_stage_timing()) {
-                    diagnostics_.pipeline.observe(video.stage_timing());
-                }
-                diagnostics_.latestVideoFrame = message.frame_id();
-                diagnostics_.encoding.observe(video.encode_microseconds());
-                diagnostics_.latestHardwareEncoding = video.hardware_encoding();
-                diagnostics_.latestGpuEncoding = video.gpu_encoding();
-                diagnostics_.latestTargetFramesPerSecond = video.target_frames_per_second();
-                diagnostics_.latestTargetBitrate = video.target_bitrate();
-                if (video.key_frame()) {
-                    diagnostics_.latestKeyFrameEncodeMicroseconds = video.encode_microseconds();
-                }
-            }
-            if (message.has_quality_feedback()) {
-                ++diagnostics_.feedbackMessages;
-                const auto& feedback = message.quality_feedback();
-                diagnostics_.maximumDecodeMicroseconds = std::max(diagnostics_.maximumDecodeMicroseconds, feedback.decode_microseconds());
-                diagnostics_.maximumBrowserQueueDepth = std::max(diagnostics_.maximumBrowserQueueDepth, feedback.queue_depth());
-                diagnostics_.latestBrowserQueueDepth = feedback.queue_depth();
-                diagnostics_.latestBackground = feedback.background();
-                if (feedback.displayed_generation() == diagnostics_.videoGeneration && feedback.displayed_frame() <= diagnostics_.latestVideoFrame) {
-                    cadence_.feedback(feedback);
-                }
-                if (feedback.background()) {
-                    diagnostics_.renderReportedAt = {};
-                    diagnostics_.visibleFrames.clear();
-                }
-            }
-            cadence_.inputs += message.has_input_event();
-            logCadence(admittedAt);
-            co_return true;
-        }
-        // Keep ownership and accounting while the downstream writer is busy.
-        // Waiting suspends this channel's reader, so no input or frame is lost.
+    delivery->enqueued_ = std::chrono::steady_clock::now();
+    bool admitted = false;
+    if (auto first = target->queue_.first.send(std::move(delivery)); first.accepted()) {
+        admitted = true;
+    } else if (first.status() == ruvia::channel_send_status::full && ready() && !stop.stop_requested()) {
         ++diagnostics_.backpressureEvents;
         const auto waitStarted = std::chrono::steady_clock::now();
-        const auto available = co_await target->space_.second.receive({.stop_token_ = stop});
-        target->waiting_.store(false, std::memory_order_relaxed);
+        delivery = std::move(first).take_rejected();
+        delivery->enqueued_ = waitStarted;
+        const auto waited = co_await target->queue_.first.send_wait(std::move(delivery), {.stop_token_ = stop});
         diagnostics_.backpressureMilliseconds += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        if (!available.has_value()) {
-            break;
+        admitted = waited.accepted();
+    }
+    if (!admitted) {
+        close(DesktopCloseReason::kQueueClosed, origin);
+        co_return false;
+    }
+    const auto admittedAt = std::chrono::steady_clock::now();
+    if (slot == 3) {
+        diagnostics_.pipeline.observe(DesktopStage::kServerVideoAdmission, static_cast<std::uint32_t>(std::min<std::int64_t>(60000000, std::chrono::duration_cast<std::chrono::microseconds>(admittedAt - admissionStarted).count())));
+    }
+    ++diagnostics_.forwardedMessages;
+    diagnostics_.forwardedBytes += payloadBytes;
+    diagnostics_.videoFrames += message.has_video_frame();
+    diagnostics_.inputEvents += message.has_input_event();
+    if (message.has_video_config()) {
+        cadence_ = {};
+        diagnostics_.videoGeneration = message.generation();
+        diagnostics_.latestVideoFrame = 0;
+        diagnostics_.renderReportedAt = {};
+        diagnostics_.visibleFrames.clear();
+        diagnostics_.encoding.clear();
+        diagnostics_.videoWidth = message.video_config().width();
+        diagnostics_.videoHeight = message.video_config().height();
+        diagnostics_.latestKeyFrameEncodeMicroseconds = 0;
+        diagnostics_.latestTargetFramesPerSecond = 0;
+        diagnostics_.latestTargetBitrate = 0;
+        diagnostics_.latestHardwareEncoding = false;
+        diagnostics_.latestGpuEncoding = false;
+    }
+    if (message.has_video_frame()) {
+        if (optimizationActive_) {
+            diagnostics_.pipeline.frame({message.generation(), message.frame_id()}, admittedAt);
+        }
+        const auto& video = message.video_frame();
+        cadence_.frame(video.stage_timing(), admittedAt);
+        cadence_.keyFrames += video.key_frame();
+        cadence_.keyBytes += video.key_frame() ? videoDataSize : 0;
+        cadence_.videoBytes += videoDataSize;
+        cadence_.repeatedFrames += video.repeated();
+        if (optimizationActive_ && video.has_stage_timing()) {
+            diagnostics_.pipeline.observe(video.stage_timing());
+        }
+        diagnostics_.latestVideoFrame = message.frame_id();
+        diagnostics_.encoding.observe(video.encode_microseconds());
+        diagnostics_.latestHardwareEncoding = video.hardware_encoding();
+        diagnostics_.latestGpuEncoding = video.gpu_encoding();
+        diagnostics_.latestTargetFramesPerSecond = video.target_frames_per_second();
+        diagnostics_.latestTargetBitrate = video.target_bitrate();
+        if (video.key_frame()) {
+            diagnostics_.latestKeyFrameEncodeMicroseconds = video.encode_microseconds();
         }
     }
-    close(DesktopCloseReason::kQueueClosed, origin);
-    co_return false;
+    if (message.has_quality_feedback()) {
+        ++diagnostics_.feedbackMessages;
+        const auto& feedback = message.quality_feedback();
+        diagnostics_.maximumDecodeMicroseconds = std::max(diagnostics_.maximumDecodeMicroseconds, feedback.decode_microseconds());
+        diagnostics_.maximumBrowserQueueDepth = std::max(diagnostics_.maximumBrowserQueueDepth, feedback.queue_depth());
+        diagnostics_.latestBrowserQueueDepth = feedback.queue_depth();
+        diagnostics_.latestBackground = feedback.background();
+        if (feedback.displayed_generation() == diagnostics_.videoGeneration && feedback.displayed_frame() <= diagnostics_.latestVideoFrame) {
+            cadence_.feedback(feedback);
+        }
+        if (feedback.background()) {
+            diagnostics_.renderReportedAt = {};
+            diagnostics_.visibleFrames.clear();
+        }
+    }
+    cadence_.inputs += message.has_input_event();
+    logCadence(admittedAt);
+    co_return true;
 }
 void DesktopSession::optimizationBarrier(const wire::Envelope& message) {
     agentOptimizationCapability_ = message.video_config().desktop_optimization_contract();
@@ -426,13 +400,13 @@ void DesktopSession::logCadence(std::chrono::steady_clock::time_point now) {
     const auto gap = cadence_.gaps.summary(), acquire = cadence_.acquire.summary(), map = cadence_.map.summary(), encode = cadence_.encode.summary();
     const auto dispatch = cadence_.dispatch.summary(), credit = cadence_.credit.summary(), write = cadence_.writes.summary();
     const auto inputApply = cadence_.inputApply.summary(), loopLate = cadence_.loopLate.summary();
-    spdlog::info("desktop_fps_sample session_id={} generation={} window_ms={} received_fps_milli={} written_fps_milli={} displayed_fps_milli={} inputs={} target_fps={} target_bps={} background={} queue_depth={} gap_p99_us={} acquire_p99_us={} map_p99_us={} encode_p99_us={} dispatch_p99_us={} credit_p99_us={} ws_write_p99_us={} flow_present={} frame_window={} byte_window={} pending_frames={} pending_bytes={} pressure_bytes={} path_delay_us={} oldest_frame_age_us={} delivery_bps={} blocking_flags={} applied_inputs={} input_apply_max_us={} owner_loop_late_p99_us={} acquire_samples={} map_samples={} encode_samples={} flow_samples={} loop_late_samples={} key_frames={} key_bytes={} video_bytes={} repeated_frames={}",
-                 identity_.sessionId, diagnostics_.videoGeneration, std::chrono::duration_cast<std::chrono::milliseconds>(now - *cadence_.started).count(), cadence_.fpsMilli(cadence_.received, now), cadence_.fpsMilli(cadence_.written, now), cadence_.fpsMilli(cadence_.displayed, now), cadence_.inputs,
-                 diagnostics_.latestTargetFramesPerSecond, diagnostics_.latestTargetBitrate, diagnostics_.latestBackground, diagnostics_.latestBrowserQueueDepth,
-                 gap.p99Microseconds, acquire.p99Microseconds, map.p99Microseconds, encode.p99Microseconds, dispatch.p99Microseconds, credit.p99Microseconds, write.p99Microseconds,
-                 cadence_.hasFlow, cadence_.hasFlow ? cadence_.flow.frame_window() : 0, cadence_.hasFlow ? cadence_.flow.byte_window() : 0, cadence_.hasFlow ? cadence_.flow.pending_frames() : 0, cadence_.hasFlow ? cadence_.flow.pending_bytes() : 0, cadence_.hasFlow ? cadence_.flow.pressure_bytes() : 0,
-                 cadence_.hasFlow ? cadence_.flow.path_delay_microseconds() : 0, cadence_.hasFlow ? cadence_.flow.oldest_frame_age_microseconds() : 0, cadence_.hasFlow ? cadence_.flow.delivery_bytes_per_second() * 8ull : 0, cadence_.blockingFlags,
-                 cadence_.appliedInputs, inputApply.maximumMicroseconds, loopLate.p99Microseconds, acquire.samples, map.samples, encode.samples, dispatch.samples, loopLate.samples, cadence_.keyFrames, cadence_.keyBytes, cadence_.videoBytes, cadence_.repeatedFrames);
+    log::info("desktop_fps_sample session_id={} generation={} window_ms={} received_fps_milli={} written_fps_milli={} displayed_fps_milli={} inputs={} target_fps={} target_bps={} background={} queue_depth={} gap_p99_us={} acquire_p99_us={} map_p99_us={} encode_p99_us={} dispatch_p99_us={} credit_p99_us={} ws_write_p99_us={} flow_present={} frame_window={} byte_window={} pending_frames={} pending_bytes={} pressure_bytes={} path_delay_us={} oldest_frame_age_us={} delivery_bps={} blocking_flags={} applied_inputs={} input_apply_max_us={} owner_loop_late_p99_us={} acquire_samples={} map_samples={} encode_samples={} flow_samples={} loop_late_samples={} key_frames={} key_bytes={} video_bytes={} repeated_frames={}",
+              identity_.sessionId, diagnostics_.videoGeneration, std::chrono::duration_cast<std::chrono::milliseconds>(now - *cadence_.started).count(), cadence_.fpsMilli(cadence_.received, now), cadence_.fpsMilli(cadence_.written, now), cadence_.fpsMilli(cadence_.displayed, now), cadence_.inputs,
+              diagnostics_.latestTargetFramesPerSecond, diagnostics_.latestTargetBitrate, diagnostics_.latestBackground, diagnostics_.latestBrowserQueueDepth,
+              gap.p99Microseconds, acquire.p99Microseconds, map.p99Microseconds, encode.p99Microseconds, dispatch.p99Microseconds, credit.p99Microseconds, write.p99Microseconds,
+              cadence_.hasFlow, cadence_.hasFlow ? cadence_.flow.frame_window() : 0, cadence_.hasFlow ? cadence_.flow.byte_window() : 0, cadence_.hasFlow ? cadence_.flow.pending_frames() : 0, cadence_.hasFlow ? cadence_.flow.pending_bytes() : 0, cadence_.hasFlow ? cadence_.flow.pressure_bytes() : 0,
+              cadence_.hasFlow ? cadence_.flow.path_delay_microseconds() : 0, cadence_.hasFlow ? cadence_.flow.oldest_frame_age_microseconds() : 0, cadence_.hasFlow ? cadence_.flow.delivery_bytes_per_second() * 8ull : 0, cadence_.blockingFlags,
+              cadence_.appliedInputs, inputApply.maximumMicroseconds, loopLate.p99Microseconds, acquire.samples, map.samples, encode.samples, dispatch.samples, loopLate.samples, cadence_.keyFrames, cadence_.keyBytes, cadence_.videoBytes, cadence_.repeatedFrames);
     cadence_.clear(now);
 }
 void DesktopSession::close(DesktopCloseReason reason, DesktopCloseOrigin origin) {
@@ -462,28 +436,28 @@ void DesktopSession::logDiagnostics(std::string_view event) const {
     // Fixed names and numeric summaries only; stages overlap and are NOT summed.
     for (std::size_t index = 0; index < kDesktopStageNames.size(); ++index) {
         const auto stage = diagnostics_.pipeline.stages[index].summary();
-        spdlog::info("desktop_pipeline_stage session_id={} stage={} samples={} mean_us={} p95_us={} p99_us={} peak_us={} scope=local_only overlap=true end_to_end=false window_capacity=256 diagnostic_dropped={} pending_samples={} browser_requested_contract={} agent_capability_contract={} active_contract={}",
-                     identity_.sessionId, kDesktopStageNames[index], stage.samples, stage.meanMicroseconds, stage.p95Microseconds, stage.p99Microseconds, stage.maximumMicroseconds,
-                     diagnostics_.pipeline.dropped, diagnostics_.pipeline.pendingSamples(), browserOptimizationRequest_, agentOptimizationCapability_, optimizationActive_ ? 2 : 0);
+        log::info("desktop_pipeline_stage session_id={} stage={} samples={} mean_us={} p95_us={} p99_us={} peak_us={} scope=local_only overlap=true end_to_end=false window_capacity=256 diagnostic_dropped={} pending_samples={} browser_requested_contract={} agent_capability_contract={} active_contract={}",
+                  identity_.sessionId, kDesktopStageNames[index], stage.samples, stage.meanMicroseconds, stage.p95Microseconds, stage.p99Microseconds, stage.maximumMicroseconds,
+                  diagnostics_.pipeline.dropped, diagnostics_.pipeline.pendingSamples(), browserOptimizationRequest_, agentOptimizationCapability_, optimizationActive_ ? 2 : 0);
     }
     const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_).count();
     const auto encoding = diagnostics_.encoding.summary();
     const auto rafAge = diagnostics_.renderReportedAt == std::chrono::steady_clock::time_point{} ? -1 : std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - diagnostics_.renderReportedAt).count();
     const auto encoder = !encoding.samples ? "unknown" : diagnostics_.latestHardwareEncoding ? "hardware"
                                                                                              : "software";
-    spdlog::info("{} session_id={} device_id={} reason={} origin={} ready={} duration_ms={} messages={} bytes={} frames={} inputs={} feedback={} backpressure_events={} backpressure_ms={} pending_bytes={} peak_pending_bytes={} max_decode_us={} max_browser_queue_depth={} latest_browser_queue_depth={} background={} video_width={} video_height={} encoder={} encode_samples={} mean_encode_us={} p95_encode_us={} p99_encode_us={} max_encode_us={} last_keyframe_encode_us={} target_fps={} target_bps={}",
-                 event, identity_.sessionId, identity_.deviceId, closed_.load(std::memory_order_relaxed) ? closeReasonName(closeReason_) : "active", closed_.load(std::memory_order_relaxed) ? closeOriginName(closeOrigin_) : "server", ready_.load(std::memory_order_relaxed), duration,
-                 diagnostics_.forwardedMessages, diagnostics_.forwardedBytes, diagnostics_.videoFrames, diagnostics_.inputEvents,
-                 diagnostics_.feedbackMessages, diagnostics_.backpressureEvents, diagnostics_.backpressureMilliseconds,
-                 local_->used.load(std::memory_order_relaxed), diagnostics_.peakPendingBytes, diagnostics_.maximumDecodeMicroseconds,
-                 diagnostics_.maximumBrowserQueueDepth, diagnostics_.latestBrowserQueueDepth, diagnostics_.latestBackground,
-                 diagnostics_.videoWidth, diagnostics_.videoHeight, encoder, encoding.samples, encoding.meanMicroseconds,
-                 encoding.p95Microseconds, encoding.p99Microseconds, encoding.maximumMicroseconds, diagnostics_.latestKeyFrameEncodeMicroseconds,
-                 diagnostics_.latestTargetFramesPerSecond, diagnostics_.latestTargetBitrate);
+    log::info("{} session_id={} device_id={} reason={} origin={} ready={} duration_ms={} messages={} bytes={} frames={} inputs={} feedback={} backpressure_events={} backpressure_ms={} pending_bytes={} peak_pending_bytes={} max_decode_us={} max_browser_queue_depth={} latest_browser_queue_depth={} background={} video_width={} video_height={} encoder={} encode_samples={} mean_encode_us={} p95_encode_us={} p99_encode_us={} max_encode_us={} last_keyframe_encode_us={} target_fps={} target_bps={}",
+              event, identity_.sessionId, identity_.deviceId, closed_.load(std::memory_order_relaxed) ? closeReasonName(closeReason_) : "active", closed_.load(std::memory_order_relaxed) ? closeOriginName(closeOrigin_) : "server", ready_.load(std::memory_order_relaxed), duration,
+              diagnostics_.forwardedMessages, diagnostics_.forwardedBytes, diagnostics_.videoFrames, diagnostics_.inputEvents,
+              diagnostics_.feedbackMessages, diagnostics_.backpressureEvents, diagnostics_.backpressureMilliseconds,
+              local_->used.load(std::memory_order_relaxed), diagnostics_.peakPendingBytes, diagnostics_.maximumDecodeMicroseconds,
+              diagnostics_.maximumBrowserQueueDepth, diagnostics_.latestBrowserQueueDepth, diagnostics_.latestBackground,
+              diagnostics_.videoWidth, diagnostics_.videoHeight, encoder, encoding.samples, encoding.meanMicroseconds,
+              encoding.p95Microseconds, encoding.p99Microseconds, encoding.maximumMicroseconds, diagnostics_.latestKeyFrameEncodeMicroseconds,
+              diagnostics_.latestTargetFramesPerSecond, diagnostics_.latestTargetBitrate);
     const auto& raf = diagnostics_.visibleFrames;
-    spdlog::info("desktop_browser_render session_id={} device_id={} reports={} raf_samples={} raf_p95_us={} raf_p99_us={} raf_ge100ms={} raf_fps_milli={} raf_min_fps_milli={} raf_max_fps_milli={} raf_max_p95_us={} raf_max_p99_us={} raf_max_long_gaps={} report_age_ms={} background={} gpu_encoding={}",
-                 identity_.sessionId, identity_.deviceId, raf.reports, raf.latestSamples, raf.latestP95Microseconds, raf.latestP99Microseconds, raf.latestLongGaps,
-                 raf.latestFpsMilli, raf.minimumFpsMilli, raf.maximumFpsMilli, raf.maximumP95Microseconds, raf.maximumP99Microseconds, raf.maximumLongGaps,
-                 rafAge, diagnostics_.latestBackground, diagnostics_.latestGpuEncoding);
+    log::info("desktop_browser_render session_id={} device_id={} reports={} raf_samples={} raf_p95_us={} raf_p99_us={} raf_ge100ms={} raf_fps_milli={} raf_min_fps_milli={} raf_max_fps_milli={} raf_max_p95_us={} raf_max_p99_us={} raf_max_long_gaps={} report_age_ms={} background={} gpu_encoding={}",
+              identity_.sessionId, identity_.deviceId, raf.reports, raf.latestSamples, raf.latestP95Microseconds, raf.latestP99Microseconds, raf.latestLongGaps,
+              raf.latestFpsMilli, raf.minimumFpsMilli, raf.maximumFpsMilli, raf.maximumP95Microseconds, raf.maximumP99Microseconds, raf.maximumLongGaps,
+              rafAge, diagnostics_.latestBackground, diagnostics_.latestGpuEncoding);
 }
 } // namespace ultraterimal::server

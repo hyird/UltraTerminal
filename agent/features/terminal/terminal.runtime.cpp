@@ -69,7 +69,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
         message.set_session_id(sessionId);
         message.set_channel_id(channelId);
         message.set_sequence(++outgoingSequence);
-        auto bytes = protocol::encodeMessage(message);
+        auto bytes = protocol::encodeFramedMessageValidated(message);
         if (!bytes) {
             throw std::runtime_error("Cannot encode terminal message");
         }
@@ -86,16 +86,22 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                                 }))).take_value());
                     wire::Envelope exitMessage;
                     exitMessage.mutable_terminal_exit()->set_exit_code(exitCode);
-                    co_await transport->send(encodeEnvelope(std::move(exitMessage)));
+                    co_await transport->sendFramed(encodeEnvelope(std::move(exitMessage)));
                     eofSent = true;
                     break;
+                }
+                if (data.size() <= kTerminalChunkBytes) {
+                    wire::Envelope chunk;
+                    chunk.mutable_terminal_data()->set_data(std::move(data));
+                    co_await transport->sendFramed(encodeEnvelope(std::move(chunk)));
+                    continue;
                 }
                 std::size_t offset = 0;
                 while (offset < data.size() && !stopped) {
                     const std::size_t take = std::min(kTerminalChunkBytes, data.size() - offset);
                     wire::Envelope chunk;
                     chunk.mutable_terminal_data()->set_data(data.data() + offset, take);
-                    co_await transport->send(encodeEnvelope(std::move(chunk)));
+                    co_await transport->sendFramed(encodeEnvelope(std::move(chunk)));
                     offset += take;
                 }
             }
@@ -162,12 +168,12 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             open.set_channel_id(self->channelId);
             open.mutable_channel_open()->set_purpose(wire::SSH_STREAM);
             open.mutable_channel_open()->set_ticket(self->ticket);
-            auto openBytes = protocol::encodeMessage(open);
+            auto openBytes = protocol::encodeFramedMessageValidated(open, protocol::kMaximumControlBytes);
             self->ticket.clear();
             if (!openBytes) {
                 throw std::runtime_error("Cannot encode terminal channel open");
             }
-            co_await self->transport->send(std::move(*openBytes));
+            co_await self->transport->sendFramed(std::move(*openBytes));
             const auto readyRaw = co_await self->transport->receive();
             const auto ready = protocol::decodeMessage(readyRaw);
             if (!ready || !ready->has_channel_ready() || ready->session_id() != self->sessionId ||

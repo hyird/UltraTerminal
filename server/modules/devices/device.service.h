@@ -29,13 +29,11 @@ class DeviceService {
     ruvia::task<std::optional<DeviceInfo>> find(ruvia::db_executor db, std::string userId, std::string deviceId, bool administration = false) const;
     ruvia::task<bool> canConfigureWindowsLogin(ruvia::db_executor db, std::string userId, std::string deviceId) const;
     ruvia::task<std::optional<bool>> systemRestartPermission(ruvia::db_executor db, std::string userId, std::string deviceId) const;
-    ruvia::task<bool> restartDispatchAllowed(ruvia::db_executor db, std::string userId, std::string deviceId) const;
     ruvia::task<std::optional<RestartOperation>> restartByIdempotencyKey(ruvia::db_executor db, std::string userId, std::string deviceId, std::string idempotencyKey) const;
     ruvia::task<std::optional<RestartOperation>> createRestart(ruvia::db_executor db, std::string userId, std::string deviceId, std::string idempotencyKey, std::uint64_t bootTimeUnixSeconds) const;
     ruvia::task<std::optional<RestartOperation>> restart(ruvia::db_executor db, std::string userId, std::string operationId) const;
     ruvia::task<bool> applyRestartResult(ruvia::db_executor db, DeviceIdentity device, wire::WindowsRestartResult result) const;
     ruvia::task<void> updateRestart(ruvia::db_executor db, std::string operationId, std::string status, std::optional<std::uint32_t> win32Error = std::nullopt) const;
-    ruvia::task<void> confirmRestart(ruvia::db_executor db, std::string deviceId, std::uint64_t bootTimeUnixSeconds) const;
     ruvia::task<void> recoverRestarts(ruvia::db_executor db) const;
     ruvia::task<std::optional<std::string>> platform(ruvia::db_executor db, std::string deviceId) const;
     ruvia::task<void> auditWindowsLogin(ruvia::db_executor db, std::string userId, std::string deviceId, std::string action, bool success) const;

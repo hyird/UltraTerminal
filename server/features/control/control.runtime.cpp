@@ -8,35 +8,18 @@
 namespace ultraterimal::server {
 ControlConnection::ControlConnection(ruvia::worker_ref worker) : worker_(worker), queue_(ruvia::make_channel<std::string>(std::move(worker), {.capacity_ = 32})) {}
 ruvia::task<std::optional<wire::WindowsLoginResult>> ControlConnection::windowsLogin(wire::WindowsLoginRequest request) {
-    if (!ready || !capabilities.windows_login_settings() || loginPending_ || loginRequest_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (!ready || !capabilities.windows_login_settings()) {
         co_return std::nullopt;
     }
-    auto [completion, receiver] = ruvia::make_one_shot<wire::WindowsLoginResult>(worker_);
-    loginPending_ = completion;
-    struct Pending {
-        std::optional<ruvia::one_shot_completion<wire::WindowsLoginResult>>& value;
-        ~Pending() { value.reset(); }
-    } pending{loginPending_};
-    request.set_request_id(++loginRequest_);
-    wire::Envelope envelope;
-    envelope.mutable_windows_login_request()->Swap(&request);
-    if (!enqueue(std::move(envelope))) {
-        co_return std::nullopt;
-    }
-    auto result = co_await receiver.wait({.timeout_ = std::chrono::seconds(5)});
-    if (!result.has_value()) {
-        co_return std::nullopt;
-    }
-    co_return std::move(result).take_value();
+    co_return co_await loginPending_.send(*this, 1, std::chrono::seconds(5), [&](std::uint64_t id) {
+        request.set_request_id(id);
+        wire::Envelope envelope;
+        envelope.mutable_windows_login_request()->Swap(&request);
+        return envelope;
+    });
 }
 bool ControlConnection::windowsLoginReply(const wire::WindowsLoginResult& result) {
-    if (!result.request_id() || result.request_id() > loginRequest_) {
-        return false;
-    }
-    if (loginPending_ && result.request_id() == loginRequest_) {
-        (void)loginPending_->complete(result);
-    }
-    return true;
+    return loginPending_.reply(result.request_id(), result);
 }
 bool ControlConnection::enqueueRestart(wire::WindowsRestartRequest request) {
     if (!ready || !capabilities.system_restart() || request.operation_id().empty() || sentRestartOperations_.size() >= 128 ||
@@ -173,11 +156,11 @@ ruvia::task<std::optional<std::string>> ControlConnection::receive(ruvia::stop_t
 void ControlConnection::close() {
     ready = false;
     queue_.first.close();
-    if (loginPending_) {
+    loginPending_.closeAll([](std::uint64_t id) {
         wire::WindowsLoginResult result;
-        result.set_request_id(loginRequest_);
-        (void)loginPending_->complete(std::move(result));
-    }
+        result.set_request_id(id);
+        return result;
+    });
     fileListPending_.closeAll([](std::uint64_t id) {
         wire::FileListResult result;
         result.set_request_id(id);

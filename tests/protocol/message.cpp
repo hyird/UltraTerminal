@@ -1,9 +1,11 @@
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
 #include "ultraterimal/protocol/automation.protocol.h"
 #include "ultraterimal/protocol/desktop_session.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
+#include "ultraterimal/protocol/stream.protocol.h"
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -145,9 +147,6 @@ int main() {
         require(flowBytes.has_value(), "Bounded worker flow sampling rejected");
         const auto flowDecoded = protocol::decodeMessage(*flowBytes);
         require(flowDecoded && flowDecoded->desktop_pipeline_report().samples(0).flow_sample().input_events() == 17, "Flow sampling fields lost in round trip");
-        flowSample->set_batch_id(1);
-        require(!protocol::encodeMessage(flowReport), "Auxiliary batch accepted primary flow sample");
-        flowSample->set_batch_id(0);
         flowSample->set_source(wire::DesktopPipelineSample::AGENT_RELAY);
         require(!protocol::encodeMessage(flowReport), "Relay accepted worker-owned flow sample");
         flowSample->set_source(wire::DesktopPipelineSample::DESKTOP_WORKER);
@@ -207,7 +206,6 @@ int main() {
         open.set_session_id("session");
         auto* session = open.mutable_session_open();
         session->set_kind(wire::DESKTOP);
-        session->set_user_id("user");
         require(!protocol::validateMessage(open), "Session without channel grants accepted");
         for (auto purpose : {wire::DESKTOP_INPUT, wire::DESKTOP_VIDEO}) {
             auto* grant = session->add_channels();
@@ -250,8 +248,8 @@ int main() {
         require(!protocol::validateMessage(ready), "SSH stream readiness accepted desktop optimization");
         ready.mutable_channel_ready()->set_continuous_frames(false);
         ready.mutable_channel_ready()->set_desktop_optimization_contract(0);
-        ready.mutable_channel_ready()->set_purpose(wire::DEVICE_CONTROL);
-        require(!protocol::validateMessage(ready), "Control channel readiness accepted");
+        ready.mutable_channel_ready()->set_purpose(wire::CHANNEL_UNSPECIFIED);
+        require(!protocol::validateMessage(ready), "Unspecified channel readiness accepted");
         wire::InputEvent input;
         require(!protocol::validateInputEvent(input), "Unspecified input accepted");
         input.set_kind(wire::InputEvent::POINTER_MOVE);
@@ -535,6 +533,41 @@ int main() {
         require((dxgiOffer.features() & protocol::kDesktopCustomResolution) == 0, "Custom resolution unexpectedly set for DXGI fallback");
         const auto iddOffer = protocol::desktopSessionCapabilities(true, true);
         require((iddOffer.features() & protocol::kDesktopCustomResolution) != 0, "Custom resolution capability missing for IDD");
+
+        video.mutable_video_frame()->set_data(std::string(8192, 'v'));
+        video.mutable_video_frame()->set_target_bitrate(8000000);
+        const auto encodedVideo = protocol::encodeMessage(video);
+        require(encodedVideo.has_value(), "Relay test video encode failed");
+        const auto relayVideo = protocol::decodeMessageForRelay(*encodedVideo);
+        require(relayVideo && relayVideo->message.video_frame().data().empty() && relayVideo->omittedPayloadBytes == 8192 &&
+                    relayVideo->message.video_frame().target_bitrate() == 8000000 && relayVideo->message.generation() == 1,
+                "Relay video decode did not omit data while preserving metadata");
+        hello.set_protocol_version(1);
+        hello.mutable_hello()->mutable_capabilities()->set_desktop_input_contract(2);
+        const auto validHelloBytes = protocol::encodeMessage(hello);
+        require(validHelloBytes.has_value(), "Valid hello re-encode failed");
+        const auto framedHello = protocol::encodeFramedMessageValidated(hello);
+        require(framedHello && framedHello->size() == protocol::kStreamHeaderBytes + validHelloBytes->size(), "Framed encode size mismatch");
+        std::array<std::byte, protocol::kStreamHeaderBytes> hdr{};
+        std::memcpy(hdr.data(), framedHello->data(), hdr.size());
+        const auto decodedHeader = protocol::decodeStreamHeader(hdr);
+        require(decodedHeader && *decodedHeader == validHelloBytes->size() &&
+                    std::string_view(*framedHello).substr(protocol::kStreamHeaderBytes) == *validHelloBytes,
+                "Framed encode payload mismatch");
+        wire::Envelope emptyCursor;
+        emptyCursor.set_protocol_version(protocol::kVersion);
+        emptyCursor.set_session_id("session");
+        emptyCursor.set_channel_id("input");
+        emptyCursor.set_sequence(3);
+        emptyCursor.mutable_cursor_update()->set_visible(true);
+        emptyCursor.mutable_cursor_update()->set_width(2);
+        emptyCursor.mutable_cursor_update()->set_height(2);
+        emptyCursor.mutable_cursor_update()->set_rgba(std::string(16, 'c'));
+        const auto cursorBytes = protocol::encodeMessage(emptyCursor);
+        require(cursorBytes.has_value(), "Relay cursor encode failed");
+        const auto relayCursor = protocol::decodeMessageForRelay(*cursorBytes);
+        require(relayCursor && relayCursor->message.cursor_update().rgba().empty() && relayCursor->omittedPayloadBytes == 16,
+                "Relay cursor decode did not omit rgba while validating geometry");
 
         std::cout << "Protocol bounds, compatibility and channel type checks passed\n";
         return 0;

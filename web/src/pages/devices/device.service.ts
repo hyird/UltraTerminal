@@ -76,11 +76,6 @@ import type {
   DesktopGrant,
   DesktopTicket,
 } from "../../sessions/desktop/desktop.types";
-export async function listDevices(): Promise<Device[]> {
-  const value = await deviceApi.list();
-  if (!Array.isArray(value)) throw new Error("设备列表格式错误");
-  return value.map(parseDevice);
-}
 function verificationMethod(value: unknown): "direct" | "telegram" | "totp" {
   if (value !== "direct" && value !== "telegram" && value !== "totp")
     throw new Error("连接验证方式错误");

@@ -145,7 +145,7 @@ void diagnostics() {
     frame.set_frame_id(9);
     frame.mutable_video_frame()->set_data("v");
     auto sample = DesktopPipelineBuffer::sample(frame, DesktopPipelineSample::DESKTOP_WORKER);
-    require(sample && sample->generation() == 7 && sample->frame_id() == 9 && sample->batch_id() == 0, "Pipeline key lost frame tuple");
+    require(sample && sample->generation() == 7 && sample->frame_id() == 9, "Pipeline key lost frame tuple");
     sample->set_ipc_write_microseconds(0);
     for (unsigned index = 0; index < 100; ++index) {
         buffer.add(*sample);

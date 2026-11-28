@@ -207,10 +207,6 @@ export async function cancelApproval(id: string): Promise<void> {
   await identityApi.cancelApproval(id);
 }
 
-export async function loadApprovals(): Promise<Approval[]> {
-  return approvalList(await identityApi.approvals());
-}
-
 const VALID_SCOPES: ReadonlySet<string> = new Set([
   "devices:read",
   "files:read",

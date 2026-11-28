@@ -21,6 +21,7 @@ class DesktopPipeValidator {
   public:
     explicit DesktopPipeValidator(DesktopPipeBinding binding);
     std::expected<void, DesktopMessageError> accept(const wire::Envelope& message);
+    std::expected<void, DesktopMessageError> acceptValidated(const wire::Envelope& message);
     // Propagates permission to both child validators; no mid-generation switch.
     // The service passes the actual Server gate from DesktopStart explicitly.
     void setOptimizationContract(std::uint32_t contract) noexcept;

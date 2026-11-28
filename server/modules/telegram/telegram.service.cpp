@@ -209,7 +209,7 @@ ruvia::task<bool> TelegramService::consumeApproval(ruvia::db_transaction& tx, co
     if ((request.kind != wire::DESKTOP && request.kind != wire::SSH) || request.approvalId.size() != 32) {
         co_return false;
     }
-    const auto sql = "UPDATE connection_verifications SET state='consumed' WHERE id=? AND user_id=? AND device_id=? AND login_token_hash=? AND write_control=? AND grant_revision=? AND state='approved' AND id IN (" + std::string(kValidApproval) + ")";
+    const auto sql = "UPDATE connection_verifications SET state='consumed' WHERE id=? AND user_id=? AND device_id=? AND login_token_hash=? AND write_control=? AND grant_revision=? AND state='approved' AND " + std::string(kValidApproval);
     const auto updated = co_await tx.execute(sql, request.approvalId, request.userId, request.deviceId, request.loginHash, request.writeControl, revision);
     co_return updated.affected_rows() != 0;
 }

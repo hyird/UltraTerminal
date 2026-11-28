@@ -20,14 +20,6 @@
       "platform": "windows"
     },
     {
-      "name": "libde265",
-      "platform": "windows"
-    },
-    {
-      "name": "dav1d",
-      "platform": "windows"
-    },
-    {
       "name": "opus",
       "platform": "windows"
     },
@@ -39,8 +31,7 @@
       "dependencies": [
         "brotli",
         "zstd",
-        "libmariadb",
-        "spdlog"
+        "libmariadb"
       ]
     }
   }

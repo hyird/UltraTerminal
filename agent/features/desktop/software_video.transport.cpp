@@ -63,8 +63,8 @@ SoftwareVideoEncoder::SoftwareVideoEncoder(VideoEncoderConfig config) : state_(s
     requireCodec(state_->encoder->SetOption(ENCODER_OPTION_TRACE_LEVEL, &traceLevel), "Cannot configure encoder logging");
     SEncParamExt parameters{};
     requireCodec(state_->encoder->GetDefaultParams(&parameters), "Cannot obtain encoder defaults");
-    parameters.iMinQp = config.sharp ? 10 : 22;
-    parameters.iMaxQp = config.sharp ? 18 : 51;
+    parameters.iMinQp = 22;
+    parameters.iMaxQp = 51;
     parameters.iUsageType = CAMERA_VIDEO_REAL_TIME;
     parameters.iPicWidth = static_cast<int>(config.width);
     parameters.iPicHeight = static_cast<int>(config.height);
@@ -119,22 +119,6 @@ SoftwareVideoEncoder::SoftwareVideoEncoder(VideoEncoderConfig config) : state_(s
     state_->initialized = true;
 }
 SoftwareVideoEncoder::~SoftwareVideoEncoder() = default;
-void SoftwareVideoEncoder::setDetail(bool sharp) {
-    if (state_->config.sharp == sharp) {
-        return;
-    }
-    // A bitrate ceiling alone does not improve a static desktop's first IDR.
-    // Bound quantization in detail mode; transport backpressure still bounds
-    // outstanding frames when detailed content needs more bytes. OpenH264's
-    // live parameter update does not rebuild its rate controller's QP limits.
-    // Recreate only on a mode transition and start an independent IDR; keep
-    // dimensions, codec profile and the external frame/generation sequence.
-    auto config = state_->config;
-    config.sharp = sharp;
-    SoftwareVideoEncoder replacement(config);
-    replacement.state_->lastTimestamp = state_->lastTimestamp;
-    state_.swap(replacement.state_);
-}
 void SoftwareVideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
     if (!framesPerSecond || framesPerSecond > 120 || bitrate < 64000 || bitrate > 100000000) {
         throw std::invalid_argument("Invalid adaptive video rate");
@@ -218,25 +202,38 @@ std::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encodeI
     if (requireKeyFrame && !frame.keyFrame) {
         return std::unexpected(VideoEncodeError::kCodecFailure);
     }
-    frame.annexB.reserve(static_cast<std::size_t>(info.iFrameSizeInBytes));
+    std::size_t totalBytes = 0;
     for (int i = 0; i < info.iLayerNum; ++i) {
         const auto& layer = info.sLayerInfo[i];
         if (layer.iNalCount < 0 || layer.iNalCount > MAX_NAL_UNITS_IN_LAYER || !layer.pBsBuf || !layer.pNalLengthInByte) {
             return std::unexpected(VideoEncodeError::kCodecFailure);
         }
-        std::size_t offset = 0;
         for (int j = 0; j < layer.iNalCount; ++j) {
             const auto length = layer.pNalLengthInByte[j];
-            if (length <= 0 || frame.annexB.size() + static_cast<std::size_t>(length) > static_cast<std::size_t>(info.iFrameSizeInBytes)) {
+            if (length <= 0 || totalBytes + static_cast<std::size_t>(length) > static_cast<std::size_t>(info.iFrameSizeInBytes)) {
                 return std::unexpected(VideoEncodeError::kFrameTooLarge);
             }
-            const std::span<const std::uint8_t> nal(layer.pBsBuf + offset, static_cast<std::size_t>(length));
-            frame.annexB.insert(frame.annexB.end(), nal.begin(), nal.end());
-            offset += static_cast<std::size_t>(length);
+            totalBytes += static_cast<std::size_t>(length);
         }
     }
-    const auto description = describeAvcFrame(frame.annexB, state.codec);
-    if (frame.annexB.size() != static_cast<std::size_t>(info.iFrameSizeInBytes) || !description || description->keyFrame != frame.keyFrame) {
+    if (totalBytes != static_cast<std::size_t>(info.iFrameSizeInBytes)) {
+        return std::unexpected(VideoEncodeError::kCodecFailure);
+    }
+    frame.annexB.resize_and_overwrite(totalBytes, [&](char* dst, std::size_t) noexcept {
+        std::size_t outOffset = 0;
+        for (int i = 0; i < info.iLayerNum; ++i) {
+            const auto& layer = info.sLayerInfo[i];
+            std::size_t layerBytes = 0;
+            for (int j = 0; j < layer.iNalCount; ++j) {
+                layerBytes += static_cast<std::size_t>(layer.pNalLengthInByte[j]);
+            }
+            std::memcpy(dst + outOffset, layer.pBsBuf, layerBytes);
+            outOffset += layerBytes;
+        }
+        return totalBytes;
+    });
+    const auto description = describeAvcFrame(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(frame.annexB.data()), frame.annexB.size()), state.codec);
+    if (!description || description->keyFrame != frame.keyFrame) {
         return std::unexpected(VideoEncodeError::kCodecFailure);
     }
     state.codec = description->codec;

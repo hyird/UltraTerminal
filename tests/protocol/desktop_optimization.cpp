@@ -4,9 +4,6 @@
 #include <stdexcept>
 #include <string>
 
-#include <google/protobuf/descriptor.h>
-#include <google/protobuf/message.h>
-
 #include "ultraterimal/protocol/desktop_ipc.protocol.h"
 
 namespace {
@@ -124,7 +121,6 @@ void verifyTimingAndMalformed() {
     checkDurationField(value, [&] { return stage->has_source_age_microseconds(); }, [&](std::uint32_t v) { stage->set_source_age_microseconds(v); }, [&] { stage->clear_source_age_microseconds(); });
     checkDurationField(value, [&] { return stage->has_pacing_credit_wait_microseconds(); }, [&](std::uint32_t v) { stage->set_pacing_credit_wait_microseconds(v); }, [&] { stage->clear_pacing_credit_wait_microseconds(); });
     checkDurationField(value, [&] { return stage->has_gpu_sync_wait_microseconds(); }, [&](std::uint32_t v) { stage->set_gpu_sync_wait_microseconds(v); }, [&] { stage->clear_gpu_sync_wait_microseconds(); });
-    checkDurationField(value, [&] { return stage->has_readback_ready_microseconds(); }, [&](std::uint32_t v) { stage->set_readback_ready_microseconds(v); }, [&] { stage->clear_readback_ready_microseconds(); });
     checkDurationField(value, [&] { return stage->has_prepare_cpu_microseconds(); }, [&](std::uint32_t v) { stage->set_prepare_cpu_microseconds(v); }, [&] { stage->clear_prepare_cpu_microseconds(); });
     checkDurationField(value, [&] { return stage->has_video_encode_microseconds(); }, [&](std::uint32_t v) { stage->set_video_encode_microseconds(v); }, [&] { stage->clear_video_encode_microseconds(); });
     auto feedback = envelope(2, "input");
@@ -134,7 +130,6 @@ void verifyTimingAndMalformed() {
     checkDurationField(feedback, [&] { return browser->has_receive_queue_microseconds(); }, [&](std::uint32_t v) { browser->set_receive_queue_microseconds(v); }, [&] { browser->clear_receive_queue_microseconds(); });
     checkDurationField(feedback, [&] { return browser->has_decode_microseconds(); }, [&](std::uint32_t v) { browser->set_decode_microseconds(v); }, [&] { browser->clear_decode_microseconds(); });
     checkDurationField(feedback, [&] { return browser->has_canvas_submit_microseconds(); }, [&](std::uint32_t v) { browser->set_canvas_submit_microseconds(v); }, [&] { browser->clear_canvas_submit_microseconds(); });
-    checkDurationField(feedback, [&] { return browser->has_baseline_wait_microseconds(); }, [&](std::uint32_t v) { browser->set_baseline_wait_microseconds(v); }, [&] { browser->clear_baseline_wait_microseconds(); });
     feedback.mutable_quality_feedback()->set_displayed_frame(0);
     require(!validateMessage(feedback), "Unassociated browser duration accepted");
     feedback.mutable_quality_feedback()->set_displayed_frame(1);
@@ -152,7 +147,6 @@ void verifyTimingAndMalformed() {
     sample->set_source(wire::DesktopPipelineSample::UNSPECIFIED);
     require(!validateMessage(diagnostic), "Unspecified diagnostic source accepted");
     sample->set_source(wire::DesktopPipelineSample::AGENT_RELAY);
-    sample->set_batch_id(std::numeric_limits<std::uint64_t>::max());
     require(validateMessage(diagnostic).has_value(), "Relay sample rejected");
     const auto valid = *sample;
     for (int index = 1; index < 32; ++index) {

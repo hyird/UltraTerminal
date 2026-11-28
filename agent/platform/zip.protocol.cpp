@@ -118,11 +118,15 @@ struct StreamingZipWriter::Impl {
         }
     }
 
-    void appendOut(std::string_view bytes) {
+    void resetOutIfConsumed() noexcept {
         if (pendingOffset > 0 && pendingOffset == pending.size()) {
             pending.clear();
             pendingOffset = 0;
         }
+    }
+
+    void appendOut(std::string_view bytes) {
+        resetOutIfConsumed();
         pending.append(bytes.data(), bytes.size());
         streamOffset += bytes.size();
     }
@@ -130,116 +134,115 @@ struct StreamingZipWriter::Impl {
     void appendLocalHeader(const ZipCentralEntry& entry, bool zip64Descriptor) {
         // Bit 3 (data descriptor) with 24-byte 64-bit descriptor requires a 0x0001
         // ZIP64 extended information extra field in the local file header per APPNOTE 4.5.3.
+        resetOutIfConsumed();
         const std::uint16_t extraSize = zip64Descriptor ? 20u : 0u;
-        std::string header;
-        header.reserve(30 + entry.name.size() + extraSize);
-        appendLe32(header, 0x04034b50u);
-        appendLe16(header, 45u);
-        appendLe16(header, entry.flags);
-        appendLe16(header, entry.method);
-        appendLe16(header, entry.dosTime);
-        appendLe16(header, entry.dosDate);
-        appendLe32(header, 0);
-        appendLe32(header, 0);
-        appendLe32(header, 0);
-        appendLe16(header, static_cast<std::uint16_t>(entry.name.size()));
-        appendLe16(header, extraSize);
-        header.append(entry.name);
+        const std::size_t added = 30u + entry.name.size() + extraSize;
+        pending.reserve(pending.size() + added);
+        appendLe32(pending, 0x04034b50u);
+        appendLe16(pending, 45u);
+        appendLe16(pending, entry.flags);
+        appendLe16(pending, entry.method);
+        appendLe16(pending, entry.dosTime);
+        appendLe16(pending, entry.dosDate);
+        appendLe32(pending, 0);
+        appendLe32(pending, 0);
+        appendLe32(pending, 0);
+        appendLe16(pending, static_cast<std::uint16_t>(entry.name.size()));
+        appendLe16(pending, extraSize);
+        pending.append(entry.name);
         if (zip64Descriptor) {
-            appendLe16(header, 0x0001u);
-            appendLe16(header, 16u);
-            appendLe64(header, 0u);
-            appendLe64(header, 0u);
+            appendLe16(pending, 0x0001u);
+            appendLe16(pending, 16u);
+            appendLe64(pending, 0u);
+            appendLe64(pending, 0u);
         }
-        appendOut(header);
+        streamOffset += added;
     }
 
     void appendDataDescriptor(const ZipCentralEntry& entry) {
-        std::string descriptor;
-        descriptor.reserve(24);
-        appendLe32(descriptor, 0x08074b50u);
-        appendLe32(descriptor, entry.crc);
-        appendLe64(descriptor, entry.compressedSize);
-        appendLe64(descriptor, entry.uncompressedSize);
-        appendOut(descriptor);
+        resetOutIfConsumed();
+        pending.reserve(pending.size() + 24u);
+        appendLe32(pending, 0x08074b50u);
+        appendLe32(pending, entry.crc);
+        appendLe64(pending, entry.compressedSize);
+        appendLe64(pending, entry.uncompressedSize);
+        streamOffset += 24u;
     }
 
     void advanceCentralDirectory(std::size_t targetPendingBytes) {
         if (!archiveFinishing || centralFinished) {
             return;
         }
+        resetOutIfConsumed();
         while ((pending.size() - pendingOffset) < targetPendingBytes && centralIndex < central.size()) {
             const auto& entry = central[centralIndex++];
             const bool needZip64 = entry.compressedSize >= 0xFFFFFFFFULL ||
                                    entry.uncompressedSize >= 0xFFFFFFFFULL ||
                                    entry.localHeaderOffset >= 0xFFFFFFFFULL;
-            std::string extra;
-            if (needZip64) {
-                extra.reserve(28);
-                appendLe16(extra, 0x0001u);
-                appendLe16(extra, 24u);
-                appendLe64(extra, entry.uncompressedSize);
-                appendLe64(extra, entry.compressedSize);
-                appendLe64(extra, entry.localHeaderOffset);
-            }
-            std::string record;
-            record.reserve(46 + entry.name.size() + extra.size());
-            appendLe32(record, 0x02014b50u);
-            appendLe16(record, (3u << 8) | 45u);
-            appendLe16(record, 45u);
-            appendLe16(record, entry.flags);
-            appendLe16(record, entry.method);
-            appendLe16(record, entry.dosTime);
-            appendLe16(record, entry.dosDate);
-            appendLe32(record, entry.crc);
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.compressedSize));
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.uncompressedSize));
-            appendLe16(record, static_cast<std::uint16_t>(entry.name.size()));
-            appendLe16(record, static_cast<std::uint16_t>(extra.size()));
-            appendLe16(record, 0);
-            appendLe16(record, 0);
-            appendLe16(record, 0);
+            const std::uint16_t extraSize = needZip64 ? 28u : 0u;
+            const std::size_t recordBytes = 46u + entry.name.size() + extraSize;
+            pending.reserve(pending.size() + recordBytes);
+            appendLe32(pending, 0x02014b50u);
+            appendLe16(pending, (3u << 8) | 45u);
+            appendLe16(pending, 45u);
+            appendLe16(pending, entry.flags);
+            appendLe16(pending, entry.method);
+            appendLe16(pending, entry.dosTime);
+            appendLe16(pending, entry.dosDate);
+            appendLe32(pending, entry.crc);
+            appendLe32(pending, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.compressedSize));
+            appendLe32(pending, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.uncompressedSize));
+            appendLe16(pending, static_cast<std::uint16_t>(entry.name.size()));
+            appendLe16(pending, extraSize);
+            appendLe16(pending, 0);
+            appendLe16(pending, 0);
+            appendLe16(pending, 0);
             const std::uint32_t unixMode = entry.directory ? 0040755u : 0100644u;
             const std::uint32_t dosAttr = entry.directory ? 0x10u : 0x20u;
-            appendLe32(record, (unixMode << 16) | dosAttr);
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.localHeaderOffset));
-            record.append(entry.name);
-            record.append(extra);
-            centralBytes += record.size();
-            appendOut(record);
+            appendLe32(pending, (unixMode << 16) | dosAttr);
+            appendLe32(pending, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.localHeaderOffset));
+            pending.append(entry.name);
+            if (needZip64) {
+                appendLe16(pending, 0x0001u);
+                appendLe16(pending, 24u);
+                appendLe64(pending, entry.uncompressedSize);
+                appendLe64(pending, entry.compressedSize);
+                appendLe64(pending, entry.localHeaderOffset);
+            }
+            centralBytes += recordBytes;
+            streamOffset += recordBytes;
         }
 
         if (centralIndex >= central.size() && !centralFinished) {
             const std::uint64_t entryCount = central.size();
             const std::uint64_t zip64EocdOffset = streamOffset;
 
-            std::string z64;
-            z64.reserve(56 + 20 + 22);
-            appendLe32(z64, 0x06064b50u);
-            appendLe64(z64, 44);
-            appendLe16(z64, (3u << 8) | 45u);
-            appendLe16(z64, 45u);
-            appendLe32(z64, 0);
-            appendLe32(z64, 0);
-            appendLe64(z64, entryCount);
-            appendLe64(z64, entryCount);
-            appendLe64(z64, centralBytes);
-            appendLe64(z64, centralOffset);
+            pending.reserve(pending.size() + 56u + 20u + 22u);
+            appendLe32(pending, 0x06064b50u);
+            appendLe64(pending, 44);
+            appendLe16(pending, (3u << 8) | 45u);
+            appendLe16(pending, 45u);
+            appendLe32(pending, 0);
+            appendLe32(pending, 0);
+            appendLe64(pending, entryCount);
+            appendLe64(pending, entryCount);
+            appendLe64(pending, centralBytes);
+            appendLe64(pending, centralOffset);
 
-            appendLe32(z64, 0x07064b50u);
-            appendLe32(z64, 0);
-            appendLe64(z64, zip64EocdOffset);
-            appendLe32(z64, 1);
+            appendLe32(pending, 0x07064b50u);
+            appendLe32(pending, 0);
+            appendLe64(pending, zip64EocdOffset);
+            appendLe32(pending, 1);
 
-            appendLe32(z64, 0x06054b50u);
-            appendLe16(z64, 0);
-            appendLe16(z64, 0);
-            appendLe16(z64, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
-            appendLe16(z64, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
-            appendLe32(z64, centralBytes >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(centralBytes));
-            appendLe32(z64, centralOffset >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(centralOffset));
-            appendLe16(z64, 0);
-            appendOut(z64);
+            appendLe32(pending, 0x06054b50u);
+            appendLe16(pending, 0);
+            appendLe16(pending, 0);
+            appendLe16(pending, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
+            appendLe16(pending, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
+            appendLe32(pending, centralBytes >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(centralBytes));
+            appendLe32(pending, centralOffset >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(centralOffset));
+            appendLe16(pending, 0);
+            streamOffset += 56u + 20u + 22u;
             centralFinished = true;
             std::vector<ZipCentralEntry>().swap(central);
         }
@@ -313,6 +316,11 @@ std::string StreamingZipWriter::takeChunk(std::size_t maxBytes) {
         return {};
     }
     const std::size_t take = std::min(available, maxBytes);
+    if (impl_->pendingOffset == 0 && take == impl_->pending.size()) {
+        std::string chunk = std::move(impl_->pending);
+        impl_->pending.clear();
+        return chunk;
+    }
     std::string chunk = impl_->pending.substr(impl_->pendingOffset, take);
     impl_->pendingOffset += take;
     if (impl_->pendingOffset == impl_->pending.size()) {

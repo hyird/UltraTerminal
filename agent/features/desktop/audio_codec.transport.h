@@ -1,9 +1,8 @@
 #pragma once
 
-#include <cstdint>
 #include <expected>
 #include <span>
-#include <vector>
+#include <string>
 
 struct OpusEncoder;
 
@@ -19,7 +18,7 @@ class AudioOpusEncoder {
     AudioOpusEncoder(AudioOpusEncoder&& other) noexcept;
     AudioOpusEncoder& operator=(AudioOpusEncoder&& other) noexcept;
 
-    std::expected<std::vector<std::uint8_t>, int> encode(std::span<const float> stereoSamples);
+    std::expected<std::string, int> encode(std::span<const float> stereoSamples);
     void reset() noexcept;
 
   private:

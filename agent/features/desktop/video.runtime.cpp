@@ -440,7 +440,6 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             const auto type = result->frame.repeated()    ? (result->frame.key_frame() ? DesktopFrameFlow::FrameType::kRepeatedKeyFrame : DesktopFrameFlow::FrameType::kRepeatedVideo)
                               : result->frame.key_frame() ? DesktopFrameFlow::FrameType::kKeyFrame
                                                           : DesktopFrameFlow::FrameType::kVideo;
-            self->flow.setFixedPictureCost(false);
             const auto frameProductionUs = std::max(result->productionMicroseconds, result->frame.encode_microseconds());
             self->flow.observeFrame(type, bytes, result->changedPixels, std::chrono::microseconds(frameProductionUs));
             self->flow.sent(result->generation, result->frameId, std::chrono::steady_clock::now(), bytes, type);
@@ -518,17 +517,9 @@ void DesktopVideoRuntime::setOptimizationContract(std::uint32_t contract) {
     state_->pace.cancel();
 }
 void DesktopVideoRuntime::capabilities(const wire::DesktopVideoCapabilities& capabilities) {
-    const auto signature = [](const wire::DesktopVideoCapabilities& value) {
-        unsigned mask = 1u << wire::AVC;
-        for (const auto codec : value.codecs()) {
-            mask |= 1u << codec;
-        }
-        return mask;
-    };
-    const bool sessionChanged = protocol::negotiateDesktopSession(state_->capabilities.session_capabilities(), state_->worker->serverDesktopAudio) != protocol::negotiateDesktopSession(capabilities.session_capabilities(), state_->worker->serverDesktopAudio);
     const bool gateChanged = (state_->capabilities.desktop_optimization_contract() == 2) != (capabilities.desktop_optimization_contract() == 2) && state_->serverOptimizationContract == 2;
     const bool continuousChanged = state_->capabilities.continuous_frames() != capabilities.continuous_frames();
-    if (sessionChanged || gateChanged || continuousChanged || signature(state_->capabilities) != signature(capabilities)) {
+    if (gateChanged || continuousChanged) {
         state_->baselineRefresh = true;
         state_->baselineRequired = true;
         ++state_->worker->requestedRevision;

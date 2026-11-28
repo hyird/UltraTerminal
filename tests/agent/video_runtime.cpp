@@ -84,7 +84,6 @@ void decode(const agent::DesktopVideoUpdate& update, const wire::VideoConfig& co
 asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_timer& pulse, unsigned& ticks, bool changeResolution, bool optimization) {
     if (optimization) {
         wire::DesktopVideoCapabilities capabilities;
-        capabilities.add_codecs(wire::AVC);
         capabilities.set_desktop_optimization_contract(2);
         video.capabilities(capabilities);
     }

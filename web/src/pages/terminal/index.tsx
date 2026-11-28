@@ -237,7 +237,7 @@ export function TerminalPanel({
       }`}
       aria-hidden={!visible}
     >
-      <div className="desktop-toolbar flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-1.5 max-md:px-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-3 py-1.5 max-md:px-2">
         <span className="text-sm font-medium">{entry.device.name}</span>
         <span className="text-muted text-xs">
           {entry.device.platform === "linux-x64" ? "Linux" : "Windows"} ·{" "}

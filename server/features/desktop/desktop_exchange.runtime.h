@@ -5,10 +5,10 @@
 #include <one_shot.h>
 #include <optional>
 #include <task.h>
-#include <task_scope.h>
 #include <tuple>
 #include <utility>
 
+#include "common/task_scope.h"
 #include "config/server.runtime.h"
 #include "modules/identity/identity.service.h"
 
@@ -47,23 +47,6 @@ inline void closeChannelSession(ChannelState& state, DesktopCloseReason reason) 
         co_return;
     });
 }
-inline void notifyWriteCompleted(ChannelState& state, const DesktopDelivery& delivery, std::chrono::steady_clock::duration elapsed) {
-    if (delivery.ready()) {
-        return;
-    }
-    if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-        state.session->writeCompleted(delivery, elapsed);
-        return;
-    }
-    const auto timing = DesktopSession::captureWriteTiming(delivery, elapsed);
-    if (!timing.browserVideo) {
-        return;
-    }
-    (void)state.sessionWorker.post([session = state.session, timing](ruvia::web_worker_context&) -> ruvia::task<void> {
-        session->writeCompleted(timing);
-        co_return;
-    });
-}
 inline void logSessionHealth(ChannelState& state) {
     if (!state.session) {
         return;
@@ -77,15 +60,15 @@ inline void logSessionHealth(ChannelState& state) {
         co_return;
     });
 }
-inline ruvia::task<bool> forwardToSession(const ruvia::worker_ref& caller, ChannelState& state, wire::Envelope message, std::string rawBytes, ruvia::stop_token stop) {
+inline ruvia::task<bool> forwardToSession(const ruvia::worker_ref& caller, ChannelState& state, wire::Envelope message, std::string rawBytes, std::size_t omittedPayloadBytes, ruvia::stop_token stop) {
     if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-        co_return co_await state.session->forward(state.endpoint, std::move(message), std::move(stop), std::move(rawBytes));
+        co_return co_await state.session->forward(state.endpoint, std::move(message), std::move(stop), std::move(rawBytes), omittedPayloadBytes);
     }
     auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<bool>>(caller);
-    const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<bool>(std::move(completion)), session = state.session, endpoint = state.endpoint, message = std::move(message), rawBytes = std::move(rawBytes), stop](ruvia::web_worker_context&) mutable -> ruvia::task<void> {
+    const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<bool>(std::move(completion)), session = state.session, endpoint = state.endpoint, message = std::move(message), rawBytes = std::move(rawBytes), omittedPayloadBytes, stop](ruvia::web_worker_context&) mutable -> ruvia::task<void> {
         WorkerRpcOutcome<bool> out;
         try {
-            out.value.emplace(co_await session->forward(std::move(endpoint), std::move(message), std::move(stop), std::move(rawBytes)));
+            out.value.emplace(co_await session->forward(std::move(endpoint), std::move(message), std::move(stop), std::move(rawBytes), omittedPayloadBytes));
         } catch (...) {
             out.failure = std::current_exception();
         }
@@ -131,15 +114,27 @@ ruvia::task<void> writeChannel(Connection& socket, ChannelState& state, ruvia::t
                 if (state.authorization->purpose == wire::DESKTOP_INPUT) {
                     ready.mutable_channel_ready()->set_desktop_audio(true);
                 }
-                auto bytes = protocol::encodeMessage(ready);
+                auto bytes = protocol::encodeMessageValidated(ready);
                 if (!bytes) {
                     throw std::runtime_error("Invalid channel readiness");
                 }
-                co_await socket.binary(*bytes);
+                co_await socket.binary(std::move(*bytes));
             } else {
                 const auto writeStarted = Clock::now();
-                co_await socket.binary(delivery->bytes());
-                notifyWriteCompleted(state, *delivery, Clock::now() - writeStarted);
+                const auto timing = DesktopSession::captureWriteTiming(*delivery, {});
+                co_await socket.binary(delivery->takeBytes());
+                if (timing.browserVideo) {
+                    auto reported = timing;
+                    reported.elapsed = Clock::now() - writeStarted;
+                    if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
+                        state.session->writeCompleted(reported);
+                    } else {
+                        (void)state.sessionWorker.post([session = state.session, reported](ruvia::web_worker_context&) -> ruvia::task<void> {
+                            session->writeCompleted(reported);
+                            co_return;
+                        });
+                    }
+                }
             }
         }
     } catch (const std::exception&) {
@@ -162,6 +157,9 @@ ruvia::task<void> watchChannel(Context& context, Connection& socket, ChannelStat
             }
             if (state.session && state.session->closed()) {
                 socket.abort();
+                co_return;
+            }
+            if (!state.owner && state.session && state.session->ready()) {
                 co_return;
             }
             if (state.owner && state.session && Clock::now() >= nextHealth) {
@@ -292,14 +290,19 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
             closeChannelSession(state, DesktopCloseReason::kPeerNonBinary);
             break;
         }
-        auto message = protocol::decodeMessage(incoming->payload());
-        if (!message) {
+        auto decoded = protocol::decodeMessageForRelay(incoming->payload());
+        if (!decoded) {
             closeChannelSession(state, DesktopCloseReason::kMalformedMessage);
             break;
         }
-        std::string rawBytes(incoming->payload());
+        std::string rawBytes;
+        if constexpr (requires { incoming->takeBytes(); }) {
+            rawBytes = incoming->takeBytes();
+        } else {
+            rawBytes.assign(incoming->payload());
+        }
         incoming.reset();
-        if (!(co_await forwardToSession(context.worker(), state, std::move(*message), std::move(rawBytes), scope.token()))) {
+        if (!(co_await forwardToSession(context.worker(), state, std::move(decoded->message), std::move(rawBytes), decoded->omittedPayloadBytes, scope.token()))) {
             break;
         }
     }
@@ -308,13 +311,9 @@ template <typename Context, typename Connection>
 ruvia::task<void> channel(Context& context, Connection& socket, protocol::ChannelSource source, std::optional<wire::ChannelPurpose> expectedPurpose = std::nullopt) {
     ChannelState state;
     state.source = source;
-    auto worker = context.worker();
-    {
-        const auto scopeWorker = worker;
-        ruvia::task_scope scope(scopeWorker);
-        bool scopeJoined = false;
-        std::exception_ptr scopeFailure;
-        try {
+    co_await runTaskScope(
+        context.worker(),
+        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
             scope.spawn(watchChannel(context, socket, state, scope));
             try {
                 co_await exchangeChannel(context, socket, source, state, scope, expectedPurpose);
@@ -327,44 +326,27 @@ ruvia::task<void> channel(Context& context, Connection& socket, protocol::Channe
                 closeChannelSession(state, DesktopCloseReason::kPeerClosed);
             }
             socket.abort();
-            scope.request_stop();
-            scopeJoined = true;
-            co_await scope.join();
-        } catch (...) {
-            scopeFailure = std::current_exception();
+        },
+        [&] {
             if (state.session) {
                 closeChannelSession(state, DesktopCloseReason::kReadFailed);
             }
             socket.abort();
-        }
-        if (!scopeJoined) {
-            scope.request_stop();
+        });
+    if (state.authorization) {
+        auto& runtime = context.template worker_state<ServerRuntime>();
+        if (state.owner || !state.endpoint) {
             try {
-                co_await scope.join();
-            } catch (...) {
-                if (!scopeFailure) {
-                    scopeFailure = std::current_exception();
-                }
+                (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
+            } catch (const std::exception&) {
+                // A later permission check, reconnect or gateway recovery closes the persisted session.
             }
         }
-        if (state.authorization) {
-            auto& runtime = context.template worker_state<ServerRuntime>();
-            if (state.owner || !state.endpoint) {
-                try {
-                    (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
-                } catch (const std::exception&) {
-                    // A later permission check, reconnect or gateway recovery closes the persisted session.
-                }
-            }
-            if (state.owner) {
-                postToWebWorker(state.sessionWorker, runtime, [sessionId = state.authorization->sessionId](ServerRuntime& targetRuntime) {
-                    targetRuntime.desktopSessions.erase(sessionId);
-                });
-                sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
-            }
-        }
-        if (scopeFailure) {
-            std::rethrow_exception(scopeFailure);
+        if (state.owner) {
+            postToWebWorker(state.sessionWorker, runtime, [sessionId = state.authorization->sessionId](ServerRuntime& targetRuntime) {
+                targetRuntime.desktopSessions.erase(sessionId);
+            });
+            sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
         }
     }
 }

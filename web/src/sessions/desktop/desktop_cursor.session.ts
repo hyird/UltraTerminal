@@ -1,17 +1,32 @@
 import type { ultraterimal } from "../../generated/session";
 
+function fnv1a(bytes: Uint8Array): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i]!;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 export class DesktopCursorController {
   private cursorShape: ImageData | null = null;
-  private cursorShapeVersion = 0;
+  private cursorShapeHash = 0;
   private hotspot = { x: 0, y: 0 };
-  private cursor = { x: 0, y: 0, visible: false };
-  private drawnCursor: { x: number; y: number; shape: ImageData } | null = null;
+  private visible = false;
+  private lastAppliedCursor = "";
+  private sourceCanvas: HTMLCanvasElement | null = null;
+  private sourceContext: CanvasRenderingContext2D | null = null;
+  private scaledCanvas: HTMLCanvasElement | null = null;
+  private scaledContext: CanvasRenderingContext2D | null = null;
   private readonly cursorDataUrlCache = new Map<string, string>();
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    private readonly cursorContext: CanvasRenderingContext2D,
-    private readonly overlay: HTMLCanvasElement,
+    private readonly source: {
+      readonly width: number;
+      readonly height: number;
+    },
     private readonly writeControl: boolean,
   ) {}
 
@@ -20,8 +35,12 @@ export class DesktopCursorController {
     stopped: boolean,
     integer: (raw: number | { toString(): string }, minimum?: number) => number,
   ): void {
+    if (!this.writeControl || stopped) return;
     const rgba = cursor.rgba;
-    this.cursor = { x: cursor.x, y: cursor.y, visible: cursor.visible };
+    const visibleChanged = this.visible !== cursor.visible;
+    this.visible = cursor.visible;
+
+    let shapeChanged = false;
     if (rgba.length) {
       const width = integer(cursor.width, 1);
       const height = integer(cursor.height, 1);
@@ -38,60 +57,53 @@ export class DesktopCursorController {
       ) {
         throw new Error("Invalid cursor shape");
       }
-      this.cursorShape = new ImageData(
-        new Uint8ClampedArray(rgba),
-        width,
-        height,
-      );
-      this.cursorShapeVersion++;
-      this.hotspot = { x: cursor.hotspotX, y: cursor.hotspotY };
+      const nextHash = fnv1a(rgba);
+      if (
+        !this.cursorShape ||
+        this.cursorShapeHash !== nextHash ||
+        this.cursorShape.width !== width ||
+        this.cursorShape.height !== height ||
+        this.hotspot.x !== cursor.hotspotX ||
+        this.hotspot.y !== cursor.hotspotY
+      ) {
+        if (
+          !this.cursorShape ||
+          this.cursorShapeHash !== nextHash ||
+          this.cursorShape.width !== width ||
+          this.cursorShape.height !== height
+        ) {
+          this.cursorShape = new ImageData(
+            new Uint8ClampedArray(rgba),
+            width,
+            height,
+          );
+          this.cursorShapeHash = nextHash;
+        }
+        this.hotspot.x = cursor.hotspotX;
+        this.hotspot.y = cursor.hotspotY;
+        shapeChanged = true;
+      }
     }
-    this.updateLocal(stopped);
-    this.draw();
-  }
 
-  resetDrawn(): void {
-    this.drawnCursor = null;
-  }
-
-  draw(): void {
-    const shape =
-      !this.writeControl && this.cursor.visible ? this.cursorShape : null;
-    const x = this.cursor.x - this.hotspot.x;
-    const y = this.cursor.y - this.hotspot.y;
-    const previous = this.drawnCursor;
-    if (
-      previous &&
-      previous.shape === shape &&
-      previous.x === x &&
-      previous.y === y
-    )
-      return;
-    if (previous) {
-      this.cursorContext.clearRect(
-        previous.x,
-        previous.y,
-        previous.shape.width,
-        previous.shape.height,
-      );
-      this.drawnCursor = null;
+    if (visibleChanged || shapeChanged) {
+      this.updateLocal(stopped);
     }
-    if (!shape) return;
-    this.cursorContext.putImageData(shape, x, y);
-    this.drawnCursor = { x, y, shape };
   }
 
   updateLocal(stopped: boolean): void {
     if (!this.writeControl || stopped) return;
-    if (!this.cursor.visible) {
-      this.canvas.style.setProperty("--desktop-cursor", "none");
+    if (!this.visible) {
+      if (this.lastAppliedCursor !== "none") {
+        this.lastAppliedCursor = "none";
+        this.canvas.style.setProperty("--desktop-cursor", "none");
+      }
       return;
     }
-    if (!this.cursorShape) return;
     const shape = this.cursorShape;
+    if (!shape || !this.source.width || !this.source.height) return;
     const bounds = this.canvas.getBoundingClientRect();
-    let scaleX = bounds.width / this.overlay.width;
-    let scaleY = bounds.height / this.overlay.height;
+    let scaleX = bounds.width / this.source.width;
+    let scaleY = bounds.height / this.source.height;
     if (scaleX <= 0 || scaleY <= 0) return;
     const limit = Math.min(
       1,
@@ -104,33 +116,55 @@ export class DesktopCursorController {
     const renderedHeight = Math.max(1, Math.round(shape.height * scaleY));
     const x = Math.min(renderedWidth - 1, Math.round(this.hotspot.x * scaleX));
     const y = Math.min(renderedHeight - 1, Math.round(this.hotspot.y * scaleY));
-    const cacheKey = `${shape.width}x${shape.height}->${renderedWidth}x${renderedHeight}@${x},${y}#${this.cursorShapeVersion}`;
+    const cacheKey = `${shape.width}x${shape.height}->${renderedWidth}x${renderedHeight}@${x},${y}#${this.cursorShapeHash}`;
     let cssCursor = this.cursorDataUrlCache.get(cacheKey);
     if (!cssCursor) {
-      const source = document.createElement("canvas");
-      source.width = shape.width;
-      source.height = shape.height;
-      source.getContext("2d")?.putImageData(shape, 0, 0);
-      const rendered = document.createElement("canvas");
-      rendered.width = renderedWidth;
-      rendered.height = renderedHeight;
-      rendered
-        .getContext("2d")
-        ?.drawImage(source, 0, 0, renderedWidth, renderedHeight);
-      cssCursor = `url("${rendered.toDataURL()}") ${x} ${y}, default`;
+      if (!this.sourceCanvas) {
+        this.sourceCanvas = document.createElement("canvas");
+        this.sourceContext = this.sourceCanvas.getContext("2d");
+      }
+      if (!this.scaledCanvas) {
+        this.scaledCanvas = document.createElement("canvas");
+        this.scaledContext = this.scaledCanvas.getContext("2d");
+      }
+      if (this.sourceCanvas.width !== shape.width)
+        this.sourceCanvas.width = shape.width;
+      if (this.sourceCanvas.height !== shape.height)
+        this.sourceCanvas.height = shape.height;
+      this.sourceContext?.putImageData(shape, 0, 0);
+
+      if (this.scaledCanvas.width !== renderedWidth)
+        this.scaledCanvas.width = renderedWidth;
+      if (this.scaledCanvas.height !== renderedHeight)
+        this.scaledCanvas.height = renderedHeight;
+      this.scaledContext?.clearRect(0, 0, renderedWidth, renderedHeight);
+      this.scaledContext?.drawImage(
+        this.sourceCanvas,
+        0,
+        0,
+        renderedWidth,
+        renderedHeight,
+      );
+      cssCursor = `url("${this.scaledCanvas.toDataURL()}") ${x} ${y}, default`;
       if (this.cursorDataUrlCache.size >= 16) {
         const oldest = this.cursorDataUrlCache.keys().next().value;
         if (oldest !== undefined) this.cursorDataUrlCache.delete(oldest);
       }
       this.cursorDataUrlCache.set(cacheKey, cssCursor);
     }
-    this.canvas.style.setProperty("--desktop-cursor", cssCursor);
+    if (cssCursor !== this.lastAppliedCursor) {
+      this.lastAppliedCursor = cssCursor;
+      this.canvas.style.setProperty("--desktop-cursor", cssCursor);
+    }
   }
 
   clear(): void {
     this.cursorDataUrlCache.clear();
+    this.lastAppliedCursor = "";
     this.canvas.style.removeProperty("--desktop-cursor");
-    this.cursorContext.clearRect(0, 0, this.overlay.width, this.overlay.height);
-    this.drawnCursor = null;
+    this.sourceCanvas = null;
+    this.sourceContext = null;
+    this.scaledCanvas = null;
+    this.scaledContext = null;
   }
 }

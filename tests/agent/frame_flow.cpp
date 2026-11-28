@@ -75,7 +75,6 @@ struct Link {
 
 void unsaturatedVideoJitter() {
     Link link;
-    link.flow.setFixedPictureCost(false);
     link.run(5s, 10000000, 100ms, {.fixedBytes = 5000, .changedPixels = 128 * 64});
     for (unsigned cycle = 0; cycle < 12; ++cycle) {
         link.run(1s, 10000000, 100ms, {.fixedBytes = 5000, .changedPixels = 128 * 64, .delayedFrames = 3, .feedbackDelay = 120ms});
@@ -89,7 +88,6 @@ void twoHopAsymmetricRttWindowDrag() {
     // Agent<->Server<->Browser (180ms). A window drag after idle must not mistake
     // the second hop's unloaded 100ms RTT for persistent congestion or trap FPS.
     DesktopFrameFlow flow;
-    flow.setFixedPictureCost(false);
     auto now = DesktopFrameFlow::Clock::time_point{1s};
     flow.observeRoundTrip(80ms, now);
     std::uint64_t id = 0;
@@ -124,7 +122,6 @@ void normalVbvAfterBurst() {
     // V2 VBV pictures: one oversized changed picture is bounded by byte credit,
     // not by seconds of reduced cadence while the +1 FPS probe revalidates.
     DesktopFrameFlow vbv;
-    vbv.setFixedPictureCost(false);
     vbv.observeFrame(FrameType::kVideo, 400000, 1920 * 1080, 5ms);
     require(vbv.rate().framesPerSecond >= 30 && vbv.byteWindow() == 800000, "A single VBV burst reduced cadence or escaped its credit cushion");
     for (unsigned sample = 0; sample < 12; ++sample) {
@@ -132,22 +129,6 @@ void normalVbvAfterBurst() {
         vbv.observeFrame(FrameType::kVideo, rate.bitrate / (8 * rate.framesPerSecond), 1920 * 1080, 5ms);
     }
     require(vbv.rate().framesPerSecond == DesktopFrameFlow::kMaximumFramesPerSecond, "Healthy VBV motion did not reach the adaptive cadence ceiling");
-    for (const auto overhead : {0u, 256u}) {
-        DesktopFrameFlow flow;
-        flow.observeFrame(FrameType::kVideo, 400000, 1920 * 1080, 5ms);
-        const auto reduced = flow.rate().framesPerSecond;
-        unsigned firstRecovered = 0;
-        for (unsigned sample = 1; sample <= 100; ++sample) {
-            const auto rate = flow.rate();
-            flow.observeFrame(FrameType::kVideo, rate.bitrate / (8 * rate.framesPerSecond) + overhead, 1920 * 1080, 5ms);
-            require(flow.rate().framesPerSecond <= rate.framesPerSecond + 1, "VBV cost revalidation jumped more than one FPS");
-            if (!firstRecovered && flow.rate().framesPerSecond >= 30) {
-                firstRecovered = sample;
-            }
-        }
-        std::cout << "fixed_cost_after_single_burst initial_fps=" << reduced << " frames=100 overhead_bytes=" << overhead << " ending_fps=" << flow.rate().framesPerSecond << " first_30fps_sample=" << firstRecovered << '\n';
-        require(reduced == DesktopFrameFlow::kMinimumFramesPerSecond && flow.rate().framesPerSecond >= 25 && firstRecovered == 0 || (reduced == DesktopFrameFlow::kMinimumFramesPerSecond && flow.rate().framesPerSecond >= 30 && firstRecovered), "A single fixed-cost burst permanently locked cadence without an artificial cheap frame");
-    }
     DesktopFrameFlow cpu;
     cpu.observeFrame(FrameType::kVideo, 400000, 1920 * 1080, 40ms);
     for (unsigned sample = 0; sample < 100; ++sample) {
@@ -155,28 +136,6 @@ void normalVbvAfterBurst() {
         cpu.observeFrame(FrameType::kVideo, rate.bitrate / (8 * rate.framesPerSecond), 1920 * 1080, 40ms);
     }
     require(cpu.rate().framesPerSecond == 20, "Payload revalidation bypassed sustained encoder pressure");
-}
-
-void fixedSharpCapacityChange() {
-    Link link;
-    link.run(8s, 10000000, 40ms, {.fixedBytes = 100000});
-    const auto fast = link.videoTimes.size();
-    link.run(30s, 125000, 40ms, {.fixedBytes = 100000});
-    const auto narrow = link.videoTimes.size() - fast;
-    const auto narrowRate = link.flow.rate();
-    std::cout << "fixed_sharp_narrow capacity_bps=1000000 frames_30s=" << narrow << " bitrate=" << narrowRate.bitrate << " fps=" << narrowRate.framesPerSecond
-              << " peak_frames=" << link.peakFrames << " peak_bytes=" << link.peakBytes << '\n';
-    require(narrow <= 45 && narrowRate.bitrate < 2000000 && narrowRate.framesPerSecond == 5, "Actual fixed sharp frames ignored a genuine capacity collapse");
-    require(link.peakFrames <= 128 && link.peakBytes <= 4 * 1024 * 1024 + 100000, "Fixed sharp capacity collapse escaped existing credit bounds");
-    const auto beforeRecovery = link.videoTimes.size();
-    link.run(30s, 10000000, 40ms, {.fixedBytes = 100000});
-    std::cout << "fixed_sharp_recovery frames_30s=" << link.videoTimes.size() - beforeRecovery << " bitrate=" << link.flow.rate().bitrate << " fps=" << link.flow.rate().framesPerSecond << '\n';
-    require(link.flow.rate().bitrate == ultraterimal::agent::DesktopFrameFlow::kTargetVideoBitrate && link.flow.rate().framesPerSecond >= 19 && link.flow.rate().framesPerSecond <= 21, "Stale delivery/frame-cost history prevented capacity recovery");
-    link.run(20s, 125000, 40ms, {.fixedBytes = 100000});
-    require(link.flow.rate().bitrate < 2000000 && link.flow.rate().framesPerSecond == 5, "Restoration hysteresis ignored renewed fixed-sharp congestion");
-    Link distant;
-    distant.run(12s, 10000000, 600ms, {.fixedBytes = 100000});
-    require(distant.videoTimes.size() > 200 && distant.flow.rate().bitrate == ultraterimal::agent::DesktopFrameFlow::kTargetVideoBitrate && distant.flow.rate().framesPerSecond >= 19, "High RTT alone throttled fixed sharp pictures");
 }
 
 void resolutionRecommendedBitrates() {
@@ -196,7 +155,6 @@ void weakNetworkSevereStallBackoff() {
     // recovery on a weak link) must immediately reduce bitrate instead of
     // waiting for three separate stalls.
     DesktopFrameFlow flow;
-    flow.setFixedPictureCost(false);
     auto now = DesktopFrameFlow::Clock::time_point{1s};
     flow.observeRoundTrip(20ms, now);
     flow.sent(1, 1, now, 12000, FrameType::kKeyFrame);
@@ -215,7 +173,6 @@ int main() {
         unsaturatedVideoJitter();
         twoHopAsymmetricRttWindowDrag();
         normalVbvAfterBurst();
-        fixedSharpCapacityChange();
         resolutionRecommendedBitrates();
         weakNetworkSevereStallBackoff();
         auto now = DesktopFrameFlow::Clock::time_point{1s};

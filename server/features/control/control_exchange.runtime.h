@@ -4,10 +4,9 @@
 #include <exception>
 #include <string_view>
 #include <task.h>
-#include <task_scope.h>
 
-#include <spdlog/spdlog.h>
-
+#include "common/log.h"
+#include "common/task_scope.h"
 #include "config/server.runtime.h"
 #include "modules/identity/identity.service.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -52,7 +51,7 @@ ruvia::task<void> writeControl(Connection& socket, ControlConnection& connection
                 socket.abort();
                 break;
             }
-            co_await socket.binary(*bytes);
+            co_await socket.binary(std::move(*bytes));
         }
     } catch (const std::exception&) {
         if (closeReason == "peer_closed") {
@@ -64,12 +63,17 @@ ruvia::task<void> writeControl(Connection& socket, ControlConnection& connection
 }
 template <typename Context, typename Connection>
 ruvia::task<void> watchControl(Context& context, Connection& socket, ruvia::task_scope& scope, std::chrono::steady_clock::time_point& deadline, std::string_view& closeReason) {
-    while (co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), scope.token()) == ruvia::sleep_status::elapsed) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+    while (true) {
+        const auto target = deadline;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= target) {
             if (closeReason == "peer_closed") {
                 closeReason = "heartbeat_timeout";
             }
             socket.abort();
+            co_return;
+        }
+        if (co_await ruvia::sleep_for(context.worker(), target - now, scope.token()) != ruvia::sleep_status::elapsed) {
             co_return;
         }
     }
@@ -96,18 +100,15 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
     welcome.set_sequence(1);
     welcome.mutable_welcome()->set_heartbeat_seconds(15);
     welcome.mutable_welcome()->set_agent_logs(true);
-    auto output = protocol::encodeMessage(welcome);
+    auto output = protocol::encodeMessageValidated(welcome);
     if (!output) {
         co_return;
     }
-    co_await socket.binary(*output);
+    co_await socket.binary(std::move(*output));
     connection.capabilities = hello->hello().capabilities();
     connection.agentVersion = hello->hello().agent_version();
     connection.platform = platform;
-    spdlog::info("agent_connected device_id={} version={}", device.id, protocol::updateVersion(connection.agentVersion) ? connection.agentVersion : "unknown");
-    if (connection.capabilities.system_restart()) {
-        co_await runtime.devices.confirmRestart(context.db(), device.id, connection.capabilities.boot_time_unix_seconds());
-    }
+    log::info("agent_connected device_id={} version={}", device.id, protocol::updateVersion(connection.agentVersion) ? connection.agentVersion : "unknown");
     connection.ready = true;
     publishClusterStatus(runtime, "o:" + device.id);
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -140,14 +141,14 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
                     connection.updatePending = false;
                 }
                 // Identity comes from authenticated transport, never from uploaded log data.
-                spdlog::info("agent_log device_id={} runtime_id={} event_sequence={} agent_unix_ms={} event={} session_id={} exit_code={} forced_exit={} fault_stage={} fault_code={} windows_session={} worker_pid={}",
-                             device.id, batch.runtime_id(), entry.sequence(), entry.unix_milliseconds(), wire::AgentLog_Event_Name(entry.event()), entry.session_id(), entry.exit_code(), entry.forced_exit(),
-                             entry.has_desktop_fault() ? wire::DesktopFault_Stage_Name(entry.desktop_fault().stage()) : "none",
-                             entry.has_desktop_fault() ? wire::DesktopFault_Code_Name(entry.desktop_fault().code()) : "none",
-                             entry.desktop_fault().windows_session_id(), entry.desktop_fault().process_id());
+                log::info("agent_log device_id={} runtime_id={} event_sequence={} agent_unix_ms={} event={} session_id={} exit_code={} forced_exit={} fault_stage={} fault_code={} windows_session={} worker_pid={}",
+                          device.id, batch.runtime_id(), entry.sequence(), entry.unix_milliseconds(), wire::AgentLog_Event_Name(entry.event()), entry.session_id(), entry.exit_code(), entry.forced_exit(),
+                          entry.has_desktop_fault() ? wire::DesktopFault_Stage_Name(entry.desktop_fault().stage()) : "none",
+                          entry.has_desktop_fault() ? wire::DesktopFault_Code_Name(entry.desktop_fault().code()) : "none",
+                          entry.desktop_fault().windows_session_id(), entry.desktop_fault().process_id());
             }
             if (batch.dropped()) {
-                spdlog::warn("agent_log_dropped device_id={} runtime_id={} count={}", device.id, batch.runtime_id(), batch.dropped());
+                log::warn("agent_log_dropped device_id={} runtime_id={} count={}", device.id, batch.runtime_id(), batch.dropped());
             }
             wire::Envelope response;
             response.mutable_agent_log_ack()->set_sequence(batch.entries().rbegin()->sequence());
@@ -202,7 +203,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
                 closeReason = "invalid_session_event";
                 break;
             }
-            spdlog::info("desktop_agent_event session_id={} device_id={} outcome={} code={}", incoming->session_id(), device.id, failed ? "failed" : "closed", code);
+            log::info("desktop_agent_event session_id={} device_id={} outcome={} code={}", incoming->session_id(), device.id, failed ? "failed" : "closed", code);
             continue;
         }
         if (!incoming->has_heartbeat() || !incoming->session_id().empty()) {
@@ -237,12 +238,9 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto started = std::chrono::steady_clock::now();
     std::string_view closeReason = "peer_closed";
-    {
-        const auto scopeWorker = context.worker();
-        ruvia::task_scope scope(scopeWorker);
-        bool scopeJoined = false;
-        std::exception_ptr scopeFailure;
-        try {
+    co_await runTaskScope(
+        context.worker(),
+        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
             scope.spawn(watchControl(context, socket, scope, deadline, closeReason));
             scope.spawn(writeControl(socket, *connection, scope, closeReason));
             try {
@@ -264,34 +262,16 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
                 }
             }
             publishClusterStatus(runtime, "o:" + device.id);
-            scope.request_stop();
-            scopeJoined = true;
-            co_await scope.join();
-            spdlog::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, context.transport_close_cause(),
-                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
-            try {
-                co_await runtime.sessions.disconnectDevice(context.db(), device);
-            } catch (const std::exception&) { /* Recovery on the next HELLO or gateway restart closes stale database sessions. */
-            }
-
-        } catch (...) {
-            scopeFailure = std::current_exception();
+        },
+        [&] {
             connection->close();
             socket.abort();
-        }
-        if (!scopeJoined) {
-            scope.request_stop();
-            try {
-                co_await scope.join();
-            } catch (...) {
-                if (!scopeFailure) {
-                    scopeFailure = std::current_exception();
-                }
-            }
-        }
-        if (scopeFailure) {
-            std::rethrow_exception(scopeFailure);
-        }
+        });
+    log::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, context.transport_close_cause(),
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+    try {
+        co_await runtime.sessions.disconnectDevice(context.db(), device);
+    } catch (const std::exception&) { /* Recovery on the next HELLO or gateway restart closes stale database sessions. */
     }
 }
 } // namespace ultraterimal::server
