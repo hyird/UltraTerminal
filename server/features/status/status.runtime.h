@@ -28,7 +28,6 @@ class StatusHub {
   public:
     std::shared_ptr<StatusSubscription> subscribe(ruvia::worker_ref worker, const std::string& user);
     void publish(const std::string& event);
-    void invalidate();
 
   private:
     std::vector<std::weak_ptr<StatusSubscription>> subscribers_;

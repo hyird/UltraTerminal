@@ -39,15 +39,11 @@ bool DesktopSnapshotHub::complete(const std::string& deviceId, wire::DesktopSnap
     {
         std::lock_guard lock(mutex_);
         const auto it = pending_.find(result.snapshot_id());
-        if (it == pending_.end()) {
+        if (it == pending_.end() || it->second->deviceId != deviceId) {
             return false;
         }
         waiter = it->second;
         pending_.erase(it);
-    }
-    if (waiter->deviceId != deviceId) {
-        waiter->cancel();
-        return false;
     }
     waiter->finish(std::move(result));
     return true;

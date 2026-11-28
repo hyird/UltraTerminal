@@ -13,6 +13,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 #include "features/desktop/audio.protocol.h"
 
@@ -23,17 +25,32 @@ using Microsoft::WRL::ComPtr;
 
 class NotificationClient final : public IMMNotificationClient {
   public:
-    explicit NotificationClient(HANDLE changedEvent) noexcept : changedEvent_(changedEvent) {}
+    explicit NotificationClient(HANDLE sourceEvent) noexcept {
+        if (sourceEvent) {
+            (void)DuplicateHandle(GetCurrentProcess(), sourceEvent, GetCurrentProcess(), &changedEvent_, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        }
+    }
+    ~NotificationClient() {
+        if (changedEvent_) {
+            CloseHandle(changedEvent_);
+            changedEvent_ = nullptr;
+        }
+    }
 
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refCount_; }
-    ULONG STDMETHODCALLTYPE Release() override {
+    void setWatchedEndpointId(std::wstring id) {
+        std::lock_guard lock(mutex_);
+        watchedId_ = std::move(id);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refCount_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
         const ULONG remaining = --refCount_;
         if (remaining == 0) {
             delete this;
         }
         return remaining;
     }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) noexcept override {
         if (!object) {
             return E_POINTER;
         }
@@ -46,25 +63,36 @@ class NotificationClient final : public IMMNotificationClient {
         return E_NOINTERFACE;
     }
 
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
-        if (changedEvent_) {
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR deviceId, DWORD) noexcept override {
+        bool relevant = true;
+        if (deviceId) {
+            std::lock_guard lock(mutex_);
+            if (!watchedId_.empty()) {
+                relevant = (watchedId_ == deviceId);
+            }
+        }
+        if (relevant && changedEvent_) {
             SetEvent(changedEvent_);
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR deviceId) noexcept override {
+        return OnDeviceStateChanged(deviceId, 0);
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) noexcept override {
         if (flow == eRender && role == eConsole && changedEvent_) {
             SetEvent(changedEvent_);
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override { return S_OK; }
 
   private:
     std::atomic<ULONG> refCount_{1};
-    HANDLE changedEvent_;
+    HANDLE changedEvent_ = nullptr;
+    std::mutex mutex_;
+    std::wstring watchedId_;
 };
 
 bool parseWaveFormat(const WAVEFORMATEX* wave, AudioPcmFormat& out) noexcept {
@@ -73,24 +101,24 @@ bool parseWaveFormat(const WAVEFORMATEX* wave, AudioPcmFormat& out) noexcept {
     }
     out.sampleRate = wave->nSamplesPerSec;
     out.channels = wave->nChannels;
-    if (wave->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && wave->wBitsPerSample == 32) {
+    if (wave->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && wave->wBitsPerSample == 32 && wave->nBlockAlign == wave->nChannels * 4) {
         out.bitsPerSample = 32;
         out.isFloat = true;
         return true;
     }
-    if (wave->wFormatTag == WAVE_FORMAT_PCM && wave->wBitsPerSample == 16) {
+    if (wave->wFormatTag == WAVE_FORMAT_PCM && wave->wBitsPerSample == 16 && wave->nBlockAlign == wave->nChannels * 2) {
         out.bitsPerSample = 16;
         out.isFloat = false;
         return true;
     }
     if (wave->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wave->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wave);
-        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && wave->wBitsPerSample == 32) {
+        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && wave->wBitsPerSample == 32 && wave->nBlockAlign == wave->nChannels * 4) {
             out.bitsPerSample = 32;
             out.isFloat = true;
             return true;
         }
-        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM) && wave->wBitsPerSample == 16) {
+        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM) && wave->wBitsPerSample == 16 && wave->nBlockAlign == wave->nChannels * 2) {
             out.bitsPerSample = 16;
             out.isFloat = false;
             return true;
@@ -109,6 +137,7 @@ struct WindowsAudioCapture::State {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
     AudioPcmFormat format{};
+    AudioResampler resampler;
     bool started = false;
 
     State() {
@@ -151,6 +180,10 @@ struct WindowsAudioCapture::State {
             (void)client->Stop();
         }
         started = false;
+        resampler.reset();
+        if (notifications) {
+            notifications->setWatchedEndpointId({});
+        }
         capture.Reset();
         client.Reset();
         device.Reset();
@@ -223,6 +256,14 @@ bool WindowsAudioCapture::openDefaultEndpoint() {
     if (FAILED(client->Start())) {
         return false;
     }
+    if (state_->notifications) {
+        LPWSTR rawId = nullptr;
+        if (SUCCEEDED(device->GetId(&rawId)) && rawId) {
+            state_->notifications->setWatchedEndpointId(rawId);
+            CoTaskMemFree(rawId);
+        }
+    }
+    state_->resampler.reset();
     state_->device = std::move(device);
     state_->client = std::move(client);
     state_->capture = std::move(capture);
@@ -261,14 +302,11 @@ bool WindowsAudioCapture::readAvailable(std::vector<float>& outStereo48k) {
         } guard{state_->capture.Get(), frames};
         if (frames > 0) {
             if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
-                const std::size_t outFrames = state_->format.sampleRate == kAudioSampleRate
-                                                  ? frames
-                                                  : static_cast<std::size_t>((static_cast<std::uint64_t>(frames) * kAudioSampleRate + state_->format.sampleRate - 1) / state_->format.sampleRate);
-                outStereo48k.insert(outStereo48k.end(), outFrames * kAudioChannels, 0.0f);
+                state_->resampler.processSilence(frames, state_->format.sampleRate, outStereo48k);
             } else {
                 const std::size_t frameStride = static_cast<std::size_t>(state_->format.channels) * (state_->format.bitsPerSample / 8);
                 const std::size_t bytes = static_cast<std::size_t>(frames) * frameStride;
-                if (!convertPcmToStereo48kFloat({data, bytes}, state_->format, outStereo48k)) {
+                if (!state_->resampler.process({data, bytes}, state_->format, outStereo48k)) {
                     return false;
                 }
             }

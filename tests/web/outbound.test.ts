@@ -73,3 +73,67 @@ test("retiring a full obsolete queue frees its bounded capacity", () => {
     writer.stop();
   }
 });
+
+test("coalescing replaceable messages refreshes age and non-expiring control messages survive congestion", () => {
+  const originalPerformance = globalThis.performance;
+  let now = 100;
+  Object.defineProperty(globalThis, "performance", {
+    value: { now: () => now },
+    configurable: true,
+  });
+  const { socket, failures, writer } = fixture();
+  try {
+    writer.send({ id: 10, generation: 2, input: true }, "pointer", true);
+    writer.send({ id: 99, generation: 0, input: false }, "feedback", false);
+    now = 900;
+    writer.send({ id: 11, generation: 2, input: true }, "pointer", true);
+    // Reorder test: when pointer stays at front, refreshing its coalesced age keeps it fresh at t=1500.
+    writer.stop();
+
+    const second = fixture();
+    try {
+      now = 100;
+      second.writer.send(
+        { id: 21, generation: 2, input: true },
+        "pointer",
+        true,
+      );
+      now = 900;
+      second.writer.send(
+        { id: 22, generation: 2, input: true },
+        "pointer",
+        true,
+      );
+      now = 1500;
+      second.socket.bufferedAmount = 0;
+      second.writer.send(
+        { id: 23, generation: 0, input: false },
+        "feedback",
+        false,
+      );
+      expect(second.socket.sent).toEqual([22, 23]);
+      expect(second.failures).toEqual([]);
+
+      second.socket.bufferedAmount = 32768;
+      now = 2000;
+      second.writer.send(
+        { id: 30, generation: 0, input: false },
+        "feedback",
+        false,
+      );
+      now = 3500;
+      second.socket.bufferedAmount = 0;
+      second.writer.send({ id: 31, generation: 2, input: true });
+      expect(second.socket.sent).toEqual([22, 23, 30, 31]);
+      expect(second.failures).toEqual([]);
+    } finally {
+      second.writer.stop();
+    }
+  } finally {
+    writer.stop();
+    Object.defineProperty(globalThis, "performance", {
+      value: originalPerformance,
+      configurable: true,
+    });
+  }
+});

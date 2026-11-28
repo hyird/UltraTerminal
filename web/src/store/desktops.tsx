@@ -19,12 +19,14 @@ import {
 export type SessionEntry =
   | {
       kind: "desktop";
+      tabKey: string;
       device: Device;
       ticket: DesktopTicket;
       reconnectFailures?: number;
     }
   | {
       kind: "terminal";
+      tabKey: string;
       device: Device;
       ticket: TerminalTicket;
     };
@@ -98,7 +100,10 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         await closeDesktop(ticket.id);
         return;
       }
-      setEntries((items) => [...items, { kind: "desktop", device, ticket }]);
+      setEntries((items) => [
+        ...items,
+        { kind: "desktop", tabKey: ticket.id, device, ticket },
+      ]);
       activate(ticket.id);
     } finally {
       pending.current = false;
@@ -130,7 +135,10 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
         await closeDesktop(ticket.id);
         return;
       }
-      setEntries((items) => [...items, { kind: "terminal", device, ticket }]);
+      setEntries((items) => [
+        ...items,
+        { kind: "terminal", tabKey: ticket.id, device, ticket },
+      ]);
       activate(ticket.id);
     } finally {
       pending.current = false;

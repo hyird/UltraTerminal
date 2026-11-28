@@ -36,7 +36,7 @@ class SystemCursorSuppression {
     SystemCursorSuppression& operator=(const SystemCursorSuppression&) = delete;
 
     bool active() const;
-    void applyFallbackCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop);
+    void applyFallbackCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop, bool allowSuppress = true);
     bool pollCursorChange(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop);
     void restore();
 

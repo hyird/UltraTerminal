@@ -75,7 +75,7 @@ export class DesktopAudioPlayer {
       this.removeUnlockListeners();
     } else if (this.supported && !this.codecUnsupported) {
       this.ensureContext();
-      if (this.context?.state === "suspended") {
+      if (this.context && this.context.state !== "running") {
         void this.unlock();
       }
     }
@@ -93,7 +93,7 @@ export class DesktopAudioPlayer {
     }
     const context = this.ensureContext();
     if (!context) return;
-    if (context.state === "suspended") {
+    if (context.state !== "running") {
       try {
         await context.resume();
       } catch {
@@ -121,9 +121,17 @@ export class DesktopAudioPlayer {
       sampleRate: config.sampleRate,
       numberOfChannels: config.channels,
     };
-    const support = await AudioDecoder.isConfigSupported(decoderConfig).catch(
-      () => ({ supported: false }),
-    );
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    const support = await Promise.race([
+      AudioDecoder.isConfigSupported(decoderConfig).catch(() => ({
+        supported: false,
+      })),
+      new Promise<{ supported: boolean }>((resolve) => {
+        probeTimer = setTimeout(() => resolve({ supported: false }), 3000);
+      }),
+    ]).finally(() => {
+      clearTimeout(probeTimer);
+    });
     if (this.stopped || generation !== this.configureGeneration) return;
     if (!support.supported) {
       this.codecUnsupported = true;
@@ -149,7 +157,7 @@ export class DesktopAudioPlayer {
           ) {
             return;
           }
-          if (this.context.state === "suspended") {
+          if (this.context.state !== "running") {
             this.syncState();
             return;
           }
@@ -167,7 +175,18 @@ export class DesktopAudioPlayer {
         }
       },
     });
-    decoder.configure(decoderConfig);
+    try {
+      decoder.configure(decoderConfig);
+    } catch {
+      this.codecUnsupported = true;
+      try {
+        decoder.close();
+      } catch {
+        // Ignore close error on failed configure.
+      }
+      this.syncState();
+      return;
+    }
     this.decoder = decoder;
     this.syncState();
   }
@@ -185,16 +204,23 @@ export class DesktopAudioPlayer {
     ) {
       return;
     }
-    if ((this.decoder.decodeQueueSize ?? 0) > 8) {
+    if ((this.decoder.decodeQueueSize ?? 0) > 64) {
       return;
     }
-    this.decoder.decode(
-      new EncodedAudioChunk({
-        type: "key",
-        timestamp: timestampMicroseconds,
-        data,
-      }),
-    );
+    try {
+      this.decoder.decode(
+        new EncodedAudioChunk({
+          type: "key",
+          timestamp: timestampMicroseconds,
+          data,
+        }),
+      );
+    } catch {
+      this.available = false;
+      this.closeDecoder();
+      this.stopActiveSources();
+      this.syncState();
+    }
   }
 
   stop(): void {
@@ -215,9 +241,27 @@ export class DesktopAudioPlayer {
     if (this.context) return this.context;
     const AudioContextImpl = resolveAudioContext();
     if (!AudioContextImpl) return null;
-    const context = new AudioContextImpl({
-      sampleRate: 48000,
-      latencyHint: "interactive",
+    let context: AudioContext;
+    try {
+      context = new AudioContextImpl({
+        sampleRate: 48000,
+        latencyHint: "interactive",
+      });
+    } catch {
+      try {
+        context = new AudioContextImpl({ latencyHint: "interactive" });
+      } catch {
+        this.codecUnsupported = true;
+        return null;
+      }
+    }
+    context.addEventListener?.("statechange", () => {
+      if (!this.stopped) {
+        if (context.state !== "running") {
+          this.nextPlaybackTime = 0;
+        }
+        this.syncState();
+      }
     });
     const gain = context.createGain();
     gain.gain.value = this.muted ? 0 : 1;
@@ -359,7 +403,7 @@ export class DesktopAudioPlayer {
     } else if (!this.available) {
       next = "unavailable";
       this.removeUnlockListeners();
-    } else if (!this.context || this.context.state === "suspended") {
+    } else if (!this.context || this.context.state !== "running") {
       next = "blocked";
       this.installUnlockListeners();
     } else {

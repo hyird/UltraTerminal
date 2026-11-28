@@ -5,6 +5,8 @@
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
+#include <asio_bridge.h>
+#include <blocking_pool.h>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -78,7 +80,9 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             while (!stopped) {
                 auto data = co_await terminal->read();
                 if (data.empty()) {
-                    exitCode = terminal->waitExit();
+                    exitCode = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [term = terminal.get()] {
+                                    return term ? term->waitExit() : 0u;
+                                }))).take_value());
                     wire::Envelope exitMessage;
                     exitMessage.mutable_terminal_exit()->set_exit_code(exitCode);
                     co_await transport->send(encodeEnvelope(std::move(exitMessage)));
@@ -107,14 +111,14 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
         try {
             while (!stopped) {
                 const auto raw = co_await transport->receive();
-                const auto message = protocol::decodeMessage(raw);
+                auto message = protocol::decodeMessage(raw);
                 if (!message || message->session_id() != sessionId || message->channel_id() != channelId ||
                     message->sequence() <= incomingSequence) {
                     throw std::runtime_error("Invalid terminal message");
                 }
                 incomingSequence = message->sequence();
                 if (message->has_terminal_data()) {
-                    co_await terminal->write(message->terminal_data().data());
+                    co_await terminal->write(std::move(*message->mutable_terminal_data()->mutable_data()));
                 } else if (message->has_terminal_resize()) {
                     terminal->resize(message->terminal_resize().columns(), message->terminal_resize().rows());
                 } else if (message->has_session_close() || message->has_session_error()) {
@@ -202,8 +206,13 @@ asio::awaitable<TerminalSessionResult> TerminalSession::run(std::string credenti
 }
 
 void TerminalSession::stop() {
-    if (state_) {
+    if (!state_) {
+        return;
+    }
+    if (!state_->loop.valid() || state_->loop.worker().is_current()) {
         state_->stop();
+    } else {
+        (void)state_->loop.defer_cleanup([state = state_] { state->stop(); });
     }
 }
 } // namespace ultraterimal::agent

@@ -69,6 +69,7 @@ export class DesktopSession {
   private readonly rejectedCodecs = new Set<ultraterimal.wire.VideoCodec>();
   private livenessDeadline: ReturnType<typeof setTimeout> | undefined;
   private cursorShape: ImageData | null = null;
+  private cursorShapeVersion = 0;
   private hotspot = { x: 0, y: 0 };
   private cursor = { x: 0, y: 0, visible: false };
   private drawnCursor: { x: number; y: number; shape: ImageData } | null = null;
@@ -166,6 +167,7 @@ export class DesktopSession {
         "visibilitychange",
         () => {
           this.visibleFrameGaps.clear();
+          this.syncAudioControl();
           this.reportDisplay();
         },
         {
@@ -177,7 +179,7 @@ export class DesktopSession {
           grant.purpose === 2 ? "/api/desktop/control" : "/api/desktop/video",
           location.href,
         );
-        url.protocol = "wss:";
+        url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
         const socket = new WebSocket(url);
         const channel: Channel = {
           socket,
@@ -296,19 +298,11 @@ export class DesktopSession {
         : body.inputEvent?.kind === wire.InputEvent.Kind.POINTER_MOVE
           ? "pointer"
           : "",
+      !!body.inputEvent,
     );
   }
   resize(width: number, height: number): void {
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
-    if (
-      !channel ||
-      this.stopped ||
-      !this.ticket.writeControl ||
-      !this.generation
-    )
-      return;
+    if (this.stopped || !this.ticket.writeControl) return;
     if (
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
@@ -320,7 +314,10 @@ export class DesktopSession {
       height % 2
     )
       return;
-    if (this.resizePending) {
+    const channel = this.channels.find(
+      (entry) => entry.purpose === 2 && entry.ready,
+    );
+    if (!channel || !this.generation || this.resizePending) {
       this.queuedResize = { width, height };
       return;
     }
@@ -330,9 +327,21 @@ export class DesktopSession {
     this.status("正在调整远程分辨率…");
     this.resizeDeadline = setTimeout(() => {
       this.resizePending = false;
+      const next = this.queuedResize;
+      this.queuedResize = null;
+      if (next) {
+        this.resize(next.width, next.height);
+        return;
+      }
       this.status("分辨率调整尚未确认，请检查当前画面");
     }, 15000);
     this.send(channel, { desktopResize: { requestId, width, height } });
+  }
+  private flushQueuedResize(): void {
+    if (!this.queuedResize || this.resizePending) return;
+    const next = this.queuedResize;
+    this.queuedResize = null;
+    this.resize(next.width, next.height);
   }
   shortcut(id: string): boolean {
     if (this.stopped || !this.visible || !this.ticket.writeControl)
@@ -358,14 +367,17 @@ export class DesktopSession {
       return;
     this.audio.setSupported();
     if (!this.audio.isSupported) return;
+    const active = !this.audioMuted && this.visible && !document.hidden;
+    if (!this.audioMuted) {
+      this.audio.setMuted(!active);
+    }
     const channel = this.channels.find(
       (entry) => entry.purpose === 2 && entry.ready,
     );
     if (!channel) return;
-    const enabled = !this.audioMuted;
-    if (this.lastSentAudioEnabled === enabled) return;
-    this.lastSentAudioEnabled = enabled;
-    this.send(channel, { audioControl: { enabled } });
+    if (this.lastSentAudioEnabled === active) return;
+    this.lastSentAudioEnabled = active;
+    this.send(channel, { audioControl: { enabled: active } });
   }
   setVisible(visible: boolean): void {
     if (this.stopped || this.visible === visible) return;
@@ -377,6 +389,7 @@ export class DesktopSession {
       this.sizeDesktop();
       this.updateLocalCursor();
     }
+    this.syncAudioControl();
     this.reportDisplay();
   }
   private reportDisplay(
@@ -513,6 +526,9 @@ export class DesktopSession {
         this.reportDisplay();
         if (this.stopped) return;
         this.completeStartup();
+        if (this.generation) {
+          this.flushQueuedResize();
+        }
         if (this.displayedFrame) {
           this.bindInput();
           if (this.input || !this.ticket.writeControl)
@@ -613,7 +629,7 @@ export class DesktopSession {
             audioConfig.channels > 2)
         )
           throw new Error("Unsupported audio config");
-        await this.audio.configure({
+        void this.audio.configure({
           available: audioConfig.available,
           codec: audioConfig.codec,
           sampleRate: audioConfig.sampleRate,
@@ -653,6 +669,7 @@ export class DesktopSession {
           width,
           height,
         );
+        this.cursorShapeVersion++;
         this.hotspot = { x: cursor.hotspotX, y: cursor.hotspotY };
       }
       this.updateLocalCursor();
@@ -746,6 +763,7 @@ export class DesktopSession {
         cancelAnimationFrame(this.observationAnimation);
       this.observationAnimation = undefined;
       this.generation = generationId;
+      this.flushQueuedResize();
       this.displayedFrame = this.observedFrame = 0;
       this.visibleFrameGaps.clear();
       this.frame = 0;
@@ -790,7 +808,12 @@ export class DesktopSession {
         clearTimeout(supportDeadline);
         this.cancelDecoderProbe = undefined;
       });
-      if (this.stopped) return;
+      if (
+        this.stopped ||
+        generationId !== this.generation ||
+        channel.receive.isRetiredGeneration(generationId, this.generation)
+      )
+        return;
       if (!supported) {
         channel.receive.completeVideoGeneration(generationId);
         this.rejectCodec(video.codec, true);
@@ -801,7 +824,6 @@ export class DesktopSession {
         this.rejectCodec(video.codec);
         return;
       }
-      if (this.stopped) return;
       const generation = this.generation;
       this.decoder = new VideoDecoder({
         error: () => {
@@ -826,6 +848,7 @@ export class DesktopSession {
               throw new Error("Unexpected decoded frame");
             this.pending.delete(frame.timestamp);
             const submitStarted = performance.now();
+            let canvasResized = false;
             if (pending.repeated) {
               if (this.displayedContentFrame !== pending.content)
                 throw new Error("Repeated video lost its content baseline");
@@ -836,6 +859,7 @@ export class DesktopSession {
               ) {
                 this.canvas.width = frame.displayWidth;
                 this.canvas.height = frame.displayHeight;
+                canvasResized = true;
               }
               this.context.drawImage(frame, 0, 0);
             }
@@ -880,6 +904,25 @@ export class DesktopSession {
             this.displayedCount++;
             this.decodeTotal += this.decodeMicroseconds / 1000;
             this.recordVideoBytes(0);
+            if (firstDisplay || canvasResized) {
+              this.performanceSample({
+                framesPerSecond: 0,
+                decodeMilliseconds: this.decodeMicroseconds / 1000,
+                pendingFrames: this.pending.size,
+                bufferedBytes: this.channels.reduce(
+                  (sum, ch) => sum + ch.socket.bufferedAmount,
+                  0,
+                ),
+                receivedQueueBytes: this.channels.reduce(
+                  (sum, ch) => sum + ch.receive.budget.queuedMessageBytes,
+                  0,
+                ),
+                firstFrameMilliseconds: this.firstFrameMilliseconds,
+                width: this.canvas.width,
+                height: this.canvas.height,
+                codec: this.codec,
+              });
+            }
             this.reportDisplay();
             if (!document.hidden && this.visible) this.observeCanvasFrame();
           } catch {
@@ -895,7 +938,13 @@ export class DesktopSession {
       });
       this.codec = video.codec;
       this.status("已收到视频配置，等待解码首帧…");
-      this.decoder.configure(configuration);
+      try {
+        this.decoder.configure(configuration);
+      } catch {
+        channel.receive.completeVideoGeneration(generationId);
+        this.rejectCodec(video.codec);
+        return;
+      }
       channel.receive.completeVideoGeneration(generationId);
       return;
     }
@@ -962,7 +1011,14 @@ export class DesktopSession {
           receiveQueueMicroseconds: desktopDuration(decodeStarted - receivedAt),
           lease,
         });
-        decoder.decode(chunk);
+        try {
+          decoder.decode(chunk);
+        } catch {
+          this.pending.delete(timestamp);
+          this.videoChannel?.finishFrame(timestamp, lease);
+          this.rejectCodec(this.codec);
+          return;
+        }
         if (!this.displayedFrame && this.decodeDeadline === undefined) {
           this.decodeDeadline = setTimeout(() => {
             this.decodeDeadline = undefined;
@@ -1142,13 +1198,7 @@ export class DesktopSession {
     const renderedHeight = Math.max(1, Math.round(shape.height * scaleY));
     const x = Math.min(renderedWidth - 1, Math.round(this.hotspot.x * scaleX));
     const y = Math.min(renderedHeight - 1, Math.round(this.hotspot.y * scaleY));
-    let hash = 2166136261;
-    const pixels = shape.data;
-    for (let index = 0; index < pixels.length; index++) {
-      hash ^= pixels[index];
-      hash = Math.imul(hash, 16777619);
-    }
-    const cacheKey = `${shape.width}x${shape.height}->${renderedWidth}x${renderedHeight}@${x},${y}#${hash >>> 0}`;
+    const cacheKey = `${shape.width}x${shape.height}->${renderedWidth}x${renderedHeight}@${x},${y}#${this.cursorShapeVersion}`;
     let cssCursor = this.cursorDataUrlCache.get(cacheKey);
     if (!cssCursor) {
       const source = document.createElement("canvas");

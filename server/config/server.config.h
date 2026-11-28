@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "config/database.config.h"
 namespace ultraterimal::server {
@@ -18,6 +19,7 @@ struct ServerConfig {
     DatabaseConfig database;
     std::string origin;
     std::string securityKey;
+    std::vector<std::string> trustedProxies;
 };
 ServerConfig loadServerConfig(const std::filesystem::path& file);
 } // namespace ultraterimal::server

@@ -2,7 +2,12 @@
 // key/button/wheel/release messages remain ordered. Only input whose binding
 // has explicitly been retired by a new video configuration may be discarded.
 export class DesktopOutbound<T> {
-  private pending: { body: T; key: string; since: number }[] = [];
+  private pending: {
+    body: T;
+    key: string;
+    since: number;
+    expires: boolean;
+  }[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
   constructor(
@@ -11,13 +16,17 @@ export class DesktopOutbound<T> {
     private failed: (reason: string) => void,
   ) {}
 
-  send(body: T, key = ""): void {
+  send(body: T, key = "", expires = true): void {
     if (this.stopped) return;
+    const now = performance.now();
     const previous = this.pending.at(-1);
-    if (key && previous?.key === key) previous.body = body;
-    else {
+    if (key && previous?.key === key) {
+      previous.body = body;
+      previous.since = now;
+      previous.expires = expires;
+    } else {
       if (this.pending.length >= 128) return this.fail("queue_full");
-      this.pending.push({ body, key, since: performance.now() });
+      this.pending.push({ body, key, since: now, expires });
     }
     this.flush();
   }
@@ -40,7 +49,7 @@ export class DesktopOutbound<T> {
       while (this.pending.length) {
         const next = this.pending[0];
         // Never replay stale control input after a prolonged outage.
-        if (performance.now() - next.since >= 1000)
+        if (next.expires && performance.now() - next.since >= 1000)
           return this.fail("input_expired");
         if (this.socket.bufferedAmount > 16384) {
           this.timer = setTimeout(() => this.flush(), 25);

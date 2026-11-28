@@ -14,6 +14,7 @@ export class DesktopReconnect {
   constructor(
     private readonly sessionId: string,
     private readonly deviceId: string,
+    private readonly writeControl: boolean,
     private failures: number,
     private readonly connected: (
       ticket: DesktopTicket,
@@ -61,7 +62,7 @@ export class DesktopReconnect {
       this.status("正在重新建立加密连接…");
       const ticket = await openDesktop(
         this.deviceId,
-        true,
+        this.writeControl,
         false,
         approvalId,
         code,

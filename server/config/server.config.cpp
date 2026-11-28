@@ -20,7 +20,8 @@ RUVIA_MODEL(ServerConfigModel,
             RUVIA_OPTIONAL_FIELD(native_port, std::int64_t),
             RUVIA_REQUIRED_FIELD(native_certificate_file, ruvia::string),
             RUVIA_REQUIRED_FIELD(native_key_file, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(security_key_file, ruvia::string));
+            RUVIA_OPTIONAL_FIELD(security_key_file, ruvia::string),
+            RUVIA_OPTIONAL_FIELD(trusted_proxies, ruvia::array<ruvia::string>));
 } // namespace
 ServerConfig loadServerConfig(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
@@ -85,6 +86,16 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
     const auto originAuthority = config.origin.substr(8);
     const auto separator = originAuthority.rfind(':');
     const auto originHost = separator == std::string::npos ? originAuthority : originAuthority.substr(0, separator);
+    if (separator != std::string::npos) {
+        const auto portText = originAuthority.substr(separator + 1);
+        if (portText.empty() || portText.size() > 5 || portText.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("Invalid HTTPS origin port");
+        }
+        const auto portValue = std::stoul(portText);
+        if (portValue < 1 || portValue > 65535) {
+            throw std::invalid_argument("Invalid HTTPS origin port");
+        }
+    }
     const auto& nativeHost = model.get<"native_host">();
     config.nativeHost = nativeHost ? readText(*nativeHost) : originHost;
     const auto& nativePublicAddress = model.get<"native_public_address">();
@@ -92,8 +103,17 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
     const auto validHost = [](const std::string& value) {
         return !value.empty() && value.size() <= 253 && value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == std::string::npos && value.front() != '.' && value.back() != '.';
     };
-    if (!validHost(config.nativeHost) || !validHost(config.nativePublicAddress)) {
+    if (!validHost(originHost) || !validHost(config.nativeHost) || !validHost(config.nativePublicAddress)) {
         throw std::invalid_argument("Invalid public native gateway address");
+    }
+    if (const auto& proxies = model.get<"trusted_proxies">()) {
+        if (proxies->size() > 64) {
+            throw std::invalid_argument("Too many trusted proxies");
+        }
+        config.trustedProxies.reserve(proxies->size());
+        for (const auto& entry : *proxies) {
+            config.trustedProxies.push_back(readText(entry));
+        }
     }
     if (const auto& securityKeyFile = model.get<"security_key_file">()) {
         const auto keyPath = localPath(*securityKeyFile);

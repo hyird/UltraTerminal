@@ -269,6 +269,7 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
         co_return;
     }
 
+    std::uint64_t totalWritten = 0;
     while (!writer.aborted()) {
         auto nextRaw = co_await bridge->toHttp.second.receive({.timeout_ = std::chrono::seconds(60), .stop_token_ = context.stop_token()});
         if (!nextRaw.has_value()) {
@@ -280,13 +281,22 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
         }
         if (frame->has_chunk()) {
             if (!frame->chunk().data().empty()) {
+                const auto chunkBytes = frame->chunk().data().size();
+                if (!contentLength.empty() && totalWritten + chunkBytes > meta.size()) {
+                    throw std::runtime_error("file_download_length_exceeded");
+                }
                 co_await writer.write(std::string(frame->chunk().data()));
+                totalWritten += chunkBytes;
             }
         } else if (frame->has_finish()) {
             if (!frame->finish().success()) {
                 spdlog::warn("file_download_failed device_id={} user_id={} error={}", deviceId, user.id, protocol::fileErrorCodeName(frame->finish().error()));
                 co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", false, std::string(protocol::fileErrorCodeName(frame->finish().error())));
                 throw std::runtime_error("file_download_agent_error");
+            }
+            if (!contentLength.empty() && totalWritten != meta.size()) {
+                co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", false, "size_mismatch");
+                throw std::runtime_error("file_download_length_mismatch");
             }
             co_await writer.finish();
             co_await runtime.sessions.auditFileTransfer(context.db(), user.id, deviceId, sessionId, "file.download", true, meta.archive_zip() ? "zip" : "file");

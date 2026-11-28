@@ -65,15 +65,15 @@ class DesktopContinuity {
     // False means an obsolete command, not a malformed wire message. Native
     // validation still occurs before this filter, including sequence checks.
     bool incoming(wire::Envelope& message) {
-        if (message.has_desktop_video_capabilities() || message.has_audio_control()) {
-            return true; // Already authenticated; capability/audio control needs no displayed frame.
+        if (message.has_desktop_video_capabilities() || message.has_audio_control() || message.has_request_refresh()) {
+            return true; // Already authenticated; capability/audio/refresh needs no displayed frame.
         }
         if (message.has_desktop_probe()) {
             auto& probe = *message.mutable_desktop_probe();
             if (probe.nonce() <= probeOffset_ || probe.nonce() > probe_) {
                 return false;
             }
-            acknowledged_ = acknowledged_ || probe.nonce() == resetProbe_;
+            acknowledged_ = acknowledged_ || (resetProbe_ != 0 && probe.nonce() >= resetProbe_);
             probe.set_nonce(probe.nonce() - probeOffset_);
             return true;
         }

@@ -86,6 +86,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
     std::shared_ptr<DesktopVideoWorker> worker = std::make_shared<DesktopVideoWorker>();
     std::optional<ruvia::one_shot_receiver<PoolOutcome<PrefetchedCapture>>> pendingPrefetch;
     std::shared_future<void> pendingPrefetchDone;
+    std::shared_future<void> pendingSlicesDone;
     std::optional<ruvia::one_shot_receiver<PoolOutcome<std::pair<DesktopVideoDiagnostics, bool>>>> pendingRelease;
     std::shared_future<void> pendingReleaseDone;
     WindowsDeadlineTimer pace;
@@ -135,6 +136,9 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         worker->serverDesktopAudio = desktopAudio;
     }
     ~State() {
+        if (pendingSlicesDone.valid()) {
+            pendingSlicesDone.wait();
+        }
         pendingPrefetch.reset();
         if (pendingPrefetchDone.valid()) {
             pendingPrefetchDone.wait(); // Shutdown only: wait for bounded 16 ms prefetch before release.
@@ -158,16 +162,20 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         if (pendingRelease) {
             return;
         }
+        auto waitSlices = std::exchange(pendingSlicesDone, {});
         auto waitPrefetch = std::exchange(pendingPrefetchDone, {});
         pendingPrefetch.reset();
         std::promise<void> doneSignal;
         pendingReleaseDone = doneSignal.get_future().share();
         try {
-            pendingRelease.emplace(startOnPool(loop.worker(), pool, [owned = worker, waitPrefetch = std::move(waitPrefetch), doneSignal = std::move(doneSignal)]() mutable {
+            pendingRelease.emplace(startOnPool(loop.worker(), pool, [owned = worker, waitSlices = std::move(waitSlices), waitPrefetch = std::move(waitPrefetch), doneSignal = std::move(doneSignal)]() mutable {
                 struct SignalGuard {
                     std::promise<void>& signal;
                     ~SignalGuard() { signal.set_value(); }
                 } guard{doneSignal};
+                if (waitSlices.valid()) {
+                    waitSlices.wait();
+                }
                 if (waitPrefetch.valid()) {
                     waitPrefetch.wait();
                 }
@@ -292,22 +300,47 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
                 preconverted = true;
             } else if (sliceCount > 1) {
                 const auto convertStarted = VideoClock::now();
+                std::promise<void> slicesPromise;
+                self->pendingSlicesDone = slicesPromise.get_future().share();
+                auto sliceBarrier = std::shared_ptr<void>(nullptr, [p = std::make_shared<std::promise<void>>(std::move(slicesPromise))](void*) mutable {
+                    p->set_value();
+                });
                 std::vector<ruvia::one_shot_receiver<PoolOutcome<bool>>> sliceReceivers;
                 sliceReceivers.reserve(sliceCount);
                 const auto pairCount = convertHeight / 2u;
-                for (std::size_t slot = 0; slot < sliceCount; ++slot) {
-                    const auto rowBegin = deferred.rowBegin + static_cast<std::uint32_t>((pairCount * slot / sliceCount) * 2u);
-                    const auto rowEnd = deferred.rowBegin + static_cast<std::uint32_t>((pairCount * (slot + 1) / sliceCount) * 2u);
-                    sliceReceivers.push_back(startOnPool(self->loop.worker(), self->pool, [owned = self->worker, yuvSlot = deferred.yuvSlot, rowBegin, rowEnd, format = deferred.pixelFormat] {
-                        return owned->convertRowSlice(yuvSlot, rowBegin, rowEnd, format);
-                    }));
+                try {
+                    for (std::size_t slot = 0; slot < sliceCount; ++slot) {
+                        const auto rowBegin = deferred.rowBegin + static_cast<std::uint32_t>((pairCount * slot / sliceCount) * 2u);
+                        const auto rowEnd = deferred.rowBegin + static_cast<std::uint32_t>((pairCount * (slot + 1) / sliceCount) * 2u);
+                        sliceReceivers.push_back(startOnPool(self->loop.worker(), self->pool, [owned = self->worker, barrier = sliceBarrier, yuvSlot = deferred.yuvSlot, rowBegin, rowEnd, format = deferred.pixelFormat] {
+                            (void)barrier;
+                            return owned->convertRowSlice(yuvSlot, rowBegin, rowEnd, format);
+                        }));
+                    }
+                    sliceBarrier.reset();
+                } catch (...) {
+                    sliceBarrier.reset();
+                    if (self->pendingSlicesDone.valid()) {
+                        self->pendingSlicesDone.wait();
+                        self->pendingSlicesDone = {};
+                    }
+                    throw;
                 }
                 bool allOk = true;
-                for (auto& receiver : sliceReceivers) {
-                    if (!(co_await ruvia::as_awaitable(awaitPoolReceiver(std::move(receiver))))) {
-                        allOk = false;
+                try {
+                    for (auto& receiver : sliceReceivers) {
+                        if (!(co_await ruvia::as_awaitable(awaitPoolReceiver(std::move(receiver))))) {
+                            allOk = false;
+                        }
                     }
+                } catch (...) {
+                    if (self->pendingSlicesDone.valid()) {
+                        self->pendingSlicesDone.wait();
+                        self->pendingSlicesDone = {};
+                    }
+                    throw;
                 }
+                self->pendingSlicesDone = {};
                 if (allOk) {
                     const auto elapsed = DesktopVideoStages::microseconds(convertStarted, VideoClock::now());
                     deferred.stages.prepareCpu = std::min(60000000u, deferred.stages.prepareCpu.value_or(0) + elapsed);
@@ -448,6 +481,11 @@ void DesktopVideoRuntime::stop() {
     state_->pace.cancel();
     if (!state_->pending) {
         state_->releaseCapture();
+    }
+}
+void DesktopVideoRuntime::wake() {
+    if (!state_->stopped) {
+        state_->pace.cancel();
     }
 }
 void DesktopVideoRuntime::invalidate() {

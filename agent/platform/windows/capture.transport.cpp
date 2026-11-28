@@ -97,6 +97,20 @@ class DisplayActivity {
   private:
     UniqueHandle request_;
 };
+class ScopedDpiContext {
+  public:
+    ScopedDpiContext() noexcept : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
+    ~ScopedDpiContext() {
+        if (previous_) {
+            SetThreadDpiAwarenessContext(previous_);
+        }
+    }
+    ScopedDpiContext(const ScopedDpiContext&) = delete;
+    ScopedDpiContext& operator=(const ScopedDpiContext&) = delete;
+
+  private:
+    DPI_AWARENESS_CONTEXT previous_;
+};
 } // namespace
 struct DesktopCapture::State {
     std::optional<DisplayActivity> activity;
@@ -122,6 +136,7 @@ struct DesktopCapture::State {
     std::vector<std::uint8_t> metadataBuffer;
     std::vector<CapturePixelRect> dirtyRects;
     bool pixelsCaptured = false;
+    bool allowCursorSuppression = true;
     std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
     SystemCursorSuppression cursorSuppression;
     std::unique_ptr<IddSharedCapture> iddCapture;
@@ -442,6 +457,8 @@ struct DesktopCapture::State {
     }
 };
 DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopology) : state_(std::make_unique<State>()) {
+    ScopedDpiContext dpi;
+    state_->allowCursorSuppression = preferIddTopology;
     state_->desktopGeneration = requireInputDesktop();
     // Idle display power saving can leave DuplicateOutput waiting indefinitely
     // for its first frame. The request lives exactly as long as this capture.
@@ -531,6 +548,7 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
 }
 DesktopCapture::~DesktopCapture() = default;
 std::vector<DesktopCapture::DisplayMode> DesktopCapture::displayModes() const {
+    ScopedDpiContext dpi;
     std::vector<DisplayMode> modes;
     DEVMODEW current{};
     current.dmSize = sizeof(current);
@@ -556,6 +574,7 @@ std::vector<DesktopCapture::DisplayMode> DesktopCapture::displayModes() const {
     return modes;
 }
 bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
+    ScopedDpiContext dpi;
     if (requireInputDesktop() != state_->desktopGeneration) {
         throw CaptureReset();
     }
@@ -607,7 +626,8 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
         return false;
     }
     current.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
-    return ChangeDisplaySettingsExW(state_->displayName.c_str(), &current, nullptr, CDS_UPDATEREGISTRY | CDS_GLOBAL, nullptr) == DISP_CHANGE_SUCCESSFUL;
+    const DWORD applyFlags = state_->iddCapture ? 0U : (CDS_UPDATEREGISTRY | CDS_GLOBAL);
+    return ChangeDisplaySettingsExW(state_->displayName.c_str(), &current, nullptr, applyFlags, nullptr) == DISP_CHANGE_SUCCESSFUL;
 }
 ID3D11Device* DesktopCapture::device() const { return state_->device.Get(); }
 ID3D11Texture2D* DesktopCapture::texture() const { return state_->latest.Get(); }
@@ -695,7 +715,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         if (frame.width != expectedW || frame.height != expectedH) {
             throw CaptureReset();
         }
-        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top);
+        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top, state_->allowCursorSuppression);
         state_->pixelsCaptured = true;
         state_->lastPixelsWidth = frame.width;
         state_->lastPixelsHeight = frame.height;
@@ -762,8 +782,6 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             }
         }
         return std::nullopt;
-    }
-    if (FAILED(result)) {
     }
     require(result, "AcquireNextFrame (recreate capture after access loss)");
     AcquiredFrame acquired{state_->duplication.Get()};
@@ -840,7 +858,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
     if (frame.pointerVisible) {
         state_->cursorSuppression.restore();
     } else {
-        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top);
+        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top, state_->allowCursorSuppression);
     }
     if (readPixels && (desktopUpdated || state_->deferred)) {
         const bool hadDeferred = state_->deferred.has_value();

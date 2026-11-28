@@ -12,11 +12,17 @@ export function OverviewPage() {
   const { devices, approvals, loading, error } = useDevices();
   const { entries } = useDesktops();
   const navigate = useNavigate();
+  const now = Date.now();
+  const activeApprovals = approvals.filter(
+    (a) =>
+      (a.state === "pending" || a.state === "approved") &&
+      a.expiresAt * 1000 > now,
+  ).length;
   const stats = [
     { label: "设备总数", value: devices.length },
     { label: "在线设备", value: devices.filter((d) => d.online).length },
     { label: "当前会话", value: entries.length },
-    { label: "连接申请", value: approvals.length },
+    { label: "连接申请", value: activeApprovals },
   ];
   const columns: DataGridColumn<Device>[] = [
     {

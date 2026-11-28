@@ -229,7 +229,10 @@ ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia:
         {},
     };
     try {
-        (void)co_await db.execute("UPDATE api_tokens SET last_used_at=UTC_TIMESTAMP(6) WHERE id=?", auth.id);
+        (void)co_await db.execute(
+            "UPDATE api_tokens SET last_used_at=UTC_TIMESTAMP(6) "
+            "WHERE id=? AND (last_used_at IS NULL OR last_used_at<=UTC_TIMESTAMP(6)-INTERVAL 60 SECOND)",
+            auth.id);
     } catch (...) {
     }
     co_return auth;
@@ -240,13 +243,17 @@ ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, const Aut
     if (!validIdentifier(deviceId) || !token.hasScope(requiredScope) || !token.allowsDevice(deviceId)) {
         co_return false;
     }
+    const bool needDesktop = requiredScope == kTokenScopeDesktopRead || requiredScope == kTokenScopeDesktopInput;
+    const bool needSsh = requiredScope == kTokenScopeTerminalExec;
     const auto rows = co_await db.query(
         "SELECT 1 FROM devices d "
         "JOIN users u ON u.id=? "
         "JOIN device_grants g ON g.device_id=d.id AND g.user_id=u.id "
         "WHERE d.id=? AND d.revoked_at IS NULL AND NOT u.disabled "
-        "AND (g.desktop OR g.ssh) AND (NOT ? OR g.write_control = TRUE)",
-        token.user.id, std::string(deviceId), requireWrite);
+        "AND (d.owner_id=u.id OR g.verification_method='direct') "
+        "AND ((? AND g.desktop) OR (? AND g.ssh) OR (NOT ? AND NOT ? AND (g.desktop OR g.ssh))) "
+        "AND (NOT ? OR g.write_control = TRUE)",
+        token.user.id, std::string(deviceId), needDesktop, needSsh, needDesktop, needSsh, requireWrite);
     co_return !rows.empty();
 }
 

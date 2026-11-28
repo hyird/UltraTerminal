@@ -57,11 +57,4 @@ void StatusHub::publish(const std::string& event) {
         }
     }
 }
-void StatusHub::invalidate() {
-    for (const auto& weak : subscribers_) {
-        if (const auto entry = weak.lock()) {
-            entry->close();
-        }
-    }
-}
 } // namespace ultraterimal::server

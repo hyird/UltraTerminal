@@ -67,6 +67,7 @@ void DesktopVideoWorker::discard() {
     configurationPending = true;
     pixelsPending = false;
     lastPresentTicks = 0;
+    lastTimestampUs = 0;
     coalescedCaptures = 0;
     consecutiveRepeatedFrames = 0;
     encodeAt = repeatAt = previousPixelCaptureAt = {};
@@ -77,6 +78,7 @@ void DesktopVideoWorker::beginGeneration() {
     }
     ++generation;
     contentFrameId = deliveryFrameId = 0;
+    lastTimestampUs = 0;
     consecutiveRepeatedFrames = 0;
     configurationPending = true;
 }
@@ -448,7 +450,10 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             repeatAt = slots.repeated;
         }
         const auto encodeStarted = VideoClock::now();
-        const auto timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(encodeStarted - epoch).count());
+        const auto rawTimestamp = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(1, std::chrono::duration_cast<std::chrono::microseconds>(encodeStarted - epoch).count()));
+        const auto timestamp = std::max(rawTimestamp, lastTimestampUs + 1);
+        lastTimestampUs = timestamp;
         const bool keyRequired = refresh || configurationPending;
         const auto changedArea = source.changedPixels ? source.changedPixels : static_cast<std::uint64_t>(width) * height;
         if (const auto pixelFormat = encoder->preferredPixelFormat(); pixelFormat && !gpuEncoding) {
@@ -526,7 +531,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio);
             configuration.set_session_version(sessionAgreement.version);
             configuration.set_session_features(sessionAgreement.features);
-            for (const auto& mode : capture->displayModes()) {
+            for (const auto& mode : cachedDisplayModes) {
                 auto* advertised = configuration.add_display_modes();
                 advertised->set_width(mode.width);
                 advertised->set_height(mode.height);
@@ -558,20 +563,6 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         }
         return finishImmediate(std::nullopt);
     }
-}
-std::optional<DesktopVideoUpdate> DesktopVideoWorker::next(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
-                                                           std::uint32_t flowWidth, std::uint32_t flowHeight,
-                                                           std::optional<std::pair<std::uint32_t, std::uint32_t>>& geometryChanged,
-                                                           bool allowEncode, const wire::DesktopVideoCapabilities& capabilities,
-                                                           bool requestedV2, bool requestedContinuous, std::uint64_t revision,
-                                                           DesktopVideoStages stages) {
-    auto step = prepare(display, refresh, reset, rate, flowWidth, flowHeight, allowEncode, capabilities, requestedV2, requestedContinuous, revision, stages, VideoClock::now());
-    if (step.deferredEncode) {
-        const bool preconverted = step.deferredEncode->rowBegin == step.deferredEncode->rowEnd;
-        step = encodeDeferred(std::move(*step.deferredEncode), preconverted);
-    }
-    geometryChanged = step.geometryChanged;
-    return std::move(step.immediate);
 }
 bool DesktopVideoWorker::resize(std::uint32_t requestedWidth, std::uint32_t requestedHeight) {
     try {

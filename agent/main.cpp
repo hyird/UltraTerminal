@@ -28,6 +28,7 @@
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
+    (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 #else
 int main(int argc, char** argv) {
 #endif
@@ -171,7 +172,8 @@ int main(int argc, char** argv) {
             const auto config = loadConnectionConfig(options->configPath);
             const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
             const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
-            ruvia::blocking_pool blockingPool{{.thread_count_ = serviceThreads, .queue_capacity_ = 32}};
+            const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
+            ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
             ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
             auto controlLoop = loopPool.loop_for("control");
             ControlRuntime runtime(controlLoop, config, agentExecutablePath(), nullptr, &loopPool);
@@ -219,7 +221,8 @@ int main(int argc, char** argv) {
                 const auto config = loadConnectionConfig(serviceConfigPath());
                 const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
                 const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
-                ruvia::blocking_pool blockingPool{{.thread_count_ = serviceThreads, .queue_capacity_ = 32}};
+                const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
+                ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
                 ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
                 auto controlLoop = loopPool.loop_for("control");
                 ControlRuntime runtime(controlLoop, config, agentExecutablePath(), &consoleEvents, &loopPool);

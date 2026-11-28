@@ -19,6 +19,7 @@ class DesktopInput {
     DesktopInput(const DesktopInput&) = delete;
     DesktopInput& operator=(const DesktopInput&) = delete;
     void apply(const wire::InputEvent& event);
+    void injectButton(std::uint32_t code, bool pressed);
     void releaseAll();
     bool needsRebind() const;
 

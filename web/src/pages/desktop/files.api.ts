@@ -1,4 +1,11 @@
-import { ApiError, jsonRequest, record, text, xsrfToken } from "../../lib/http";
+import {
+  ApiError,
+  authEvents,
+  jsonRequest,
+  record,
+  text,
+  xsrfToken,
+} from "../../lib/http";
 import type { DevicePlatform } from "../devices/device.types";
 
 export interface DeviceFileEntry {
@@ -179,6 +186,9 @@ export function uploadDeviceFile(
         if (typeof parsed.code === "string") code = parsed.code;
       } catch {
         /* Keep status-based fallback */
+      }
+      if (xhr.status === 401) {
+        authEvents.dispatchEvent(new Event("expired"));
       }
       reject(new ApiError(xhr.status, code));
     };

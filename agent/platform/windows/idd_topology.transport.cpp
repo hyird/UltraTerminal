@@ -32,10 +32,17 @@ SavedTopology& savedTopology() {
 
 constexpr UINT32 kLeaseMagic = 0x5554544Cu; // "UTTL"
 constexpr std::size_t kMaxLeaseSlots = 8;
+constexpr std::size_t kMaxSavedPaths = 8;
+constexpr std::size_t kMaxSavedModes = 16;
 
 struct SharedLeaseTable {
     std::uint32_t magic;
     std::array<std::uint32_t, kMaxLeaseSlots> pids;
+    std::uint32_t savedValid;
+    std::uint32_t savedPathCount;
+    std::uint32_t savedModeCount;
+    std::array<DISPLAYCONFIG_PATH_INFO, kMaxSavedPaths> savedPaths;
+    std::array<DISPLAYCONFIG_MODE_INFO, kMaxSavedModes> savedModes;
 };
 
 bool isProcessAlive(DWORD pid) noexcept {
@@ -59,14 +66,10 @@ HANDLE createNamedMutexWithFallback(const wchar_t* globalName, const wchar_t* lo
     return handle;
 }
 
-HANDLE createNamedMappingWithFallback(const wchar_t* globalName, const wchar_t* localName, DWORD size, bool& created) noexcept {
-    created = false;
+HANDLE createNamedMappingWithFallback(const wchar_t* globalName, const wchar_t* localName, DWORD size) noexcept {
     HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, globalName);
     if (!handle && GetLastError() == ERROR_ACCESS_DENIED) {
         handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, localName);
-    }
-    if (handle && GetLastError() != ERROR_ALREADY_EXISTS) {
-        created = true;
     }
     return handle;
 }
@@ -75,12 +78,86 @@ bool sameLuid(const LUID& a, const LUID& b) noexcept {
     return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
 }
 
-void snapshotCurrentActiveTopologyIfNeeded() noexcept {
-    auto& saved = savedTopology();
-    std::lock_guard lock(saved.mutex);
-    if (saved.valid) {
+void saveSharedTopologySnapshot(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                                const std::vector<DISPLAYCONFIG_MODE_INFO>& modes) noexcept {
+    if (paths.empty() || paths.size() > kMaxSavedPaths || modes.size() > kMaxSavedModes) {
         return;
     }
+    HANDLE lock = createNamedMutexWithFallback(L"Global\\UltraterimalDesktopTopologyLock", L"Local\\UltraterimalDesktopTopologyLock");
+    HANDLE mapping = createNamedMappingWithFallback(L"Global\\UltraterimalDesktopTopologyState", L"Local\\UltraterimalDesktopTopologyState", static_cast<DWORD>(sizeof(SharedLeaseTable)));
+    if (lock && mapping) {
+        const DWORD wait = WaitForSingleObject(lock, 1000);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            if (auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)))) {
+                if (table->magic != kLeaseMagic) {
+                    table->magic = kLeaseMagic;
+                    table->pids.fill(0);
+                    table->savedValid = 0;
+                }
+                if (!table->savedValid) {
+                    table->savedPathCount = static_cast<std::uint32_t>(paths.size());
+                    table->savedModeCount = static_cast<std::uint32_t>(modes.size());
+                    std::copy(paths.begin(), paths.end(), table->savedPaths.begin());
+                    std::copy(modes.begin(), modes.end(), table->savedModes.begin());
+                    table->savedValid = 1;
+                }
+                UnmapViewOfFile(table);
+            }
+            ReleaseMutex(lock);
+        }
+    }
+    if (mapping) {
+        CloseHandle(mapping);
+    }
+    if (lock) {
+        CloseHandle(lock);
+    }
+}
+
+bool takeSharedTopologySnapshot(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                                std::vector<DISPLAYCONFIG_MODE_INFO>& modes) noexcept {
+    bool found = false;
+    HANDLE lock = createNamedMutexWithFallback(L"Global\\UltraterimalDesktopTopologyLock", L"Local\\UltraterimalDesktopTopologyLock");
+    HANDLE mapping = createNamedMappingWithFallback(L"Global\\UltraterimalDesktopTopologyState", L"Local\\UltraterimalDesktopTopologyState", static_cast<DWORD>(sizeof(SharedLeaseTable)));
+    if (lock && mapping) {
+        const DWORD wait = WaitForSingleObject(lock, 1000);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+            if (auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)))) {
+                if (table->magic == kLeaseMagic && table->savedValid &&
+                    table->savedPathCount > 0 && table->savedPathCount <= kMaxSavedPaths &&
+                    table->savedModeCount <= kMaxSavedModes) {
+                    try {
+                        paths.assign(table->savedPaths.begin(), table->savedPaths.begin() + table->savedPathCount);
+                        modes.assign(table->savedModes.begin(), table->savedModes.begin() + table->savedModeCount);
+                        found = true;
+                    } catch (...) {
+                        found = false;
+                    }
+                    table->savedValid = 0;
+                    table->savedPathCount = 0;
+                    table->savedModeCount = 0;
+                }
+                UnmapViewOfFile(table);
+            }
+            ReleaseMutex(lock);
+        }
+    }
+    if (mapping) {
+        CloseHandle(mapping);
+    }
+    if (lock) {
+        CloseHandle(lock);
+    }
+    return found;
+}
+
+void clearSharedTopologySnapshot() noexcept {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    (void)takeSharedTopologySnapshot(paths, modes);
+}
+
+void snapshotCurrentActiveTopologyIfNeeded() noexcept {
     UINT32 pathCount = 0;
     UINT32 modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
@@ -93,12 +170,18 @@ void snapshotCurrentActiveTopologyIfNeeded() noexcept {
     }
     paths.resize(pathCount);
     modes.resize(modeCount);
-    saved.paths = std::move(paths);
-    saved.modes = std::move(modes);
-    saved.valid = true;
+    saveSharedTopologySnapshot(paths, modes);
+    auto& saved = savedTopology();
+    std::lock_guard lock(saved.mutex);
+    if (!saved.valid) {
+        saved.paths = std::move(paths);
+        saved.modes = std::move(modes);
+        saved.valid = true;
+    }
 }
 
 void clearSavedTopology() noexcept {
+    clearSharedTopologySnapshot();
     auto& saved = savedTopology();
     std::lock_guard lock(saved.mutex);
     saved.valid = false;
@@ -407,19 +490,34 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
         }
 
         {
-            auto& saved = savedTopology();
-            std::lock_guard lock(saved.mutex);
-            if (saved.valid && !saved.paths.empty()) {
+            std::vector<DISPLAYCONFIG_PATH_INFO> restorePaths;
+            std::vector<DISPLAYCONFIG_MODE_INFO> restoreModes;
+            if (!takeSharedTopologySnapshot(restorePaths, restoreModes)) {
+                auto& saved = savedTopology();
+                std::lock_guard lock(saved.mutex);
+                if (saved.valid && !saved.paths.empty()) {
+                    restorePaths = std::move(saved.paths);
+                    restoreModes = std::move(saved.modes);
+                }
+                saved.valid = false;
+                saved.paths.clear();
+                saved.modes.clear();
+            } else {
+                auto& saved = savedTopology();
+                std::lock_guard lock(saved.mutex);
+                saved.valid = false;
+                saved.paths.clear();
+                saved.modes.clear();
+            }
+            if (!restorePaths.empty()) {
                 bool savedHasNonIdd = false;
-                for (const auto& path : saved.paths) {
+                for (const auto& path : restorePaths) {
                     if (!pathIsUltraterimalIdd(path)) {
                         savedHasNonIdd = true;
                         break;
                     }
                 }
                 if (savedHasNonIdd) {
-                    auto restorePaths = saved.paths;
-                    auto restoreModes = saved.modes;
                     const LONG status = SetDisplayConfig(
                         static_cast<UINT32>(restorePaths.size()),
                         restorePaths.data(),
@@ -427,16 +525,10 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
                         restoreModes.data(),
                         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
                     if (status == ERROR_SUCCESS) {
-                        saved.valid = false;
-                        saved.paths.clear();
-                        saved.modes.clear();
                         Sleep(120);
                         return true;
                     }
                 }
-                saved.valid = false;
-                saved.paths.clear();
-                saved.modes.clear();
             }
         }
 
@@ -514,12 +606,10 @@ DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std
     state_->lock = createNamedMutexWithFallback(
         L"Global\\UltraterimalDesktopTopologyLock",
         L"Local\\UltraterimalDesktopTopologyLock");
-    bool created = false;
     state_->mapping = createNamedMappingWithFallback(
         L"Global\\UltraterimalDesktopTopologyState",
         L"Local\\UltraterimalDesktopTopologyState",
-        static_cast<DWORD>(sizeof(SharedLeaseTable)),
-        created);
+        static_cast<DWORD>(sizeof(SharedLeaseTable)));
     if (!state_->lock || !state_->mapping) {
         return;
     }
@@ -529,9 +619,14 @@ DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std
     }
     auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(state_->mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)));
     if (table) {
-        if (created || table->magic != kLeaseMagic) {
+        // Initialize exclusively inside the mutex so concurrent starters never
+        // overwrite an already populated lease table.
+        if (table->magic != kLeaseMagic) {
             table->magic = kLeaseMagic;
             table->pids.fill(0);
+            table->savedValid = 0;
+            table->savedPathCount = 0;
+            table->savedModeCount = 0;
         }
         bool present = false;
         for (auto& slot : table->pids) {
@@ -578,11 +673,11 @@ DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
             }
             UnmapViewOfFile(table);
         }
-        if (shouldRestore) {
-            (void)restoreDisplayTopologyAfterIdd();
-        }
         if (locked) {
             ReleaseMutex(state_->lock);
+        }
+        if (shouldRestore) {
+            (void)restoreDisplayTopologyAfterIdd();
         }
     }
     if (state_->mapping) {

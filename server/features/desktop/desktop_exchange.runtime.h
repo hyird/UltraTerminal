@@ -221,8 +221,15 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
         } else {
             session = found->second;
         }
-        auto endpoint = session->attach(auth, source, ioWorker);
-        return std::tuple{std::move(session), std::move(endpoint), owner};
+        try {
+            auto endpoint = session->attach(auth, source, ioWorker);
+            return std::tuple{std::move(session), std::move(endpoint), owner};
+        } catch (...) {
+            if (owner) {
+                targetRuntime.desktopSessions.erase(auth.sessionId);
+            }
+            throw;
+        }
     };
     if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
         auto [session, endpoint, owner] = attachLocal(runtime, context.worker());
@@ -245,7 +252,7 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
         if (!posted.accepted()) {
             co_return;
         }
-        auto waited = co_await receiver.wait({.stop_token_ = scope.token()});
+        auto waited = co_await receiver.wait();
         if (!waited.has_value()) {
             co_return;
         }

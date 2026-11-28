@@ -114,10 +114,19 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
     const auto grantRevision = dbField<std::int64_t>(grant[0][0]);
     const auto method = dbField<std::string>(grant[0][1]);
     co_await expirePending(tx, request.deviceId);
-    const auto count = co_await tx.query("SELECT count(*) FROM remote_sessions WHERE user_id=? AND device_id<>? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.userId, request.deviceId);
+    const auto count = request.kind == wire::SSH
+                           ? co_await tx.query("SELECT count(*) FROM remote_sessions WHERE user_id=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.userId)
+                           : co_await tx.query("SELECT count(*) FROM remote_sessions WHERE user_id=? AND device_id<>? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.userId, request.deviceId);
     if (dbField<int>(count[0][0]) >= 16) {
         co_await auditDenied(tx, request, "session_limit");
         co_return std::unexpected(SessionFailure::kLimit);
+    }
+    if (request.kind == wire::SSH) {
+        const auto deviceSshCount = co_await tx.query("SELECT count(*) FROM remote_sessions WHERE device_id=? AND kind=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.deviceId, static_cast<int>(wire::SSH));
+        if (dbField<int>(deviceSshCount[0][0]) >= 8) {
+            co_await auditDenied(tx, request, "session_limit");
+            co_return std::unexpected(SessionFailure::kLimit);
+        }
     }
     if (request.kind != wire::SSH && !request.preempt) {
         if (co_await tx.repository<RemoteSessionEntity>().exists({.where_ = RemoteSessionEntity::column<"device_id">() == request.deviceId && RemoteSessionEntity::column<"kind">() != static_cast<int>(wire::SSH) && RemoteSessionEntity::column<"state">() != "closed"})) {

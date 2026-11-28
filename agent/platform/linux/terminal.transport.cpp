@@ -80,6 +80,39 @@ class LinuxTerminal final : public PlatformTerminal {
         struct winsize ws{25, 80, 0, 0};
         (void)::ioctl(master, TIOCSWINSZ, &ws);
 
+        std::string homeDir;
+        struct passwd pwd{};
+        struct passwd* pwdResult = nullptr;
+        std::array<char, 4096> pwdBuf{};
+        if (::getpwuid_r(::geteuid(), &pwd, pwdBuf.data(), pwdBuf.size(), &pwdResult) == 0 && pwdResult && pwdResult->pw_dir && pwdResult->pw_dir[0] != '\0') {
+            homeDir = pwdResult->pw_dir;
+        }
+        std::vector<std::string> envStrings;
+        for (char** envp = ::environ; envp && *envp; ++envp) {
+            const std::string_view entry(*envp);
+            if (!entry.starts_with("TERM=") && (homeDir.empty() || !entry.starts_with("HOME="))) {
+                envStrings.emplace_back(entry);
+            }
+        }
+        envStrings.emplace_back("TERM=xterm-256color");
+        if (!homeDir.empty()) {
+            envStrings.emplace_back("HOME=" + homeDir);
+        }
+        std::vector<char*> envPtrs;
+        envPtrs.reserve(envStrings.size() + 1);
+        for (auto& s : envStrings) {
+            envPtrs.push_back(s.data());
+        }
+        envPtrs.push_back(nullptr);
+
+        std::vector<char*> argv;
+        argv.reserve(shellArgs.size() + 2);
+        argv.push_back(shellPath.data());
+        for (auto& arg : shellArgs) {
+            argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
+
         const pid_t child = ::fork();
         if (child < 0) {
             throw std::system_error(errno, std::system_category(), "fork pty child");
@@ -104,18 +137,10 @@ class LinuxTerminal final : public PlatformTerminal {
                 ::close(slave);
             }
             closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
-            ::setenv("TERM", "xterm-256color", 1);
-            if (const auto* pw = ::getpwuid(::geteuid()); pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
-                (void)::chdir(pw->pw_dir);
-                ::setenv("HOME", pw->pw_dir, 1);
+            if (!homeDir.empty()) {
+                (void)::chdir(homeDir.c_str());
             }
-            std::vector<char*> argv;
-            argv.push_back(const_cast<char*>(shellPath.c_str()));
-            for (auto& arg : shellArgs) {
-                argv.push_back(arg.data());
-            }
-            argv.push_back(nullptr);
-            ::execv(shellPath.c_str(), argv.data());
+            ::execve(shellPath.c_str(), argv.data(), envPtrs.data());
             ::_exit(127);
         }
 
@@ -141,12 +166,11 @@ class LinuxTerminal final : public PlatformTerminal {
         co_return std::string(buffer.data(), count);
     }
 
-    asio::awaitable<void> write(std::string_view bytes) override {
+    asio::awaitable<void> write(std::string bytes) override {
         if (bytes.empty()) {
             co_return;
         }
-        std::string copy(bytes);
-        co_await asio::async_write(pty_, asio::buffer(copy), asio::use_awaitable);
+        co_await asio::async_write(pty_, asio::buffer(bytes), asio::use_awaitable);
     }
 
     void resize(std::uint32_t columns, std::uint32_t rows) override {
@@ -181,7 +205,8 @@ class LinuxTerminal final : public PlatformTerminal {
         while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
         }
         pid_ = -1;
-        exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status)) : 1u;
+        exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
+                                      : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
         return exitCode_;
     }
 
@@ -252,7 +277,10 @@ TerminalDiagnostic checkLocalTerminal() {
             }
         },
         [&](std::exception_ptr) { done.set_value(); });
-    doneFuture.wait();
+    if (doneFuture.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        terminal.close();
+        doneFuture.wait();
+    }
     const std::uint32_t exitCode = terminal.waitExit();
     terminal.close();
     loopPool.request_stop();

@@ -251,6 +251,21 @@ struct ScopedScreenDc {
     }
 };
 
+class ScopedDpiContext {
+  public:
+    ScopedDpiContext() noexcept : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
+    ~ScopedDpiContext() {
+        if (previous_) {
+            SetThreadDpiAwarenessContext(previous_);
+        }
+    }
+    ScopedDpiContext(const ScopedDpiContext&) = delete;
+    ScopedDpiContext& operator=(const ScopedDpiContext&) = delete;
+
+  private:
+    DPI_AWARENESS_CONTEXT previous_;
+};
+
 bool readBitmapBgra(HDC dc, HBITMAP bitmap, std::uint32_t width, std::uint32_t height, std::vector<std::uint8_t>& out) {
     if (!dc || !bitmap || !width || !height || width > 1024 || height > 2048) {
         return false;
@@ -388,6 +403,7 @@ struct SystemCursorSuppression::State {
     bool suppressed = false;
     bool lastVisible = false;
     HCURSOR lastHandle = nullptr;
+    POINT lastPos{};
     std::unordered_map<HCURSOR, CachedCursorShape> systemShapes;
     std::unordered_map<HCURSOR, CachedCursorShape> customShapes;
 
@@ -455,7 +471,8 @@ bool SystemCursorSuppression::active() const {
     return state_ && state_->suppressed;
 }
 
-void SystemCursorSuppression::applyFallbackCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop) {
+void SystemCursorSuppression::applyFallbackCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop, bool allowSuppress) {
+    ScopedDpiContext dpi;
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) {
@@ -463,9 +480,12 @@ void SystemCursorSuppression::applyFallbackCursor(CapturedFrame& frame, std::int
         state_->lastHandle = nullptr;
         return;
     }
-    state_->activateSuppression();
+    if (allowSuppress) {
+        state_->activateSuppression();
+    }
     state_->lastVisible = true;
     state_->lastHandle = ci.hCursor;
+    state_->lastPos = ci.ptScreenPos;
     if (const auto* shape = state_->resolveShape(ci.hCursor)) {
         populateFrameCursor(frame, *shape, ci.ptScreenPos, desktopLeft, desktopTop);
     }
@@ -475,11 +495,13 @@ bool SystemCursorSuppression::pollCursorChange(CapturedFrame& frame, std::int32_
     if (!state_ || !state_->suppressed) {
         return false;
     }
+    ScopedDpiContext dpi;
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
     const bool visible = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr;
     HCURSOR handle = visible ? ci.hCursor : nullptr;
-    if (visible == state_->lastVisible && handle == state_->lastHandle) {
+    const bool moved = visible && (ci.ptScreenPos.x != state_->lastPos.x || ci.ptScreenPos.y != state_->lastPos.y);
+    if (visible == state_->lastVisible && handle == state_->lastHandle && !moved) {
         return false;
     }
     state_->lastVisible = visible;
@@ -489,6 +511,7 @@ bool SystemCursorSuppression::pollCursorChange(CapturedFrame& frame, std::int32_
         frame.pointerShape.clear();
         return true;
     }
+    state_->lastPos = ci.ptScreenPos;
     if (const auto* shape = state_->resolveShape(handle)) {
         populateFrameCursor(frame, *shape, ci.ptScreenPos, desktopLeft, desktopTop);
         return true;
@@ -508,6 +531,7 @@ void SystemCursorSuppression::restore() {
     state_->suppressed = false;
     state_->lastVisible = false;
     state_->lastHandle = nullptr;
+    state_->lastPos = {};
     state_->systemShapes.clear();
     state_->customShapes.clear();
 }

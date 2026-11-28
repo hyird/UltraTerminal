@@ -75,7 +75,7 @@ struct DesktopVideoWorker {
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point encodeAt{}, repeatAt{}, previousPixelCaptureAt{};
     std::uint64_t generation = 0, contentFrameId = 0, deliveryFrameId = 0;
-    std::uint64_t configuredCaptureEpoch = 0, lastPresentTicks = 0;
+    std::uint64_t configuredCaptureEpoch = 0, lastPresentTicks = 0, lastTimestampUs = 0;
     std::uint32_t width = 0, height = 0, coalescedCaptures = 0, consecutiveRepeatedFrames = 0;
     std::int32_t configuredLeft = 0, configuredTop = 0;
     bool configurationPending = true, pixelsPending = false;
@@ -94,12 +94,6 @@ struct DesktopVideoWorker {
                               std::optional<PrefetchedCapture> prefetched = std::nullopt);
     bool convertRowSlice(std::size_t yuvSlot, std::uint32_t rowBegin, std::uint32_t rowEnd, VideoPixelFormat format);
     PreparedVideoStep encodeDeferred(DeferredCpuEncode deferred, bool preconverted);
-    std::optional<DesktopVideoUpdate> next(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
-                                           std::uint32_t flowWidth, std::uint32_t flowHeight,
-                                           std::optional<std::pair<std::uint32_t, std::uint32_t>>& geometryChanged,
-                                           bool allowEncode, const wire::DesktopVideoCapabilities& capabilities,
-                                           bool requestedV2, bool requestedContinuous, std::uint64_t revision,
-                                           DesktopVideoStages stages);
 
   private:
     void beginGeneration();

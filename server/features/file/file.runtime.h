@@ -1,5 +1,6 @@
 #pragma once
 #include <channel.h>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <one_shot.h>
@@ -68,7 +69,13 @@ class FileTransferHub {
 
 template <typename Context, typename Connection>
 ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTransferHub& hub, const std::string& deviceId) {
-    const auto first = co_await socket.read();
+    const auto first = co_await [&]() {
+        if constexpr (requires { socket.read(std::chrono::seconds(15)); }) {
+            return socket.read(std::chrono::seconds(15));
+        } else {
+            return socket.read();
+        }
+    }();
     if (!first || !first->binary()) {
         co_return;
     }
@@ -104,7 +111,13 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
 
     try {
         while (!scope.stop_requested()) {
-            auto msg = co_await socket.read();
+            auto msg = co_await [&]() {
+                if constexpr (requires { socket.read(std::chrono::seconds(90)); }) {
+                    return socket.read(std::chrono::seconds(90));
+                } else {
+                    return socket.read();
+                }
+            }();
             if (!msg || !msg->binary()) {
                 break;
             }

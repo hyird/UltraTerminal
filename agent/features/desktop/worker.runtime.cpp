@@ -144,6 +144,15 @@ class DesktopWorker {
         try {
             while (!stopped_) {
                 stage = "control_ipc_write";
+                while (!rejectedResizes_.empty() && !stopped_) {
+                    const auto rejectedId = rejectedResizes_.front();
+                    rejectedResizes_.pop_front();
+                    wire::Envelope rejected;
+                    rejected.set_channel_id("input");
+                    rejected.mutable_desktop_resize_result()->set_request_id(rejectedId);
+                    rejected.mutable_desktop_resize_result()->set_applied(false);
+                    co_await send(std::move(rejected));
+                }
                 if (secureAttention_) {
                     auto request = std::exchange(secureAttention_, std::nullopt);
                     if (request->generation() == inputGeneration_ && !resizing_) {
@@ -367,6 +376,7 @@ class DesktopWorker {
                                 inputFreshnessBlocked_ = true;
                                 resetInputProbe_ = true;
                                 nextProbe_ = std::chrono::steady_clock::now();
+                                video_.wake();
                             }
                             continue;
                         }
@@ -376,6 +386,7 @@ class DesktopWorker {
                         stage = "input_release";
                         input_->releaseAll();
                         secureAttention_ = std::move(*message);
+                        video_.wake();
                         continue;
                     }
                     stage = "input_apply";
@@ -389,6 +400,7 @@ class DesktopWorker {
                     }
                 } else if (message->has_request_refresh()) {
                     refresh_ = true;
+                    video_.wake();
                 } else if (message->has_quality_feedback()) {
                     video_.feedback(message->quality_feedback());
                 } else if (message->has_desktop_video_capabilities()) {
@@ -404,10 +416,20 @@ class DesktopWorker {
                     video_.setOptimizationContract(optimization_.allowedContract());
                     video_.capabilities(capabilities);
                 } else if (message->has_desktop_resize()) {
-                    if (!ready_ || resize_ || resizing_) {
-                        throw std::runtime_error("Desktop resize request queue exceeded");
+                    if (!ready_) {
+                        if (rejectedResizes_.size() < 16) {
+                            rejectedResizes_.push_back(message->desktop_resize().request_id());
+                            video_.wake();
+                        }
+                        continue;
+                    }
+                    if (resize_) {
+                        if (rejectedResizes_.size() < 16) {
+                            rejectedResizes_.push_back(resize_->request_id());
+                        }
                     }
                     resize_ = message->desktop_resize();
+                    video_.wake();
                 } else if (message->has_audio_control()) {
                     if (!serverDesktopAudio_) {
                         throw std::runtime_error("Desktop audio is not negotiated");
@@ -551,6 +573,7 @@ class DesktopWorker {
     DesktopPipelineBuffer pipeline_;
     bool rebindRequested_ = false;
     std::optional<wire::DesktopResize> resize_;
+    std::deque<std::uint64_t> rejectedResizes_;
     bool resizing_ = false;
     std::uint64_t sequence_ = 0;
     std::uint64_t inputGeneration_ = 0;

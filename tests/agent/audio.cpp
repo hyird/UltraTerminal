@@ -55,7 +55,33 @@ void verifyPcmConversion() {
     require(out.size() == 480 * 2, "44.1k->48k output frame count mismatch");
     require(std::abs(out[0] - 0.25f) < 1e-3f && std::abs(out.back() - 0.25f) < 1e-3f, "44.1k->48k amplitude mismatch");
 
-    // 5. Rejects invalid format or misaligned byte buffer.
+    // 5. Streaming AudioResampler preserves phase continuity across packet boundaries without drift.
+    AudioResampler resampler;
+    std::vector<float> continuousOut;
+    constexpr std::size_t kChunks = 20;
+    constexpr std::size_t kFramesPerChunk = 441; // 10ms at 44.1 kHz
+    std::vector<float> full441(kChunks * kFramesPerChunk * 2);
+    for (std::size_t frame = 0; frame < kChunks * kFramesPerChunk; ++frame) {
+        const float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(frame) / 44100.0f);
+        full441[frame * 2] = s;
+        full441[frame * 2 + 1] = -s;
+    }
+    for (std::size_t chunk = 0; chunk < kChunks; ++chunk) {
+        std::vector<std::uint8_t> chunkBytes(kFramesPerChunk * 2 * sizeof(float));
+        std::memcpy(chunkBytes.data(), full441.data() + chunk * kFramesPerChunk * 2, chunkBytes.size());
+        std::vector<float> part;
+        require(resampler.process(chunkBytes, {44100, 2, 32, true}, part), "Streaming 44.1k chunk failed");
+        continuousOut.insert(continuousOut.end(), part.begin(), part.end());
+    }
+    // 200ms at 48 kHz = ~9600 stereo frames (19200 samples); phase continuity keeps max step smooth.
+    require(continuousOut.size() >= 9598 * 2 && continuousOut.size() <= 9600 * 2, "Streaming resampler drifted sample count");
+    float maxDelta = 0.0f;
+    for (std::size_t frame = 1; frame < continuousOut.size() / 2; ++frame) {
+        maxDelta = std::max(maxDelta, std::abs(continuousOut[frame * 2] - continuousOut[(frame - 1) * 2]));
+    }
+    require(maxDelta < 0.04f, "Streaming resampler introduced boundary discontinuity");
+
+    // 6. Rejects invalid format or misaligned byte buffer.
     require(!convertPcmToStereo48kFloat(std::vector<std::uint8_t>(3, 0), {48000, 2, 16, false}, out), "Misaligned buffer accepted");
     require(!convertPcmToStereo48kFloat({}, {0, 2, 32, true}, out), "Zero sample rate accepted");
     require(!convertPcmToStereo48kFloat({}, {48000, 2, 24, false}, out), "Unsupported bit depth accepted");

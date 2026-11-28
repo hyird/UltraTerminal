@@ -53,6 +53,15 @@ wire::DesktopToolErrorCode mapCaptureError(wire::DesktopFault::Code code) noexce
 
 DisplayBounds resolveAttachedDisplayBounds(std::uint32_t displayIndex) {
     (void)requireInputDesktop();
+    const auto previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    struct DpiRestore {
+        DPI_AWARENESS_CONTEXT prev;
+        ~DpiRestore() {
+            if (prev) {
+                SetThreadDpiAwarenessContext(prev);
+            }
+        }
+    } dpiRestore{previousDpi};
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         throw DesktopChanged("Cannot enumerate displays");
@@ -144,17 +153,20 @@ std::wstring utf8ToWide(std::string_view utf8) {
     return out;
 }
 
-void sendUnicodeCodeUnit(wchar_t unit) {
-    INPUT seq[2]{};
-    seq[0].type = INPUT_KEYBOARD;
-    seq[0].ki.wScan = static_cast<WORD>(unit);
-    seq[0].ki.dwFlags = KEYEVENTF_UNICODE;
-    seq[0].ki.dwExtraInfo = kDesktopInputMarker;
-    seq[1].type = INPUT_KEYBOARD;
-    seq[1].ki.wScan = static_cast<WORD>(unit);
-    seq[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-    seq[1].ki.dwExtraInfo = kDesktopInputMarker;
-    if (SendInput(2, seq, sizeof(INPUT)) != 2) {
+void sendUnicodeSequence(const wchar_t* units, std::size_t count) {
+    INPUT seq[4]{};
+    const UINT total = static_cast<UINT>(count * 2);
+    for (std::size_t i = 0; i < count; ++i) {
+        seq[i].type = INPUT_KEYBOARD;
+        seq[i].ki.wScan = static_cast<WORD>(units[i]);
+        seq[i].ki.dwFlags = KEYEVENTF_UNICODE;
+        seq[i].ki.dwExtraInfo = kDesktopInputMarker;
+        seq[count + i].type = INPUT_KEYBOARD;
+        seq[count + i].ki.wScan = static_cast<WORD>(units[i]);
+        seq[count + i].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        seq[count + i].ki.dwExtraInfo = kDesktopInputMarker;
+    }
+    if (SendInput(total, seq, sizeof(INPUT)) != total) {
         throw std::runtime_error("Windows rejected Unicode text input");
     }
 }
@@ -280,11 +292,11 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
             break;
         case wire::DesktopActionRequest::ACTION_MOUSE_DOWN:
             movePointer(input, x, y);
-            sendMouseButton(input, request.button(), true);
+            input.injectButton(request.button(), true);
             break;
         case wire::DesktopActionRequest::ACTION_MOUSE_UP:
             movePointer(input, x, y);
-            sendMouseButton(input, request.button(), false);
+            input.injectButton(request.button(), false);
             break;
         case wire::DesktopActionRequest::ACTION_DRAG: {
             movePointer(input, x, y);
@@ -339,8 +351,12 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
                 } else if (ch == L'\t') {
                     sendKey(input, VK_TAB, true);
                     sendKey(input, VK_TAB, false);
+                } else if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < wide.size() && wide[i + 1] >= 0xDC00 && wide[i + 1] <= 0xDFFF) {
+                    const wchar_t pair[2]{ch, wide[i + 1]};
+                    sendUnicodeSequence(pair, 2);
+                    ++i;
                 } else {
-                    sendUnicodeCodeUnit(ch);
+                    sendUnicodeSequence(&ch, 1);
                 }
             }
             break;

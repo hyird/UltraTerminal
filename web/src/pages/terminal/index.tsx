@@ -70,7 +70,11 @@ export function TerminalPanel({
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(container);
-    fit.fit();
+    try {
+      fit.fit();
+    } catch {
+      // Ignore initial fit when mounted while hidden.
+    }
     terminal.focus();
     terminalRef.current = terminal;
     fitRef.current = fit;

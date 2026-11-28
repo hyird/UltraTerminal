@@ -55,14 +55,14 @@ export function DesktopWorkspace() {
       {entries.map((entry) =>
         entry.kind === "terminal" ? (
           <TerminalPanel
-            key={entry.ticket.id}
+            key={entry.tabKey}
             entry={entry}
             visible={visible && active === entry.ticket.id}
             onClose={() => close(entry.ticket.id)}
           />
         ) : (
           <DesktopPanel
-            key={entry.ticket.id}
+            key={entry.tabKey}
             entry={entry}
             visible={visible && active === entry.ticket.id}
             onClose={() => close(entry.ticket.id)}
@@ -124,20 +124,32 @@ function DesktopPanel({
   const [status, setStatus] = useState("正在建立加密连接…");
   const [ended, setEnded] = useState(false);
   const userId = useAuth().user?.id ?? "";
-  const [preferences, setPreferences] = useState(() =>
-    loadDesktopPreferences(userId, entry.device.id),
-  );
+  const [preferences, setPreferences] = useState(() => {
+    const loaded = loadDesktopPreferences(userId, entry.device.id);
+    if (
+      entry.ticket.writeControl &&
+      (loaded.resolution === "auto" || loaded.resolution === null) &&
+      loaded.scale !== "fit"
+    ) {
+      return { ...loaded, scale: "fit" as const };
+    }
+    return loaded;
+  });
   const { scale } = preferences;
   const initialPreferences = useRef(preferences);
   const latestMuted = useRef(preferences.muted);
   latestMuted.current = preferences.muted;
+  const latestScale = useRef(preferences.scale);
+  latestScale.current = preferences.scale;
   const resolutionRestored = useRef(false);
   const [audioState, setAudioState] =
     useState<DesktopAudioState>("unsupported");
   function updatePreferences(change: Partial<DesktopPreferences>) {
-    const next = { ...preferences, ...change };
-    setPreferences(next);
-    saveDesktopPreferences(userId, entry.device.id, next);
+    setPreferences((prev) => {
+      const next = { ...prev, ...change };
+      saveDesktopPreferences(userId, entry.device.id, next);
+      return next;
+    });
   }
   const [modes, setModes] = useState<{ width: number; height: number }[]>([]);
   const [sample, setSample] = useState<DesktopPerformance | null>(null);
@@ -226,7 +238,10 @@ function DesktopPanel({
         await reconnect.current?.resume(code);
         setCode("");
       } else {
-        const result = await requestApproval(entry.device.id, true);
+        const result = await requestApproval(
+          entry.device.id,
+          entry.ticket.writeControl,
+        );
         setApprovalId(result.id);
         setApprovalExpiresAt(result.expiresAt);
         setStatus("请在你绑定的 Telegram 中确认，通过后自动重连");
@@ -237,13 +252,25 @@ function DesktopPanel({
       setBusy(false);
     }
   }
+  const latestAutoResolution = useRef(autoResolution);
+  latestAutoResolution.current = autoResolution;
+  const latestVisible = useRef(visible);
+  latestVisible.current = visible;
+  const reconnectFailuresRef = useRef(entry.reconnectFailures ?? 0);
+  reconnectFailuresRef.current = entry.reconnectFailures ?? 0;
   useEffect(() => {
     let live = true;
+    const currentTicket = entry.ticket;
+    const deviceId = entry.device.id;
+    setEnded(false);
+    setVerification(null);
+    setApprovalId("");
     setAudioState("unsupported");
+    resolutionRestored.current = false;
     if (!canvas.current || !cursor.current) return;
     try {
       session.current = new DesktopSession(
-        entry.ticket,
+        currentTicket,
         canvas.current,
         cursor.current,
         (message) => {
@@ -256,11 +283,12 @@ function DesktopPanel({
           setSample(null);
           if (!retryable) return;
           reconnect.current = new DesktopReconnect(
-            entry.ticket.id,
-            entry.device.id,
-            hadFrame ? 0 : (entry.reconnectFailures ?? 0),
+            currentTicket.id,
+            deviceId,
+            currentTicket.writeControl,
+            hadFrame ? 0 : reconnectFailuresRef.current,
             (ticket, failures) =>
-              desktopsRef.current.replace(entry.ticket.id, ticket, failures),
+              desktopsRef.current.replace(currentTicket.id, ticket, failures),
             (message) => {
               if (live) setStatus(message);
             },
@@ -278,12 +306,17 @@ function DesktopPanel({
           if (live) setAudioState(nextAudio);
         },
       );
-      session.current.setScaleMode(initialPreferences.current.scale);
+      session.current.setScaleMode(
+        latestAutoResolution.current && currentTicket.writeControl
+          ? "fit"
+          : latestScale.current,
+      );
+      session.current.setVisible(latestVisible.current);
     } catch (error) {
       setStatus(failureText(error));
       setEnded(true);
     }
-    void restartPermission(entry.device.id)
+    void restartPermission(deviceId)
       .then((allowed) => {
         if (live) setCanRestart(allowed);
       })
@@ -293,12 +326,17 @@ function DesktopPanel({
       reconnect.current?.stop();
       session.current?.stop();
       session.current = null;
-      void closeDesktop(entry.ticket.id).catch(() => {});
+      void closeDesktop(currentTicket.id).catch(() => {});
     };
-  }, [entry]);
+  }, [entry.ticket, entry.device.id]);
   useEffect(() => {
     session.current?.setVisible(visible);
-  }, [visible]);
+    if (!visible || ended || !entry.ticket.writeControl) return;
+    const frame = requestAnimationFrame(() => {
+      canvas.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visible, ended, entry.ticket.writeControl]);
   useEffect(() => {
     if (resolutionRestored.current || !sample?.width || !modes.length) return;
     resolutionRestored.current = true;
@@ -421,7 +459,10 @@ function DesktopPanel({
                     const shortcut = desktopShortcuts.find(
                       (item) => item.id === key,
                     );
-                    if (shortcut) session.current?.shortcut(shortcut.id);
+                    if (shortcut) {
+                      session.current?.shortcut(shortcut.id);
+                      requestAnimationFrame(() => canvas.current?.focus());
+                    }
                   }}
                 >
                   {desktopShortcuts.map((item) => (
@@ -589,7 +630,7 @@ function DesktopPanel({
         data-desktop-viewport
         data-scale={scale}
       >
-        <div className="relative m-auto h-full w-full flex-none transition-[width,height] duration-150 ease-out [&>canvas]:block [&>canvas]:h-full [&>canvas]:w-full [&>canvas]:outline-none">
+        <div className="relative m-auto h-full w-full flex-none [&>canvas]:block [&>canvas]:h-full [&>canvas]:w-full [&>canvas]:outline-none">
           <canvas
             ref={canvas}
             tabIndex={entry.ticket.writeControl ? 0 : -1}

@@ -3,7 +3,7 @@
 #include <expected>
 #include <string>
 
-#include "desktop.protocol.h"
+#include "ultraterimal/protocol/desktop.protocol.h"
 
 namespace ultraterimal::protocol {
 enum class DesktopPipeSource { kService,

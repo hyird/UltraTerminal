@@ -23,6 +23,7 @@ class DesktopVideoRuntime {
     // Call between next() operations; display changes run on the capture worker.
     asio::awaitable<bool> resize(std::uint32_t width, std::uint32_t height);
     void stop();       // Owning event loop only.
+    void wake();       // Interrupts idle/background pacing on the owning event loop.
     void invalidate(); // Discard an in-flight old frame and rebuild the source.
     void feedback(const wire::QualityFeedback& feedback);
     void capabilities(const wire::DesktopVideoCapabilities& capabilities);

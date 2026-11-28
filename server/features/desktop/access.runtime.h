@@ -10,6 +10,7 @@ inline ruvia::task<void> revalidateAccess(ruvia::context& context, std::string u
     const auto ended = co_await runtime.sessions.revalidate(context.db(), userId);
     for (const auto& session : ended) {
         closeDesktopSession(runtime, session.id, DesktopCloseReason::kPermissionRevoked);
+        closeTerminalSession(runtime, session.id, TerminalCloseReason::kPermissionRevoked);
         sendDeviceSessionClose(runtime, session.deviceId, session.id, "permission_revoked");
     }
     if (!userId.empty()) {

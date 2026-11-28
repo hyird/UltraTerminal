@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <one_shot.h>
@@ -62,7 +63,13 @@ class DesktopSnapshotHub {
 
 template <typename Context, typename Connection>
 ruvia::task<void> serveDesktopSnapshot(Context&, Connection& socket, DesktopSnapshotHub& hub, const std::string& deviceId) {
-    const auto msg = co_await socket.read();
+    const auto msg = co_await [&]() {
+        if constexpr (requires { socket.read(std::chrono::seconds(20)); }) {
+            return socket.read(std::chrono::seconds(20));
+        } else {
+            return socket.read();
+        }
+    }();
     if (!msg || !msg->binary()) {
         co_return;
     }

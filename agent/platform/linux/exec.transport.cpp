@@ -95,6 +95,21 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     }
 
     const std::string shell = resolveExecShell();
+    std::string fallbackHome;
+    if (request.cwd().empty()) {
+        long pwBufLen = ::sysconf(_SC_GETPW_R_SIZE_MAX);
+        if (pwBufLen <= 0 || pwBufLen > 65536) {
+            pwBufLen = 4096;
+        }
+        std::vector<char> pwBuf(static_cast<std::size_t>(pwBufLen));
+        struct passwd pwd{};
+        struct passwd* resultPw = nullptr;
+        if (::getpwuid_r(::geteuid(), &pwd, pwBuf.data(), pwBuf.size(), &resultPw) == 0 &&
+            resultPw && resultPw->pw_dir && resultPw->pw_dir[0] != '\0') {
+            fallbackHome = resultPw->pw_dir;
+        }
+    }
+
     const pid_t child = ::fork();
     if (child < 0) {
         for (int* fd : {&stdoutPipe[0], &stdoutPipe[1], &stderrPipe[0], &stderrPipe[1]}) {
@@ -128,8 +143,8 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
             if (::chdir(request.cwd().c_str()) != 0) {
                 ::_exit(125);
             }
-        } else if (const auto* pw = ::getpwuid(::geteuid()); pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
-            (void)::chdir(pw->pw_dir);
+        } else if (!fallbackHome.empty()) {
+            (void)::chdir(fallbackHome.c_str());
         }
         char* const argv[] = {const_cast<char*>(shell.c_str()), const_cast<char*>("-c"), const_cast<char*>(request.command().c_str()), nullptr};
         ::execv(shell.c_str(), argv);
@@ -216,19 +231,19 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
         }
     }
 
+    int status = 0;
+    bool reaped = false;
     if (timedOut) {
         (void)::kill(-child, SIGTERM);
-        int status = 0;
-        bool exited = false;
         for (int attempt = 0; attempt < 10; ++attempt) {
             const pid_t w = ::waitpid(child, &status, WNOHANG);
             if (w == child || (w < 0 && errno == ECHILD)) {
-                exited = true;
+                reaped = true;
                 break;
             }
             ::usleep(20000);
         }
-        if (!exited) {
+        if (!reaped) {
             (void)::kill(-child, SIGKILL);
         }
     }
@@ -236,8 +251,11 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     closeFd(stdoutPipe[0]);
     closeFd(stderrPipe[0]);
 
-    int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    while (!reaped) {
+        const pid_t w = ::waitpid(child, &status, 0);
+        if (w == child || (w < 0 && errno != EINTR)) {
+            reaped = true;
+        }
     }
 
     int exitCode = -1;

@@ -1,5 +1,6 @@
 #pragma once
 #include <controller.h>
+#include <security_middleware.h>
 #include <streaming.h>
 #include <task.h>
 
@@ -8,7 +9,7 @@
 namespace ultraterimal::server {
 class FileController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/api/devices/files")
+    RUVIA_CONTROLLER_GROUP("/api/devices/files", ruvia::csrf_middleware)
     RUVIA_ROUTES_BEGIN(FileController)
     RUVIA_GET("/list", list, UserAuthentication);
     RUVIA_GET("/stat", stat, UserAuthentication);

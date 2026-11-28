@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <windows.h>
 
@@ -51,11 +53,14 @@ struct SharedCaptureBudget {
     }
 };
 
-void drainPipe(HANDLE pipe, bool isStderr, SharedCaptureBudget& sink) {
-    std::array<char, 4096> buffer{};
-    DWORD readBytes = 0;
-    while (ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr) && readBytes > 0) {
-        sink.append(isStderr, buffer.data(), static_cast<std::size_t>(readBytes));
+void drainPipe(HANDLE pipe, bool isStderr, SharedCaptureBudget& sink) noexcept {
+    try {
+        std::array<char, 4096> buffer{};
+        DWORD readBytes = 0;
+        while (ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &readBytes, nullptr) && readBytes > 0) {
+            sink.append(isStderr, buffer.data(), static_cast<std::size_t>(readBytes));
+        }
+    } catch (...) {
     }
 }
 } // namespace
@@ -125,6 +130,12 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     (void)SetHandleInformation(errRead.get(), HANDLE_FLAG_INHERIT, 0);
 
     UniqueHandle nullIn(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritAttr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!nullIn) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
+        result.set_exit_code(-1);
+        return result;
+    }
 
     UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
     if (!job) {
@@ -153,17 +164,47 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     const std::wstring cmdExe = std::wstring(sysDir.data(), sysLen) + L"\\cmd.exe";
     std::wstring commandLine = L"\"" + cmdExe + L"\" /d /s /c \"" + wideCommand + L"\"";
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = nullIn.get();
-    startup.hStdOutput = outWrite.get();
-    startup.hStdError = errWrite.get();
+    SIZE_T attrSize = 0;
+    (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    if (attrSize == 0) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
+        result.set_exit_code(-1);
+        return result;
+    }
+    std::vector<std::byte> attrStorage(attrSize);
+    auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrStorage.data());
+    if (!InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize)) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
+        result.set_exit_code(-1);
+        return result;
+    }
+    struct AttrListGuard {
+        LPPROC_THREAD_ATTRIBUTE_LIST list;
+        ~AttrListGuard() { DeleteProcThreadAttributeList(list); }
+    } attrGuard{attrList};
+
+    std::array<HANDLE, 3> inheritHandles{nullIn.get(), outWrite.get(), errWrite.get()};
+    if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritHandles.data(), inheritHandles.size() * sizeof(HANDLE), nullptr, nullptr)) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
+        result.set_exit_code(-1);
+        return result;
+    }
+
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = nullIn.get();
+    startup.StartupInfo.hStdOutput = outWrite.get();
+    startup.StartupInfo.hStdError = errWrite.get();
+    startup.lpAttributeList = attrList;
 
     PROCESS_INFORMATION procInfo{};
     if (!CreateProcessW(cmdExe.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
-                        wideCwd.empty() ? nullptr : wideCwd.c_str(), &startup, &procInfo)) {
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+                        wideCwd.empty() ? nullptr : wideCwd.c_str(), &startup.StartupInfo, &procInfo)) {
         result.set_success(false);
         result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
         result.set_exit_code(-1);
@@ -194,24 +235,44 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
 
     std::jthread outReader(drainPipe, outRead.get(), false, std::ref(sink));
     std::jthread errReader(drainPipe, errRead.get(), true, std::ref(sink));
+    struct EnsureJobStoppedBeforeJoin {
+        HANDLE jobHandle;
+        ~EnsureJobStoppedBeforeJoin() {
+            if (jobHandle) {
+                (void)TerminateJobObject(jobHandle, 1);
+            }
+        }
+    } stopBeforeJoin{job.get()};
 
     const std::uint32_t timeoutMs = request.timeout_ms()
                                         ? std::clamp(request.timeout_ms(), protocol::kMinimumExecTimeoutMs, protocol::kMaximumExecTimeoutMs)
                                         : protocol::kDefaultExecTimeoutMs;
     const DWORD waitStatus = WaitForSingleObject(childProcess.get(), timeoutMs);
     bool timedOut = false;
+    bool waitFailed = false;
     if (waitStatus == WAIT_TIMEOUT) {
         timedOut = true;
+        (void)TerminateJobObject(job.get(), 1);
+        (void)WaitForSingleObject(childProcess.get(), 5000);
+    } else if (waitStatus != WAIT_OBJECT_0) {
+        waitFailed = true;
         (void)TerminateJobObject(job.get(), 1);
         (void)WaitForSingleObject(childProcess.get(), 5000);
     }
 
     DWORD exitCode = 1;
     (void)GetExitCodeProcess(childProcess.get(), &exitCode);
+    stopBeforeJoin.jobHandle = nullptr;
     job.reset();
     outReader.join();
     errReader.join();
 
+    if (waitFailed) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
+        result.set_exit_code(-1);
+        return result;
+    }
     result.set_success(!timedOut);
     result.set_error(timedOut ? wire::EXEC_ERROR_TIMEOUT : wire::EXEC_ERROR_NONE);
     result.set_exit_code(timedOut ? -1 : static_cast<std::int32_t>(exitCode));

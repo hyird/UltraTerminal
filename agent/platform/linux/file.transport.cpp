@@ -576,6 +576,9 @@ struct FileDownloadStream::State {
                 continue;
             }
             child.archiveName = dirTask.archiveName.empty() ? std::string(nameView) : (dirTask.archiveName + "/" + std::string(nameView));
+            if (child.archiveName.size() > 65530) {
+                return wire::FILE_ERROR_LIMIT_EXCEEDED;
+            }
             child.directory = S_ISDIR(st.st_mode);
             child.depth = dirTask.depth + 1;
             child.modified = st.st_mtime;
@@ -788,13 +791,23 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
         return std::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
     }
 
-    const int raw = ::open(normalized.c_str(), O_RDONLY | O_CLOEXEC);
+    const int raw = ::open(normalized.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (raw < 0) {
         return std::unexpected(mapErrno(errno));
     }
+    struct stat openedStat{};
+    if (::fstat(raw, &openedStat) != 0 || !S_ISREG(openedStat.st_mode)) {
+        const int err = errno;
+        ::close(raw);
+        return std::unexpected(S_ISREG(openedStat.st_mode) ? mapErrno(err) : wire::FILE_ERROR_PERMISSION_DENIED);
+    }
+    const int flags = ::fcntl(raw, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)::fcntl(raw, F_SETFL, flags & ~O_NONBLOCK);
+    }
     state->singleFile.reset(raw);
     state->filename = std::move(leaf);
-    state->declaredSize = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+    state->declaredSize = openedStat.st_size > 0 ? static_cast<std::uint64_t>(openedStat.st_size) : 0;
     state->archiveZip = false;
     return std::unique_ptr<FileDownloadStream>(new FileDownloadStream(std::move(state)));
 }
@@ -839,6 +852,9 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
     if (state_->pendingOffset == state_->pending.size()) {
         state_->pending.clear();
         state_->pendingOffset = 0;
+    } else if (state_->pendingOffset >= protocol::kFileTransferChunkBytes && state_->pendingOffset >= state_->pending.size() / 2) {
+        state_->pending.erase(0, state_->pendingOffset);
+        state_->pendingOffset = 0;
     }
     state_->bytesProduced += take;
     return chunk;
@@ -876,6 +892,7 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
     if (normalized == "/") {
         return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
     }
+    mode_t createMode = 0644;
     struct stat targetStat{};
     if (::lstat(normalized.c_str(), &targetStat) == 0) {
         if (S_ISDIR(targetStat.st_mode)) {
@@ -883,6 +900,9 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
         }
         if (!overwrite) {
             return std::unexpected(wire::FILE_ERROR_ALREADY_EXISTS);
+        }
+        if (S_ISREG(targetStat.st_mode)) {
+            createMode = targetStat.st_mode & 0777;
         }
     } else if (errno != ENOENT) {
         return std::unexpected(mapErrno(errno));
@@ -899,7 +919,7 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
 
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
     const std::string tempPath = normalized + "." + std::to_string(::getpid()) + "." + std::to_string(nonce) + ".utpart";
-    const int raw = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    const int raw = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, createMode);
     if (raw < 0) {
         return std::unexpected(mapErrno(errno));
     }
@@ -939,7 +959,11 @@ wire::FileErrorCode FileUploadSink::commit() {
     if (!state_->file) {
         return wire::FILE_ERROR_IO_FAILED;
     }
-    if (::fsync(state_->file.get()) != 0) {
+    int syncRc = -1;
+    do {
+        syncRc = ::fsync(state_->file.get());
+    } while (syncRc < 0 && errno == EINTR);
+    if (syncRc != 0) {
         return mapErrno(errno);
     }
     state_->file.reset();

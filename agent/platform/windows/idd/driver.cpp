@@ -19,6 +19,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -52,20 +54,32 @@ constexpr DisplayModeSpec kModes[] = {
 std::mutex gCustomModeMutex;
 DisplayModeSpec gCustomMode{0, 0, 60};
 
-std::vector<DisplayModeSpec> collectActiveModes() {
-    std::vector<DisplayModeSpec> result;
+struct ActiveModeList {
+    std::array<DisplayModeSpec, std::size(kModes) + 1> items{};
+    std::size_t count = 0;
+
+    std::size_t size() const noexcept { return count; }
+    const DisplayModeSpec& operator[](std::size_t index) const noexcept { return items[index]; }
+};
+
+ActiveModeList collectActiveModes() {
+    ActiveModeList result{};
     {
         std::lock_guard lock(gCustomModeMutex);
         if (isValidCustomMode(gCustomMode.width, gCustomMode.height)) {
-            result.push_back(gCustomMode);
+            result.items[result.count++] = gCustomMode;
         }
     }
     for (const auto& m : kModes) {
-        const bool exists = std::any_of(result.begin(), result.end(), [&](const DisplayModeSpec& cur) {
-            return cur.width == m.width && cur.height == m.height;
-        });
+        bool exists = false;
+        for (std::size_t i = 0; i < result.count; ++i) {
+            if (result.items[i].width == m.width && result.items[i].height == m.height) {
+                exists = true;
+                break;
+            }
+        }
         if (!exists) {
-            result.push_back(m);
+            result.items[result.count++] = m;
         }
     }
     return result;
@@ -260,7 +274,24 @@ class SwapChainProcessor {
     SwapChainProcessor(IDDCX_MONITOR monitor, IDDCX_SWAPCHAIN swapChain, HANDLE availableEvent, LUID adapterLuid)
         : monitor_(monitor), swapChain_(swapChain), availableEvent_(availableEvent), adapterLuid_(adapterLuid) {
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        thread_ = std::thread([this] { run(); });
+        if (!stopEvent_) {
+            if (swapChain_) {
+                WdfObjectDelete(swapChain_);
+                swapChain_ = nullptr;
+            }
+            throw std::bad_alloc();
+        }
+        try {
+            thread_ = std::thread([this] { run(); });
+        } catch (...) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+            if (swapChain_) {
+                WdfObjectDelete(swapChain_);
+                swapChain_ = nullptr;
+            }
+            throw;
+        }
     }
     ~SwapChainProcessor() {
         if (stopEvent_) {
@@ -278,10 +309,9 @@ class SwapChainProcessor {
 
   private:
     DirtyBand queryDirtyBand(UINT dirtyCount, UINT width, UINT height) noexcept {
-        if (dirtyCount == 0 || dirtyCount > 64u) {
+        if (dirtyCount == 0 || dirtyCount > rectScratch_.size()) {
             return {0u, height, static_cast<std::uint64_t>(width) * height, true};
         }
-        rectScratch_.resize(dirtyCount);
         IDARG_IN_GETDIRTYRECTS in{};
         in.DirtyRectInCount = dirtyCount;
         in.pDirtyRects = rectScratch_.data();
@@ -290,11 +320,10 @@ class SwapChainProcessor {
             return {0u, height, static_cast<std::uint64_t>(width) * height, true};
         }
         const auto count = std::min<UINT>(out.DirtyRectOutCount, dirtyCount);
-        dirtyScratch_.resize(count);
         for (UINT i = 0; i < count; ++i) {
             dirtyScratch_[i] = {rectScratch_[i].left, rectScratch_[i].top, rectScratch_[i].right, rectScratch_[i].bottom};
         }
-        return computeDirtyBand(width, height, dirtyScratch_);
+        return computeDirtyBand(width, height, std::span<const DirtyRect>(dirtyScratch_.data(), count));
     }
 
     void run() noexcept {
@@ -365,7 +394,11 @@ class SwapChainProcessor {
             if (totalBytes > kMaxFrameBytes || pitch < rowBytes) {
                 return;
             }
-            cachedFrame.resize(totalBytes);
+            try {
+                cachedFrame.resize(totalBytes);
+            } catch (...) {
+                return;
+            }
             if (pitch == rowBytes) {
                 std::memcpy(cachedFrame.data(), src, totalBytes);
             } else {
@@ -486,14 +519,15 @@ class SwapChainProcessor {
     HANDLE availableEvent_ = nullptr;
     HANDLE stopEvent_ = nullptr;
     LUID adapterLuid_{};
-    std::vector<RECT> rectScratch_;
-    std::vector<DirtyRect> dirtyScratch_;
+    std::array<RECT, 64> rectScratch_{};
+    std::array<DirtyRect, 64> dirtyScratch_{};
     std::thread thread_;
 };
 
 struct DeviceContext {
     WDFDEVICE device = nullptr;
     IDDCX_ADAPTER adapter = nullptr;
+    std::mutex monitorMutex;
     IDDCX_MONITOR monitor = nullptr;
     std::atomic<bool> stopModeWatcher{false};
     std::thread modeWatcher;
@@ -528,50 +562,62 @@ NTSTATUS EvtMonitorUnassignSwapChain(IDDCX_MONITOR monitor) noexcept {
 }
 
 NTSTATUS EvtMonitorGetDefaultDescriptionModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* inArgs, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* outArgs) noexcept {
-    const auto modes = collectActiveModes();
-    outArgs->DefaultMonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
-    outArgs->PreferredMonitorModeIdx = 0;
-    if (inArgs->DefaultMonitorModeBufferInputCount == 0) {
+    try {
+        const auto modes = collectActiveModes();
+        outArgs->DefaultMonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
+        outArgs->PreferredMonitorModeIdx = 0;
+        if (inArgs->DefaultMonitorModeBufferInputCount == 0) {
+            return STATUS_SUCCESS;
+        }
+        if (inArgs->DefaultMonitorModeBufferInputCount < modes.size()) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            inArgs->pDefaultMonitorModes[i] = createMonitorMode(modes[i].width, modes[i].height, modes[i].vSync);
+        }
         return STATUS_SUCCESS;
+    } catch (...) {
+        return STATUS_UNSUCCESSFUL;
     }
-    if (inArgs->DefaultMonitorModeBufferInputCount < modes.size()) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    for (std::size_t i = 0; i < modes.size(); ++i) {
-        inArgs->pDefaultMonitorModes[i] = createMonitorMode(modes[i].width, modes[i].height, modes[i].vSync);
-    }
-    return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtMonitorQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* inArgs, IDARG_OUT_QUERYTARGETMODES* outArgs) noexcept {
-    const auto modes = collectActiveModes();
-    outArgs->TargetModeBufferOutputCount = static_cast<UINT>(modes.size());
-    if (inArgs->TargetModeBufferInputCount == 0) {
+    try {
+        const auto modes = collectActiveModes();
+        outArgs->TargetModeBufferOutputCount = static_cast<UINT>(modes.size());
+        if (inArgs->TargetModeBufferInputCount == 0) {
+            return STATUS_SUCCESS;
+        }
+        if (inArgs->TargetModeBufferInputCount < modes.size()) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            inArgs->pTargetModes[i] = createTargetMode(modes[i].width, modes[i].height, modes[i].vSync);
+        }
         return STATUS_SUCCESS;
+    } catch (...) {
+        return STATUS_UNSUCCESSFUL;
     }
-    if (inArgs->TargetModeBufferInputCount < modes.size()) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    for (std::size_t i = 0; i < modes.size(); ++i) {
-        inArgs->pTargetModes[i] = createTargetMode(modes[i].width, modes[i].height, modes[i].vSync);
-    }
-    return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* inArgs, IDARG_OUT_PARSEMONITORDESCRIPTION* outArgs) noexcept {
-    const auto modes = collectActiveModes();
-    outArgs->MonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
-    outArgs->PreferredMonitorModeIdx = 0;
-    if (inArgs->MonitorModeBufferInputCount == 0) {
+    try {
+        const auto modes = collectActiveModes();
+        outArgs->MonitorModeBufferOutputCount = static_cast<UINT>(modes.size());
+        outArgs->PreferredMonitorModeIdx = 0;
+        if (inArgs->MonitorModeBufferInputCount == 0) {
+            return STATUS_SUCCESS;
+        }
+        if (inArgs->MonitorModeBufferInputCount < modes.size()) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            inArgs->pMonitorModes[i] = createMonitorMode(modes[i].width, modes[i].height, modes[i].vSync);
+        }
         return STATUS_SUCCESS;
+    } catch (...) {
+        return STATUS_UNSUCCESSFUL;
     }
-    if (inArgs->MonitorModeBufferInputCount < modes.size()) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    for (std::size_t i = 0; i < modes.size(); ++i) {
-        inArgs->pMonitorModes[i] = createMonitorMode(modes[i].width, modes[i].height, modes[i].vSync);
-    }
-    return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES*) noexcept {
@@ -611,7 +657,12 @@ NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
     new (monCtx) MonitorContext();
 
     IDARG_OUT_MONITORARRIVAL arrivalOut{};
-    return IddCxMonitorArrival(devCtx->monitor, &arrivalOut);
+    status = IddCxMonitorArrival(devCtx->monitor, &arrivalOut);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(devCtx->monitor);
+        devCtx->monitor = nullptr;
+    }
+    return status;
 }
 
 void runModeWatcher(DeviceContext* devCtx) noexcept {
@@ -622,15 +673,19 @@ void runModeWatcher(DeviceContext* devCtx) noexcept {
         std::uint32_t reqSeq = 0;
         if (watcher.pollCustomModeRequest(reqW, reqH, reqSeq)) {
             if (isValidCustomMode(reqW, reqH) && devCtx->adapter) {
-                {
-                    std::lock_guard lock(gCustomModeMutex);
-                    gCustomMode = {reqW, reqH, 60};
+                try {
+                    {
+                        std::lock_guard lock(gCustomModeMutex);
+                        gCustomMode = {reqW, reqH, 60};
+                    }
+                    std::lock_guard monitorLock(devCtx->monitorMutex);
+                    if (devCtx->monitor) {
+                        (void)IddCxMonitorDeparture(devCtx->monitor);
+                        devCtx->monitor = nullptr;
+                    }
+                    (void)createAndArriveMonitor(devCtx);
+                } catch (...) {
                 }
-                if (devCtx->monitor) {
-                    (void)IddCxMonitorDeparture(devCtx->monitor);
-                    devCtx->monitor = nullptr;
-                }
-                (void)createAndArriveMonitor(devCtx);
             }
             watcher.acknowledgeCustomMode(reqSeq);
         }
@@ -652,7 +707,13 @@ NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_IN
         return STATUS_SUCCESS;
     }
     auto* devCtx = getAdapterContext(adapter)->deviceCtx;
-    NTSTATUS status = createAndArriveMonitor(devCtx);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    try {
+        std::lock_guard monitorLock(devCtx->monitorMutex);
+        status = createAndArriveMonitor(devCtx);
+    } catch (...) {
+        return STATUS_UNSUCCESSFUL;
+    }
     if (NT_SUCCESS(status) && !devCtx->modeWatcher.joinable()) {
         try {
             devCtx->stopModeWatcher.store(false, std::memory_order_release);

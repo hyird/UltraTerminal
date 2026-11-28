@@ -67,6 +67,7 @@ struct DeviceOnlineState {
     bool windowsLoginAvailable = false;
     bool execCommandAvailable = false;
     bool desktopAutomationAvailable = false;
+    bool fileTransferAvailable = false;
 };
 struct DeviceSessionCapabilities {
     bool ready = false;
@@ -149,6 +150,39 @@ ruvia::task<std::optional<T>> callOnWebWorker(const ruvia::worker_ref& caller, S
         std::rethrow_exception(outcome.failure);
     }
     if (outcome.aborted) {
+        co_return std::nullopt;
+    }
+    co_return std::move(*outcome.value);
+}
+
+template <typename T, typename Fn>
+ruvia::task<std::optional<T>> callAsyncOnWebWorker(const ruvia::worker_ref& caller, ServerRuntime& local, const ruvia::web_worker_ref& target, Fn&& fn) {
+    if (!target.valid() || target.is_current()) {
+        co_return co_await fn(local);
+    }
+    auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<std::optional<T>>>(caller);
+    const auto posted = target.post([guard = WorkerRpcGuard<std::optional<T>>(std::move(completion)), call = std::forward<Fn>(fn)](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+        WorkerRpcOutcome<std::optional<T>> out;
+        try {
+            out.value.emplace(co_await call(ctx.worker_state<ServerRuntime>()));
+        } catch (...) {
+            out.failure = std::current_exception();
+        }
+        guard.answer(std::move(out));
+        co_return;
+    });
+    if (!posted.accepted()) {
+        co_return std::nullopt;
+    }
+    auto waited = co_await receiver.wait();
+    if (!waited.has_value()) {
+        co_return std::nullopt;
+    }
+    auto outcome = std::move(waited).take_value();
+    if (outcome.failure) {
+        std::rethrow_exception(outcome.failure);
+    }
+    if (outcome.aborted || !outcome.value) {
         co_return std::nullopt;
     }
     co_return std::move(*outcome.value);

@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <memory>
 #include <string>
 #include <task.h>
@@ -9,7 +10,13 @@
 namespace ultraterimal::server {
 template <typename Context, typename Connection>
 ruvia::task<void> serveAgentUpdate(Context& context, Connection& socket) {
-    const auto first = co_await socket.read();
+    const auto first = co_await [&]() {
+        if constexpr (requires { socket.read(std::chrono::seconds(15)); }) {
+            return socket.read(std::chrono::seconds(15));
+        } else {
+            return socket.read();
+        }
+    }();
     wire::AgentUpdate requested;
     if (!first || first->payload().size() > 1024 || !requested.ParseFromArray(first->payload().data(), static_cast<int>(first->payload().size())) || !protocol::validUpdate(requested)) {
         co_return;
@@ -39,6 +46,10 @@ ruvia::task<void> serveAgentUpdate(Context& context, Connection& socket) {
         co_await socket.binary(chunk.SerializeAsString());
     }
     // Client verifies the complete package before acknowledging; keep the last write alive.
-    (void)co_await socket.read();
+    if constexpr (requires { socket.read(std::chrono::seconds(30)); }) {
+        (void)co_await socket.read(std::chrono::seconds(30));
+    } else {
+        (void)co_await socket.read();
+    }
 }
 } // namespace ultraterimal::server

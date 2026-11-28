@@ -97,6 +97,7 @@ class LoginCredential final : public ICredentialProviderCredential2 {
     ULONG STDMETHODCALLTYPE Release() override {
         const auto remaining = --references_;
         if (!remaining) {
+            WindowsLoginModuleReference keepModuleLoaded;
             delete this;
         }
         return remaining;

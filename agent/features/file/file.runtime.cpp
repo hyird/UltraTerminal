@@ -125,8 +125,26 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
             ready.mutable_meta()->set_filename(sink->filename());
             co_await transport->send(serializeFrame(ready));
 
+            asio::steady_timer idleDeadline(loop.executor());
+            auto idleAlive = std::make_shared<bool>(true);
+            struct IdleGuard {
+                asio::steady_timer& timer;
+                std::shared_ptr<bool> alive;
+                ~IdleGuard() {
+                    *alive = false;
+                    timer.cancel();
+                }
+            } idleGuard{idleDeadline, idleAlive};
+
             while (true) {
+                idleDeadline.expires_after(std::chrono::seconds(60));
+                idleDeadline.async_wait([transport, idleAlive](std::error_code error) {
+                    if (!error && *idleAlive) {
+                        transport->cancel();
+                    }
+                });
                 const auto raw = co_await transport->receive();
+                idleDeadline.cancel();
                 const auto parsed = protocol::decodeFileTransferFrame(raw);
                 if (!parsed) {
                     wire::FileTransferFrame fail;

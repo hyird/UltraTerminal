@@ -106,11 +106,27 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     asio::steady_timer authDeadline, readDeadline, writeDeadline;
     std::shared_ptr<NativeChannel> channel;
     std::shared_ptr<std::atomic<std::size_t>> budget;
+    std::shared_ptr<std::atomic<std::size_t>> handshaking;
     std::size_t maximum = protocol::kMaximumNativeHandshakeBytes;
+    bool handshakeAccounted = true;
     bool stopped = false;
 
-    NativePeer(ruvia::event_loop owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget)
-        : loop(owner), stream(std::move(transport)), authDeadline(owner.executor()), readDeadline(owner.executor()), writeDeadline(owner.executor()), channel(std::make_shared<NativeChannel>(owner.worker())), budget(std::move(receiveBudget)) {}
+    NativePeer(ruvia::event_loop owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget, std::shared_ptr<std::atomic<std::size_t>> handshakeCounter)
+        : loop(owner),
+          stream(std::move(transport)),
+          authDeadline(owner.executor()),
+          readDeadline(owner.executor()),
+          writeDeadline(owner.executor()),
+          channel(std::make_shared<NativeChannel>(owner.worker())),
+          budget(std::move(receiveBudget)),
+          handshaking(std::move(handshakeCounter)) {}
+    ~NativePeer() { releaseHandshakeSlot(); }
+    void releaseHandshakeSlot() noexcept {
+        if (handshakeAccounted && handshaking) {
+            handshakeAccounted = false;
+            handshaking->fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
     void bind() {
         channel->abortNetwork = [weak = weak_from_this(), owner = loop] {
             (void)owner.worker().post([weak] {
@@ -119,17 +135,6 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                     self->stop();
                 }
             });
-        };
-        channel->authorizeNetwork = [weak = weak_from_this(), owner = loop](std::size_t limit) {
-            const auto posted = owner.worker().post([weak, limit] {
-                if (const auto self = weak.lock()) {
-                    self->maximum = limit;
-                    self->authDeadline.cancel();
-                }
-            });
-            if (!posted.accepted()) {
-                throw std::runtime_error("Native authorization cancelled");
-            }
         };
     }
     void stop() {
@@ -294,6 +299,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                             : purpose == wire::NativeConnect::DESKTOP_SNAPSHOT ? protocol::kMaximumSnapshotBytes + 4096
                                                                                : protocol::kMaximumMessageBytes;
             self->authDeadline.cancel();
+            self->releaseHandshakeSlot();
             auto device = *outcome.device;
             const auto targetWorker = purpose == wire::NativeConnect::CONTROL ? ruvia::app().worker_for(device.id) : workers[peerId % workers.size()];
             auto posted = targetWorker.post([channel = self->channel, device = std::move(device), purpose](ruvia::web_worker_context& context) {
@@ -315,6 +321,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                 self->channel->recordCloseCause(handshaken ? NativeCloseCause::kRuntimeFailed : NativeCloseCause::kHandshakeFailed);
             }
         }
+        self->releaseHandshakeSlot();
         self->stop();
         co_await self->stream->close();
     }
@@ -327,6 +334,7 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
     asio::ip::tcp::acceptor acceptor{acceptLoop.executor()};
     std::unique_ptr<QuicListener> quic;
     std::shared_ptr<std::atomic<std::size_t>> budget = std::make_shared<std::atomic<std::size_t>>(0);
+    std::shared_ptr<std::atomic<std::size_t>> handshaking = std::make_shared<std::atomic<std::size_t>>(0);
     std::map<std::uint64_t, std::shared_ptr<NativePeer>> peers;
     ruvia::event_loop_stop_registration stopping;
     std::string alpn;
@@ -370,12 +378,13 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         }
     }
     void adopt(std::unique_ptr<NativeStream> stream, ruvia::event_loop targetLoop) {
-        if (draining || peers.size() >= 128) {
+        if (draining || peers.size() >= 1024 || handshaking->load(std::memory_order_relaxed) >= 64) {
             stream->cancel();
             return;
         }
+        handshaking->fetch_add(1, std::memory_order_relaxed);
         const auto id = ++sequence;
-        auto peer = std::make_shared<NativePeer>(targetLoop, std::move(stream), budget);
+        auto peer = std::make_shared<NativePeer>(targetLoop, std::move(stream), budget, handshaking);
         peers.emplace(id, peer);
         asio::co_spawn(targetLoop.executor(), NativePeer::run(peer, id), [self = shared_from_this(), owner = acceptLoop, id](std::exception_ptr) {
             if (owner.worker().is_current()) {

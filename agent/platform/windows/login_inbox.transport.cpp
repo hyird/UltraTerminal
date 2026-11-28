@@ -157,6 +157,17 @@ struct WindowsLoginInbox::State {
             }
         } else if (phase == Phase::kDelivery) {
             wire::WindowsLoginDelivery delivery;
+            bool returned = false;
+            struct EraseOnError {
+                wire::WindowsLoginDelivery& value;
+                bool& ok;
+                ~EraseOnError() {
+                    if (!ok) {
+                        auto* bytes = value.mutable_protected_logon();
+                        SecureZeroMemory(bytes->data(), bytes->size());
+                    }
+                }
+            } eraseOnError{delivery, returned};
             const bool parsed = count && delivery.ParseFromArray(input.data(), static_cast<int>(count));
             SecureZeroMemory(input.data(), input.size());
             if (!parsed || WaitForSingleObject(peer.get(), 0) != WAIT_TIMEOUT) {
@@ -166,6 +177,7 @@ struct WindowsLoginInbox::State {
             if (FAILED(result)) {
                 return std::unexpected(result);
             }
+            returned = true;
             return std::optional<wire::WindowsLoginDelivery>(std::move(delivery));
         } else {
             // No second submission or additional command is valid on this lease.

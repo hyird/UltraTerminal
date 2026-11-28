@@ -188,6 +188,7 @@ HRESULT STDMETHODCALLTYPE WindowsLoginProvider::SetUserArray(ICredentialProvider
 ULONG STDMETHODCALLTYPE WindowsLoginProvider::Release() {
     const auto remaining = --references_;
     if (!remaining) {
+        WindowsLoginModuleReference keepModuleLoaded;
         delete this;
     }
     return remaining;

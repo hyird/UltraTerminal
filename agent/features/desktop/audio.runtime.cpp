@@ -67,22 +67,29 @@ struct DesktopAudioRuntime::State {
     ruvia::event_loop loop;
     std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> wake;
     HANDLE stopEvent = nullptr;
+    HANDLE controlEvent = nullptr;
     std::mutex mutex;
     std::optional<wire::AudioConfig> pendingConfig;
     std::deque<wire::AudioFrame> frames;
     std::atomic_bool stopThread{false};
-    bool enabled = false;
+    std::atomic_bool captureEnabled{false};
     bool stopped = false;
+    bool threadStarted = false;
     std::thread thread;
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
     std::uint64_t lastTimestampUs = 0;
 
     explicit State(ruvia::event_loop owner)
         : loop(std::move(owner)), wake(ruvia::make_channel<bool>(loop.worker(), {.capacity_ = 1})),
-          stopEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+          stopEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          controlEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
 
     ~State() {
         stopAll();
+        if (controlEvent) {
+            CloseHandle(controlEvent);
+            controlEvent = nullptr;
+        }
         if (stopEvent) {
             CloseHandle(stopEvent);
             stopEvent = nullptr;
@@ -96,7 +103,7 @@ struct DesktopAudioRuntime::State {
     void publishConfig(bool available) {
         {
             std::lock_guard lock(mutex);
-            if (stopped) {
+            if (stopped || !captureEnabled.load(std::memory_order_acquire)) {
                 return;
             }
             pendingConfig = makeAudioConfig(available);
@@ -107,7 +114,7 @@ struct DesktopAudioRuntime::State {
     void publishFrame(wire::AudioFrame frame) {
         {
             std::lock_guard lock(mutex);
-            if (stopped) {
+            if (stopped || !captureEnabled.load(std::memory_order_acquire)) {
                 return;
             }
             while (frames.size() >= kMaxBufferedAudioFrames) {
@@ -118,10 +125,12 @@ struct DesktopAudioRuntime::State {
         signalWake();
     }
 
-    std::uint64_t nextTimestamp() noexcept {
+    std::uint64_t nextTimestamp(bool resetToWallClock) noexcept {
         const auto nowUs = static_cast<std::uint64_t>(
             std::max<std::int64_t>(1, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - epoch).count()));
-        const std::uint64_t ts = std::max(nowUs, lastTimestampUs + 1);
+        const std::uint64_t ts = resetToWallClock
+                                     ? std::max(nowUs, lastTimestampUs + 1)
+                                     : std::max(lastTimestampUs + kAudioFrameDurationMicroseconds, lastTimestampUs + 1);
         lastTimestampUs = ts;
         return ts;
     }
@@ -131,12 +140,16 @@ struct DesktopAudioRuntime::State {
             Sleep(timeoutMs);
             return;
         }
-        if (deviceChangeHandle) {
-            HANDLE handles[2]{stopEvent, static_cast<HANDLE>(deviceChangeHandle)};
-            (void)WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
-        } else {
-            (void)WaitForSingleObject(stopEvent, timeoutMs);
+        HANDLE handles[3]{};
+        DWORD count = 0;
+        handles[count++] = stopEvent;
+        if (controlEvent) {
+            handles[count++] = controlEvent;
         }
+        if (deviceChangeHandle) {
+            handles[count++] = static_cast<HANDLE>(deviceChangeHandle);
+        }
+        (void)WaitForMultipleObjects(count, handles, FALSE, timeoutMs);
     }
 
     void runCapture() noexcept {
@@ -150,12 +163,28 @@ struct DesktopAudioRuntime::State {
             DWORD backoffMs = 500;
             bool inSilence = true;
             unsigned trailingSilent = 0;
+            auto lastPacketAt = std::chrono::steady_clock::now();
 
             while (!stopThread.load(std::memory_order_acquire)) {
+                if (!captureEnabled.load(std::memory_order_acquire)) {
+                    if (capture.isOpen()) {
+                        capture.closeEndpoint();
+                    }
+                    pcm.clear();
+                    encoder.reset();
+                    lastAvailable.reset();
+                    inSilence = true;
+                    trailingSilent = 0;
+                    backoffMs = 500;
+                    waitInterruptible(nullptr, INFINITE);
+                    continue;
+                }
+
                 if (!capture.isOpen()) {
                     capture.resetDeviceChangeEvent();
                     if (capture.openDefaultEndpoint()) {
                         backoffMs = 500;
+                        lastPacketAt = std::chrono::steady_clock::now();
                         if (lastAvailable != true) {
                             lastAvailable = true;
                             publishConfig(true);
@@ -188,6 +217,7 @@ struct DesktopAudioRuntime::State {
                     continue;
                 }
 
+                const std::size_t beforeSamples = pcm.size();
                 if (!capture.readAvailable(pcm)) {
                     capture.closeEndpoint();
                     pcm.clear();
@@ -202,6 +232,18 @@ struct DesktopAudioRuntime::State {
                     continue;
                 }
 
+                const auto now = std::chrono::steady_clock::now();
+                if (pcm.size() > beforeSamples) {
+                    lastPacketAt = now;
+                } else if (!inSilence && now - lastPacketAt >= std::chrono::milliseconds(20)) {
+                    // WASAPI loopback stops advancing packets when all render streams pause;
+                    // synthesize zero samples to flush residual tail and trailing silent frames.
+                    constexpr std::size_t kChunkFloats = kAudioFrameSamples * kAudioChannels;
+                    const std::size_t needed = pcm.size() < kChunkFloats ? (kChunkFloats - pcm.size()) : kChunkFloats;
+                    pcm.insert(pcm.end(), needed, 0.0f);
+                    lastPacketAt = now;
+                }
+
                 if (pcm.size() > kMaxBufferedPcmFloats) {
                     const std::size_t excess = pcm.size() - kMaxBufferedPcmFloats;
                     const std::size_t alignedExcess = (excess / kAudioChannels) * kAudioChannels;
@@ -210,14 +252,18 @@ struct DesktopAudioRuntime::State {
 
                 constexpr std::size_t kChunkFloats = kAudioFrameSamples * kAudioChannels;
                 std::size_t offset = 0;
-                while (pcm.size() - offset >= kChunkFloats && !stopThread.load(std::memory_order_acquire)) {
+                while (pcm.size() - offset >= kChunkFloats &&
+                       !stopThread.load(std::memory_order_acquire) &&
+                       captureEnabled.load(std::memory_order_acquire)) {
                     const std::span<const float> chunk(pcm.data() + offset, kChunkFloats);
                     offset += kChunkFloats;
                     const bool silent = isAudioSilent(chunk);
+                    bool alignWallClock = false;
                     if (!silent) {
                         if (inSilence) {
                             encoder.reset();
                             inSilence = false;
+                            alignWallClock = true;
                         }
                         trailingSilent = 0;
                     } else if (inSilence) {
@@ -236,11 +282,14 @@ struct DesktopAudioRuntime::State {
                     }
                     wire::AudioFrame frame;
                     frame.set_data(encoded->data(), encoded->size());
-                    frame.set_timestamp_microseconds(nextTimestamp());
+                    frame.set_timestamp_microseconds(nextTimestamp(alignWallClock));
                     publishFrame(std::move(frame));
                 }
                 if (offset > 0) {
                     pcm.erase(pcm.begin(), pcm.begin() + static_cast<std::ptrdiff_t>(offset));
+                }
+                if (inSilence && !pcm.empty() && now - lastPacketAt >= std::chrono::milliseconds(40)) {
+                    pcm.clear();
                 }
                 waitInterruptible(capture.deviceChangeHandle(), 10);
             }
@@ -251,14 +300,18 @@ struct DesktopAudioRuntime::State {
     }
 
     void joinThread() {
+        captureEnabled.store(false, std::memory_order_release);
         stopThread.store(true, std::memory_order_release);
         if (stopEvent) {
             SetEvent(stopEvent);
         }
+        if (controlEvent) {
+            SetEvent(controlEvent);
+        }
         if (thread.joinable()) {
             thread.join();
         }
-        enabled = false;
+        threadStarted = false;
         std::lock_guard lock(mutex);
         pendingConfig.reset();
         frames.clear();
@@ -278,19 +331,31 @@ DesktopAudioRuntime::DesktopAudioRuntime(ruvia::event_loop loop) : state_(std::m
 DesktopAudioRuntime::~DesktopAudioRuntime() { stop(); }
 
 void DesktopAudioRuntime::setEnabled(bool enabled) {
-    if (state_->stopped || state_->enabled == enabled) {
+    if (state_->stopped || state_->captureEnabled.load(std::memory_order_relaxed) == enabled) {
         return;
     }
+    state_->captureEnabled.store(enabled, std::memory_order_release);
     if (!enabled) {
-        state_->joinThread();
+        {
+            std::lock_guard lock(state_->mutex);
+            state_->pendingConfig.reset();
+            state_->frames.clear();
+        }
+        if (state_->controlEvent) {
+            SetEvent(state_->controlEvent);
+        }
         return;
     }
-    state_->enabled = true;
-    state_->stopThread.store(false, std::memory_order_release);
-    if (state_->stopEvent) {
-        ResetEvent(state_->stopEvent);
+    if (!state_->threadStarted) {
+        state_->stopThread.store(false, std::memory_order_release);
+        if (state_->stopEvent) {
+            ResetEvent(state_->stopEvent);
+        }
+        state_->thread = std::thread([state = state_] { state->runCapture(); });
+        state_->threadStarted = true;
+    } else if (state_->controlEvent) {
+        SetEvent(state_->controlEvent);
     }
-    state_->thread = std::thread([state = state_] { state->runCapture(); });
 }
 
 void DesktopAudioRuntime::stop() { state_->stopAll(); }

@@ -7,6 +7,7 @@ const kMaxTerminalChunkBytes = 64 * 1024;
 export class TerminalSession {
   private socket: WebSocket | null = null;
   private sequence = 0;
+  private receivedSequence = 0;
   private ready = false;
   private closed = false;
   private exited = false;
@@ -77,7 +78,30 @@ export class TerminalSession {
   }
 
   private handleMessage(message: ultraterimal.wire.Envelope): void {
-    if (message.channelReady) {
+    const seq =
+      typeof message.sequence === "number"
+        ? message.sequence
+        : Number(message.sequence?.toString() ?? "0");
+    if (
+      message.protocolVersion !== 1 ||
+      message.sessionId !== this.ticket.id ||
+      message.channelId !== this.ticket.channel.id ||
+      !Number.isSafeInteger(seq) ||
+      seq <= this.receivedSequence
+    ) {
+      this.fail("终端协议绑定校验失败");
+      return;
+    }
+    this.receivedSequence = seq;
+    if (!this.ready) {
+      if (
+        seq !== 1 ||
+        !message.channelReady ||
+        message.channelReady.purpose !== wire.ChannelPurpose.SSH_STREAM
+      ) {
+        this.fail("终端通道握手无效");
+        return;
+      }
       this.ready = true;
       this.callbacks.onStatus("connected", "已连接");
       this.send({

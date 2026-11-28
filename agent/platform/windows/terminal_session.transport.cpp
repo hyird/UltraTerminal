@@ -128,12 +128,11 @@ class WindowsTerminal final : public PlatformTerminal {
         co_return std::string(buffer.data(), count);
     }
 
-    asio::awaitable<void> write(std::string_view bytes) override {
+    asio::awaitable<void> write(std::string bytes) override {
         if (bytes.empty()) {
             co_return;
         }
-        std::string copy(bytes);
-        co_await asio::async_write(output_, asio::buffer(copy), asio::use_awaitable);
+        co_await asio::async_write(output_, asio::buffer(bytes), asio::use_awaitable);
     }
 
     void resize(std::uint32_t columns, std::uint32_t rows) override {

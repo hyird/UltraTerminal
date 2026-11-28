@@ -42,15 +42,11 @@ std::shared_ptr<FileTransferBridge> FileTransferHub::pair(const std::string& tra
     {
         std::lock_guard lock(mutex_);
         const auto it = pending_.find(transferId);
-        if (it == pending_.end()) {
+        if (it == pending_.end() || it->second->deviceId != deviceId) {
             return nullptr;
         }
         bridge = it->second;
         pending_.erase(it);
-    }
-    if (bridge->deviceId != deviceId) {
-        bridge->close();
-        return nullptr;
     }
     std::optional<ruvia::one_shot_completion<bool>> completion;
     {

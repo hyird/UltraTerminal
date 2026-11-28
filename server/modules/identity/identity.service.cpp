@@ -340,6 +340,7 @@ ruvia::task<std::optional<SecurityChange>> IdentityService::changeSecurity(ruvia
         co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
     } else if (action == "password") {
         co_await tx.execute("UPDATE users SET password_salt=?,password_hash=?,password_iterations=600000 WHERE id=?", newSalt, newDigest, user.id);
+        co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", user.id);
     }
     if (action == "confirm" || action == "recovery") {
         co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
@@ -420,6 +421,9 @@ ruvia::task<bool> IdentityService::updateAccount(ruvia::db_executor db, UserIden
     co_await tx.execute("UPDATE users SET role=?,disabled=? WHERE id=?", role, disabled, id);
     if (!password.empty()) {
         co_await tx.execute("UPDATE users SET password_salt=?,password_hash=?,password_iterations=600000,failed_logins=0,login_blocked_until=NULL WHERE id=?", salt, digest, id);
+    }
+    if (disabled || !password.empty()) {
+        co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", id);
     }
     co_await invalidateLogins(tx, id, {});
     co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.update',true,?)", actor.id, id);

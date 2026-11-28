@@ -142,7 +142,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     std::deque<std::string> outbound;
     std::size_t queuedBytes = 0;
     std::uint64_t outgoingSequence = 1, incomingSequence = 0, deadlineGeneration = 0, connectionGeneration = 0;
-    unsigned activeExecCommands = 0, activeDesktopTools = 0;
+    unsigned activeExecCommands = 0, activeDesktopTools = 0, activeDesktopToolRejections = 0, activeFileOps = 0, activeFileTransfers = 0, activeSessionTasks = 0;
     ControlStatistics statistics;
     std::mt19937 random{std::random_device{}()};
     AgentLogBuffer logs{std::to_string(random()) + "-" + std::to_string(random())};
@@ -348,33 +348,128 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                         enqueue(std::move(response));
                     }
                 } else if (message->has_file_list_request()) {
-                    auto operation = ruvia::run_blocking(loop.worker(),
-                                                         [request = std::move(*message->mutable_file_list_request())]() mutable {
-                                                             return listPlatformFiles(request);
-                                                         });
-                    auto result = ((co_await ruvia::as_awaitable(std::move(operation))).take_value());
-                    if (!ended) {
+                    auto req = std::move(*message->mutable_file_list_request());
+                    if (activeFileOps >= 8) {
                         wire::Envelope response;
-                        *response.mutable_file_list_result() = std::move(result);
+                        response.mutable_file_list_result()->set_request_id(req.request_id());
+                        response.mutable_file_list_result()->set_success(false);
+                        response.mutable_file_list_result()->set_error(wire::FILE_ERROR_LIMIT_EXCEEDED);
                         enqueue(std::move(response));
+                    } else {
+                        ++activeFileOps;
+                        const auto generation = connectionGeneration;
+                        auto self = shared_from_this();
+                        asio::co_spawn(
+                            loop.executor(),
+                            [self, generation, req = std::move(req)]() mutable -> asio::awaitable<void> {
+                                struct FileOpGuard {
+                                    std::shared_ptr<State> state;
+                                    ~FileOpGuard() {
+                                        if (state->activeFileOps > 0) {
+                                            --state->activeFileOps;
+                                        }
+                                        state->sessionsDone.cancel();
+                                    }
+                                } guard{self};
+                                wire::FileListResult result;
+                                try {
+                                    result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), [req = std::move(req)]() mutable {
+                                                  return listPlatformFiles(req);
+                                              }))).take_value());
+                                } catch (...) {
+                                    result.set_request_id(req.request_id());
+                                    result.set_success(false);
+                                    result.set_error(wire::FILE_ERROR_IO_FAILED);
+                                }
+                                if (!self->ended && self->connectionGeneration == generation) {
+                                    try {
+                                        wire::Envelope response;
+                                        *response.mutable_file_list_result() = std::move(result);
+                                        self->enqueue(std::move(response));
+                                    } catch (...) {
+                                        self->disconnect();
+                                    }
+                                }
+                            },
+                            asio::detached);
                     }
                 } else if (message->has_file_stat_request()) {
-                    auto operation = ruvia::run_blocking(loop.worker(),
-                                                         [request = std::move(*message->mutable_file_stat_request())]() mutable {
-                                                             return statPlatformFile(request);
-                                                         });
-                    auto result = ((co_await ruvia::as_awaitable(std::move(operation))).take_value());
-                    if (!ended) {
+                    auto req = std::move(*message->mutable_file_stat_request());
+                    if (activeFileOps >= 8) {
                         wire::Envelope response;
-                        *response.mutable_file_stat_result() = std::move(result);
+                        response.mutable_file_stat_result()->set_request_id(req.request_id());
+                        response.mutable_file_stat_result()->set_success(false);
+                        response.mutable_file_stat_result()->set_error(wire::FILE_ERROR_LIMIT_EXCEEDED);
                         enqueue(std::move(response));
+                    } else {
+                        ++activeFileOps;
+                        const auto generation = connectionGeneration;
+                        auto self = shared_from_this();
+                        asio::co_spawn(
+                            loop.executor(),
+                            [self, generation, req = std::move(req)]() mutable -> asio::awaitable<void> {
+                                struct FileOpGuard {
+                                    std::shared_ptr<State> state;
+                                    ~FileOpGuard() {
+                                        if (state->activeFileOps > 0) {
+                                            --state->activeFileOps;
+                                        }
+                                        state->sessionsDone.cancel();
+                                    }
+                                } guard{self};
+                                wire::FileStatResult result;
+                                try {
+                                    result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), [req = std::move(req)]() mutable {
+                                                  return statPlatformFile(req);
+                                              }))).take_value());
+                                } catch (...) {
+                                    result.set_request_id(req.request_id());
+                                    result.set_success(false);
+                                    result.set_error(wire::FILE_ERROR_IO_FAILED);
+                                }
+                                if (!self->ended && self->connectionGeneration == generation) {
+                                    try {
+                                        wire::Envelope response;
+                                        *response.mutable_file_stat_result() = std::move(result);
+                                        self->enqueue(std::move(response));
+                                    } catch (...) {
+                                        self->disconnect();
+                                    }
+                                }
+                            },
+                            asio::detached);
                     }
                 } else if (message->has_file_transfer_start()) {
-                    auto transferLoop = loopPool ? loopPool->next_loop() : loop;
-                    asio::co_spawn(transferLoop.executor(), runFileTransfer(transferLoop, config, std::move(*message->mutable_file_transfer_start())), asio::detached);
+                    if (activeFileTransfers < 8) {
+                        ++activeFileTransfers;
+                        auto transferLoop = loopPool ? loopPool->next_loop() : loop;
+                        try {
+                            asio::co_spawn(
+                                transferLoop.executor(),
+                                runFileTransfer(transferLoop, config, std::move(*message->mutable_file_transfer_start())),
+                                [self = shared_from_this(), ownerLoop = loop](std::exception_ptr) mutable {
+                                    auto finish = [self = std::move(self)] {
+                                        if (self->activeFileTransfers > 0) {
+                                            --self->activeFileTransfers;
+                                        }
+                                        self->sessionsDone.cancel();
+                                    };
+                                    if (ownerLoop.worker().is_current()) {
+                                        finish();
+                                    } else {
+                                        (void)ownerLoop.defer_cleanup(std::move(finish));
+                                    }
+                                });
+                        } catch (...) {
+                            if (activeFileTransfers > 0) {
+                                --activeFileTransfers;
+                            }
+                            throw;
+                        }
+                    }
                 } else if (message->has_exec_command_request()) {
                     auto req = std::move(*message->mutable_exec_command_request());
-                    if (activeExecCommands >= 8) {
+                    if (activeExecCommands >= 6) {
                         wire::Envelope response;
                         response.mutable_exec_command_result()->set_request_id(req.request_id());
                         response.mutable_exec_command_result()->set_success(false);
@@ -394,6 +489,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                                         if (state->activeExecCommands > 0) {
                                             --state->activeExecCommands;
                                         }
+                                        state->sessionsDone.cancel();
                                     }
                                 } guard{self};
                                 wire::ExecCommandResult result;
@@ -434,6 +530,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                                         if (self->activeDesktopTools > 0) {
                                             --self->activeDesktopTools;
                                         }
+                                        self->sessionsDone.cancel();
                                     };
                                     if (ownerLoop.worker().is_current()) {
                                         finish();
@@ -444,6 +541,33 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                         } catch (...) {
                             if (activeDesktopTools > 0) {
                                 --activeDesktopTools;
+                            }
+                            throw;
+                        }
+                    } else if (activeDesktopToolRejections < 4) {
+                        ++activeDesktopToolRejections;
+                        const auto error = desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY;
+                        auto toolLoop = loopPool ? loopPool->next_loop() : loop;
+                        try {
+                            asio::co_spawn(
+                                toolLoop.executor(),
+                                runDesktopSnapshot(toolLoop, config, desktopExecutable, std::move(req), error),
+                                [self = shared_from_this(), ownerLoop = loop](std::exception_ptr) mutable {
+                                    auto finish = [self = std::move(self)] {
+                                        if (self->activeDesktopToolRejections > 0) {
+                                            --self->activeDesktopToolRejections;
+                                        }
+                                        self->sessionsDone.cancel();
+                                    };
+                                    if (ownerLoop.worker().is_current()) {
+                                        finish();
+                                    } else {
+                                        (void)ownerLoop.defer_cleanup(std::move(finish));
+                                    }
+                                });
+                        } catch (...) {
+                            if (activeDesktopToolRejections > 0) {
+                                --activeDesktopToolRejections;
                             }
                             throw;
                         }
@@ -472,6 +596,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                                         if (self->activeDesktopTools > 0) {
                                             --self->activeDesktopTools;
                                         }
+                                        self->sessionsDone.cancel();
                                         if (!self->ended && self->connectionGeneration == generation) {
                                             try {
                                                 if (failure) {
@@ -551,11 +676,15 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             auto sessionLoop = loopPool ? loopPool->loop_for(message.session_id()) : loop;
             auto runtime = std::make_shared<TerminalSession>(sessionLoop, config, message);
             terminalSessions.emplace(message.session_id(), runtime);
+            ++activeSessionTasks;
             ++statistics.startedSessions;
             try {
                 asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, TerminalSessionResult result) mutable {
                     auto deliver = [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                         self->terminalSessions.erase(id);
+                        if (self->activeSessionTasks > 0) {
+                            --self->activeSessionTasks;
+                        }
                         ++self->statistics.completedSessions;
                         self->sessionsDone.cancel();
                         if (!self->ended) {
@@ -580,6 +709,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 });
             } catch (...) {
                 terminalSessions.erase(message.session_id());
+                if (activeSessionTasks > 0) {
+                    --activeSessionTasks;
+                }
                 runtime->stop();
                 throw;
             }
@@ -612,12 +744,16 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         auto sessionLoop = loopPool ? loopPool->loop_for(message.session_id()) : loop;
         auto runtime = std::make_shared<DesktopSession>(sessionLoop, config, message, desktopExecutable, selected, consoleEvents, loopPool);
         sessions.emplace(message.session_id(), SessionEntry{runtime, writable});
+        ++activeSessionTasks;
         ++statistics.startedSessions;
         log(wire::AgentLog::DESKTOP_STARTED, message.session_id());
         try {
             asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, DesktopSessionResult result) mutable {
                 auto deliver = [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                     self->sessions.erase(id);
+                    if (self->activeSessionTasks > 0) {
+                        --self->activeSessionTasks;
+                    }
                     ++self->statistics.completedSessions;
                     self->sessionsDone.cancel();
                     if (self->sessions.empty()) {
@@ -646,6 +782,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             });
         } catch (...) {
             sessions.erase(message.session_id());
+            if (activeSessionTasks > 0) {
+                --activeSessionTasks;
+            }
             runtime->stop();
             throw;
         }
@@ -664,7 +803,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
 #ifdef _WIN32
             !sessions.empty() ||
 #endif
-            !terminalSessions.empty()) {
+            !terminalSessions.empty() || activeSessionTasks > 0 || activeExecCommands > 0 || activeFileOps > 0 ||
+            (stopping && (activeFileTransfers > 0 || activeDesktopTools > 0 || activeDesktopToolRejections > 0))) {
             sessionsDone.expires_at(std::chrono::steady_clock::time_point::max());
             std::error_code error;
             co_await sessionsDone.async_wait(asio::redirect_error(asio::use_awaitable, error));

@@ -14,7 +14,7 @@ ruvia::task<bool> activeUser(ruvia::db_transaction& tx, const UserIdentity& user
 // Connection confirmations are tied to the requester binding, grant revision and login.
 constexpr std::string_view kValidApproval =
     " SELECT a.id FROM connection_verifications a JOIN devices d ON d.id=a.device_id AND d.revoked_at IS NULL"
-    " JOIN device_grants g ON g.device_id=a.device_id AND g.user_id=a.user_id AND g.revision=a.grant_revision AND g.desktop AND a.write_control AND g.write_control AND g.verification_method='telegram'"
+    " JOIN device_grants g ON g.device_id=a.device_id AND g.user_id=a.user_id AND g.revision=a.grant_revision AND (g.desktop OR g.ssh) AND a.write_control AND g.write_control AND g.verification_method='telegram'"
     " JOIN users u ON u.id=a.user_id AND NOT u.disabled"
     " JOIN login_sessions l ON l.token_hash=a.login_token_hash AND l.user_id=a.user_id AND l.expires_at>UTC_TIMESTAMP(6)"
     " JOIN telegram_accounts r ON r.user_id=a.user_id AND r.telegram_id=a.requester_telegram_id"
@@ -135,7 +135,7 @@ ruvia::task<std::optional<ApprovalDispatch>> TelegramService::requestApproval(ru
     if (devRows.empty() || !(co_await activeUser(tx, user))) {
         co_return std::nullopt;
     }
-    const auto rows = co_await tx.query("SELECT d.name,g.revision,u.username,r.telegram_id,b.token,b.generation FROM devices d JOIN device_grants g ON g.device_id=d.id AND g.user_id=? JOIN users u ON u.id=g.user_id JOIN telegram_accounts r ON r.user_id=u.id CROSS JOIN telegram_settings b WHERE d.id=? AND g.desktop AND ? AND g.write_control AND g.verification_method='telegram'", user.id, deviceId, writeControl);
+    const auto rows = co_await tx.query("SELECT d.name,g.revision,u.username,r.telegram_id,b.token,b.generation FROM devices d JOIN device_grants g ON g.device_id=d.id AND g.user_id=? JOIN users u ON u.id=g.user_id JOIN telegram_accounts r ON r.user_id=u.id CROSS JOIN telegram_settings b WHERE d.id=? AND (g.desktop OR g.ssh) AND ? AND g.write_control AND g.verification_method='telegram'", user.id, deviceId, writeControl);
     if (rows.empty()) {
         co_return std::nullopt;
     }
@@ -191,7 +191,7 @@ ruvia::task<void> TelegramService::cancel(ruvia::db_executor db, UserIdentity us
     co_await db.execute("UPDATE connection_verifications SET state='cancelled' WHERE id=? AND user_id=? AND login_token_hash=? AND state IN ('pending','approved')", id, user.id, user.loginHash);
 }
 ruvia::task<bool> TelegramService::consumeApproval(ruvia::db_transaction& tx, const SessionRequest& request, std::int64_t revision) {
-    if (request.kind != wire::DESKTOP || request.approvalId.size() != 32) {
+    if ((request.kind != wire::DESKTOP && request.kind != wire::SSH) || request.approvalId.size() != 32) {
         co_return false;
     }
     const auto sql = "UPDATE connection_verifications SET state='consumed' WHERE id=? AND user_id=? AND device_id=? AND login_token_hash=? AND write_control=? AND grant_revision=? AND state='approved' AND id IN (" + std::string(kValidApproval) + ")";

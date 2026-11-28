@@ -116,13 +116,13 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
     const auto invalid = [] { return std::unexpected(MessageError::kInvalidField); };
     switch (m.body_case()) {
     case wire::Envelope::kHello:
-        if (!identifier(m.hello().device_id()) || m.hello().agent_version().empty() || m.hello().agent_version().size() > 64 || !m.session_id().empty() || !m.channel_id().empty() || m.hello().capabilities().desktop_input_contract() > 2 ||
+        if (!identifier(m.hello().device_id()) || m.hello().agent_version().empty() || m.hello().agent_version().size() > 64 || !m.session_id().empty() || !m.channel_id().empty() || m.generation() || m.frame_id() || m.base_frame_id() || m.hello().capabilities().desktop_input_contract() > 2 ||
             (!m.hello().capabilities().platform().empty() && !validPlatform(m.hello().capabilities().platform()))) {
             return invalid();
         }
         break;
     case wire::Envelope::kWelcome:
-        if (m.welcome().heartbeat_seconds() < 1 || m.welcome().heartbeat_seconds() > 300 || !m.session_id().empty() || !m.channel_id().empty()) {
+        if (m.welcome().heartbeat_seconds() < 1 || m.welcome().heartbeat_seconds() > 300 || !m.session_id().empty() || !m.channel_id().empty() || m.generation() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
@@ -144,7 +144,7 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
     case wire::Envelope::kDesktopSnapshotStart:
     case wire::Envelope::kDesktopActionRequest:
     case wire::Envelope::kDesktopActionResult:
-        if (!m.session_id().empty() || !m.channel_id().empty()) {
+        if (!m.session_id().empty() || !m.channel_id().empty() || m.generation() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
@@ -401,22 +401,27 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
         break;
     }
     case wire::Envelope::kTerminalData:
-        if (!identifier(m.channel_id()) || m.terminal_data().data().size() > 64 * 1024) {
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() || m.terminal_data().data().size() > 64 * 1024) {
             return invalid();
         }
         break;
     case wire::Envelope::kTerminalResize:
-        if (!identifier(m.channel_id()) || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) || m.terminal_resize().columns() > 1000 || m.terminal_resize().rows() > 1000) {
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) || m.terminal_resize().columns() > 1000 || m.terminal_resize().rows() > 1000) {
             return invalid();
         }
         break;
     case wire::Envelope::kTerminalExit:
-        if (!identifier(m.channel_id())) {
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id()) {
+            return invalid();
+        }
+        break;
+    case wire::Envelope::kSessionClose:
+        if (m.session_close().reason().size() > 1024 || m.session_close().reason().find('\0') != std::string::npos || m.generation() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
     case wire::Envelope::kSessionError:
-        if (m.session_error().code().empty() || m.session_error().code().size() > 128 || m.session_error().message().size() > 1024) {
+        if (m.session_error().code().empty() || m.session_error().code().size() > 128 || m.session_error().message().size() > 1024 || m.generation() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;

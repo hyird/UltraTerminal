@@ -1,10 +1,12 @@
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -20,6 +22,26 @@ void writeResult(const std::filesystem::path& root, std::uint32_t code) {
     output.close();
     if (!output || ::rename(temp.c_str(), (root / ".update/result").c_str()) != 0) {
         throw std::runtime_error("Cannot persist update result");
+    }
+}
+bool validTargetFilename(std::string_view name) {
+    return !name.empty() && name != "." && name != ".." && name.size() <= 128 &&
+           name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+
+void fsyncFile(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::system_error(errno, std::system_category(), "open staged agent for fsync");
+    }
+    int rc = 0;
+    do {
+        rc = ::fsync(fd);
+    } while (rc != 0 && errno == EINTR);
+    const int savedErrno = errno;
+    ::close(fd);
+    if (rc != 0) {
+        throw std::system_error(savedErrno, std::system_category(), "fsync staged agent");
     }
 }
 } // namespace
@@ -43,6 +65,11 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
         return false;
     }
     (void)::chmod(helper.c_str(), 0755);
+    const std::string targetName = executable.filename().string();
+    if (validTargetFilename(targetName)) {
+        std::ofstream nameOut(dir / "target_name", std::ios::binary | std::ios::trunc);
+        nameOut.write(targetName.data(), static_cast<std::streamsize>(targetName.size()));
+    }
     std::ofstream request(dir / "request", std::ios::binary | std::ios::trunc);
     if (!update.SerializeToOstream(&request)) {
         return false;
@@ -52,12 +79,23 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
         return false;
     }
 
+    const std::string helperStr = helper.string();
     const pid_t pid = ::fork();
     if (pid < 0) {
         return false;
     }
     if (pid == 0) {
+        sigset_t empty{};
+        sigemptyset(&empty);
+        (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
         ::setsid();
+        const pid_t grandchild = ::fork();
+        if (grandchild < 0) {
+            ::_exit(126);
+        }
+        if (grandchild > 0) {
+            ::_exit(0);
+        }
         const int nullFd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
         if (nullFd >= 0) {
             ::dup2(nullFd, STDIN_FILENO);
@@ -67,12 +105,14 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
                 ::close(nullFd);
             }
         }
-        const std::string helperStr = helper.string();
         char* const argv[] = {const_cast<char*>(helperStr.c_str()), const_cast<char*>("--apply-update"), nullptr};
         ::execv(helperStr.c_str(), argv);
         ::_exit(127);
     }
-    return true;
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 struct PlatformAgentUpdate::State {
@@ -133,25 +173,58 @@ void PlatformAgentUpdate::failed(std::uint32_t code) noexcept {
 int PlatformAgentUpdate::install() {
     const auto installed = root();
     const auto staged = stagePath();
-    const auto target = installed / "agent";
+    std::string targetName = "agent";
+    {
+        std::ifstream nameIn(state_->directory / "target_name", std::ios::binary);
+        std::string stored(129, '\0');
+        nameIn.read(stored.data(), static_cast<std::streamsize>(stored.size()));
+        stored.resize(static_cast<std::size_t>(nameIn.gcount()));
+        if (validTargetFilename(stored)) {
+            targetName = std::move(stored);
+        }
+    }
+    const auto target = installed / targetName;
     try {
         if (::chmod(staged.c_str(), 0755) != 0) {
             throw std::system_error(errno, std::system_category(), "chmod staged agent");
         }
+        fsyncFile(staged);
         std::error_code ec;
         std::filesystem::copy_file(target, state_->directory / "agent.bak", std::filesystem::copy_options::overwrite_existing, ec);
         if (::rename(staged.c_str(), target.c_str()) != 0) {
             throw std::system_error(errno, std::system_category(), "replace agent binary");
         }
+        if (const int dirFd = ::open(installed.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dirFd >= 0) {
+            while (::fsync(dirFd) != 0 && errno == EINTR) {
+            }
+            ::close(dirFd);
+        }
         writeResult(installed, 0);
+        const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
         const pid_t pid = ::fork();
         if (pid == 0) {
+            sigset_t empty{};
+            sigemptyset(&empty);
+            (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
             ::setsid();
+            if (::fork() > 0) {
+                ::_exit(0);
+            }
             ::usleep(200000);
-            const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
-            char* const argv[] = {const_cast<char*>(systemctl), const_cast<char*>("restart"), const_cast<char*>("ultraterimal-agent.service"), nullptr};
+            char* const argv[] = {
+                const_cast<char*>(systemctl),
+                const_cast<char*>("restart"),
+                const_cast<char*>("--no-block"),
+                const_cast<char*>("ultraterimal-agent.service"),
+                nullptr,
+            };
             ::execv(systemctl, argv);
             ::_exit(127);
+        }
+        if (pid > 0) {
+            int status = 0;
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
         }
         return 0;
     } catch (...) {

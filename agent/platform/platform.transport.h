@@ -40,7 +40,7 @@ class PlatformTerminal {
     static std::unique_ptr<PlatformTerminal> spawn(ruvia::event_loop loop);
     virtual ~PlatformTerminal() = default;
     virtual asio::awaitable<std::string> read() = 0;
-    virtual asio::awaitable<void> write(std::string_view bytes) = 0;
+    virtual asio::awaitable<void> write(std::string bytes) = 0;
     virtual void resize(std::uint32_t columns, std::uint32_t rows) = 0;
     virtual std::uint32_t waitExit() = 0;
     virtual void close() noexcept = 0;

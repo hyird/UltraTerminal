@@ -107,6 +107,7 @@ INPUT keyInput(std::uint32_t code, bool pressed) {
     INPUT input{};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = key;
+    input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC));
     input.ki.dwExtraInfo = kDesktopInputMarker;
     input.ki.dwFlags = (extended ? KEYEVENTF_EXTENDEDKEY : 0U) | (pressed ? 0U : KEYEVENTF_KEYUP);
     return input;
@@ -172,8 +173,11 @@ struct DesktopInput::State {
         if (input.type == INPUT_MOUSE) {
             input.mi.dwExtraInfo = kDesktopInputMarker;
         }
-        if (SendInput(1, &input, sizeof(input)) == 1) {
-            return true;
+        {
+            DpiScope dpi;
+            if (SendInput(1, &input, sizeof(input)) == 1) {
+                return true;
+            }
         }
         bool switched = false;
         try {
@@ -221,6 +225,7 @@ struct DesktopInput::State {
             return;
         }
         const PreemptObserver::Guard guard(preemptObserver ? &*preemptObserver : nullptr, kPreemptTimeoutMs);
+        DpiScope dpi;
         const auto count = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
         for (std::size_t i = 0; i < count; ++i) {
             *owned[i] = false;
@@ -297,7 +302,7 @@ struct DesktopInput::State {
                 return;
             }
             if (event.pressed() && !held && (GetAsyncKeyState(static_cast<int>(event.code() & 0xff)) & 0x8000)) {
-                throw std::runtime_error("Key is already held outside this input session");
+                return;
             }
             if (submitOrMarkStale(keyInput(event.code(), event.pressed()))) {
                 held = event.pressed();
@@ -310,7 +315,7 @@ struct DesktopInput::State {
                 return;
             }
             if (event.pressed() && !held && (GetAsyncKeyState(kButtonKeys[event.code()]) & 0x8000)) {
-                throw std::runtime_error("Button is already held outside this input session");
+                return;
             }
             if (held == event.pressed()) {
                 return;
@@ -339,6 +344,13 @@ DesktopInput::~DesktopInput() {
     }
 }
 void DesktopInput::apply(const wire::InputEvent& event) { state_->apply(event); }
+void DesktopInput::injectButton(std::uint32_t code, bool pressed) {
+    state_->requireThread();
+    if (code >= state_->buttons.size()) {
+        throw std::invalid_argument("Invalid mouse button");
+    }
+    (void)state_->submitOrMarkStale(buttonInput(code, pressed));
+}
 void DesktopInput::releaseAll() { state_->release(); }
 bool DesktopInput::needsRebind() const {
     state_->requireThread();

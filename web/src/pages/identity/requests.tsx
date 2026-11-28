@@ -24,7 +24,10 @@ export function RequestsPanel() {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now());
-  const [connecting, setConnecting] = useState<Approval | null>(null);
+  const [connecting, setConnecting] = useState<{
+    approval: Approval;
+    mode: "desktop" | "terminal";
+  } | null>(null);
   useEffect(() => {
     const next = Math.min(
       ...approvals
@@ -42,7 +45,11 @@ export function RequestsPanel() {
     );
     return () => clearTimeout(timeout);
   }, [approvals, now]);
-  async function act(item: Approval, cancel = false) {
+  async function act(
+    item: Approval,
+    cancel = false,
+    mode: "desktop" | "terminal" = "desktop",
+  ) {
     setBusy(item.id);
     setError("");
     try {
@@ -52,7 +59,7 @@ export function RequestsPanel() {
       } else {
         const device = devices.find((device) => device.id === item.deviceId);
         if (!device) throw new Error("设备授权已撤销");
-        if (!device.captureAvailable) {
+        if (mode === "terminal" || !device.captureAvailable) {
           await desktops.connectTerminal(
             { ...device, writeControl: item.writeControl },
             item.id,
@@ -116,13 +123,31 @@ export function RequestsPanel() {
                   </p>
                 </div>
                 {state === "approved" ? (
-                  <Button
-                    variant="secondary"
-                    isDisabled={!device?.online || !!busy}
-                    onPress={() => setConnecting(item)}
-                  >
-                    进入桌面
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {device?.captureAvailable && (
+                      <Button
+                        variant="secondary"
+                        isDisabled={!device?.online || !!busy}
+                        onPress={() =>
+                          setConnecting({ approval: item, mode: "desktop" })
+                        }
+                      >
+                        进入桌面
+                      </Button>
+                    )}
+                    {(device?.terminalAvailable ||
+                      !device?.captureAvailable) && (
+                      <Button
+                        variant="secondary"
+                        isDisabled={!device?.online || !!busy}
+                        onPress={() =>
+                          setConnecting({ approval: item, mode: "terminal" })
+                        }
+                      >
+                        进入终端
+                      </Button>
+                    )}
+                  </div>
                 ) : state === "pending" ? (
                   <Button
                     variant="secondary"
@@ -144,14 +169,18 @@ export function RequestsPanel() {
       )}
       {connecting && (
         <Dialog
-          title="确认进入桌面"
+          title={
+            connecting.mode === "terminal" ? "确认进入终端" : "确认进入桌面"
+          }
           onClose={() => setConnecting(null)}
           busy={!!busy}
         >
           <div className="flex flex-col gap-3">
             <Notice>{error}</Notice>
             <p className="text-sm leading-7">
-              此次连接将使用一次性确认。如果设备已有活动会话，继续连接将结束原有会话。
+              {connecting.mode === "terminal"
+                ? "此次连接将消耗一次性确认并开启交互式终端会话。"
+                : "此次连接将使用一次性确认。如果设备已有活动桌面会话，继续连接将结束原有会话。"}
             </p>
             <div className="flex justify-end gap-2">
               <Button
@@ -161,7 +190,12 @@ export function RequestsPanel() {
               >
                 取消
               </Button>
-              <Button isPending={!!busy} onPress={() => void act(connecting)}>
+              <Button
+                isPending={!!busy}
+                onPress={() =>
+                  void act(connecting.approval, false, connecting.mode)
+                }
+              >
                 确认连接
               </Button>
             </div>

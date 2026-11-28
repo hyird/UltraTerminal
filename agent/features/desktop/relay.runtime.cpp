@@ -119,6 +119,12 @@ struct DesktopRelay::State {
                 }
                 auto target = worker;
                 if (!target || target->cancelled() || !continuity.incoming(message)) {
+                    if (message.has_desktop_resize()) {
+                        wire::Envelope rejected;
+                        rejected.mutable_desktop_resize_result()->set_request_id(message.desktop_resize().request_id());
+                        rejected.mutable_desktop_resize_result()->set_applied(false);
+                        (void)control.trySend(std::move(rejected));
+                    }
                     continue;
                 }
                 if (!(co_await ruvia::as_awaitable(target->state_->input.send(std::move(message)))) && !target->cancelled()) {

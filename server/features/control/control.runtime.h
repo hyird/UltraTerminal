@@ -1,13 +1,16 @@
 #pragma once
 #include <channel.h>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <one_shot.h>
 #include <optional>
 #include <string>
 #include <task.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "ultraterimal/protocol/automation.protocol.h"
@@ -44,17 +47,62 @@ class ControlConnection {
     bool enqueueDesktopSnapshot(wire::DesktopSnapshotStart request);
 
   private:
+    template <typename Response>
+    struct PendingRequests {
+        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<Response>> pending;
+        std::uint64_t nextId = 0;
+
+        template <typename BuildEnvelope>
+        ruvia::task<std::optional<Response>> send(ControlConnection& owner, std::size_t maxPending, std::chrono::milliseconds timeout, BuildEnvelope&& build) {
+            if (pending.size() >= maxPending || nextId == std::numeric_limits<std::uint64_t>::max()) {
+                co_return std::nullopt;
+            }
+            const auto id = ++nextId;
+            auto [completion, receiver] = ruvia::make_one_shot<Response>(owner.worker_);
+            pending.emplace(id, std::move(completion));
+            struct Guard {
+                std::unordered_map<std::uint64_t, ruvia::one_shot_completion<Response>>& map;
+                std::uint64_t id;
+                ~Guard() { map.erase(id); }
+            } guard{pending, id};
+            if (!owner.enqueue(build(id))) {
+                co_return std::nullopt;
+            }
+            auto result = co_await receiver.wait({.timeout_ = timeout});
+            if (!result.has_value()) {
+                co_return std::nullopt;
+            }
+            co_return std::move(result).take_value();
+        }
+
+        bool reply(std::uint64_t id, const Response& result) {
+            if (!id || id > nextId) {
+                return false;
+            }
+            if (const auto it = pending.find(id); it != pending.end()) {
+                auto completion = std::move(it->second);
+                pending.erase(it);
+                (void)completion.complete(result);
+            }
+            return true;
+        }
+
+        template <typename MakeCancelled>
+        void closeAll(MakeCancelled&& makeCancelled) {
+            for (auto& [id, completion] : pending) {
+                (void)completion.complete(makeCancelled(id));
+            }
+            pending.clear();
+        }
+    };
+
     ruvia::worker_ref worker_;
     std::optional<ruvia::one_shot_completion<wire::WindowsLoginResult>> loginPending_;
     std::uint64_t loginRequest_ = 0;
-    std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::FileListResult>> fileListPending_;
-    std::uint64_t fileListRequest_ = 0;
-    std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::FileStatResult>> fileStatPending_;
-    std::uint64_t fileStatRequest_ = 0;
-    std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::ExecCommandResult>> execPending_;
-    std::uint64_t execRequest_ = 0;
-    std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::DesktopActionResult>> desktopActionPending_;
-    std::uint64_t desktopActionRequest_ = 0;
+    PendingRequests<wire::FileListResult> fileListPending_;
+    PendingRequests<wire::FileStatResult> fileStatPending_;
+    PendingRequests<wire::ExecCommandResult> execPending_;
+    PendingRequests<wire::DesktopActionResult> desktopActionPending_;
     std::deque<std::string> sentRestartOperations_;
     std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> queue_;
     std::uint64_t sequence_ = 1; // WELCOME uses sequence 1 before the writer starts sending.

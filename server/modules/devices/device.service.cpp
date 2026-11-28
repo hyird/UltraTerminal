@@ -211,6 +211,10 @@ ruvia::task<std::optional<RestartOperation>> DeviceService::createRestart(ruvia:
         co_return std::nullopt;
     }
     auto tx = co_await db.begin_transaction(kReadCommitted);
+    const auto actorLock = co_await tx.query("SELECT id FROM users WHERE id=? FOR UPDATE", userId);
+    if (actorLock.empty()) {
+        co_return std::nullopt;
+    }
     const auto duplicate = co_await tx.query("SELECT operation_id,device_id,status,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at),COALESCE(boot_time_unix_seconds,0) FROM restart_operations WHERE user_id=? AND idempotency_key=?", userId, idempotencyKey);
     if (!duplicate.empty()) {
         if (dbField<std::string>(duplicate[0][1]) != deviceId) {

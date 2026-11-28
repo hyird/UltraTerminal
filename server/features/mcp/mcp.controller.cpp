@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/http.h"
@@ -174,7 +175,7 @@ ruvia::task<std::string> runToolDevicesList(ruvia::context& context, const Authe
         out.append(",\"exec_command\":");
         out.append(st.online && st.execCommandAvailable ? "true" : "false");
         out.append(",\"file_transfer\":");
-        out.append(st.online ? "true" : "false");
+        out.append(st.online && st.fileTransferAvailable ? "true" : "false");
         out.append(",\"desktop_automation\":");
         out.append(st.online && st.desktopAutomationAvailable ? "true" : "false");
         out.append("}}");
@@ -344,8 +345,14 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
     if (!protocol::validFilePathText(path, false)) {
         co_return formatMcpToolTextResult("Invalid path", true);
     }
-    const std::uint64_t offsetLine = args.get<"offset_line">() && *args.get<"offset_line">() > 0 ? static_cast<std::uint64_t>(*args.get<"offset_line">()) : 1;
-    const std::uint64_t limitLines = args.get<"limit_lines">() && *args.get<"limit_lines">() > 0 ? static_cast<std::uint64_t>(*args.get<"limit_lines">()) : 0;
+    if (const auto& off = args.get<"offset_line">(); off && *off < 1) {
+        co_return formatMcpToolTextResult("offset_line must be >= 1", true);
+    }
+    if (const auto& lim = args.get<"limit_lines">(); lim && *lim < 1) {
+        co_return formatMcpToolTextResult("limit_lines must be >= 1", true);
+    }
+    const std::uint64_t offsetLine = args.get<"offset_line">() ? static_cast<std::uint64_t>(*args.get<"offset_line">()) : 1;
+    const std::uint64_t limitLines = args.get<"limit_lines">() ? static_cast<std::uint64_t>(*args.get<"limit_lines">()) : 0;
 
     auto& runtime = context.worker_state<ServerRuntime>();
     if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeFilesRead, false))) {
@@ -674,15 +681,27 @@ ruvia::task<std::string> runToolDesktopAction(ruvia::context& context, const Aut
         req.set_display_index(static_cast<std::uint32_t>(*idx));
     }
     if (const auto& x = args.get<"x">()) {
+        if (!std::in_range<std::int32_t>(*x)) {
+            co_return formatMcpToolTextResult("x out of range", true);
+        }
         req.set_x(static_cast<std::int32_t>(*x));
     }
     if (const auto& y = args.get<"y">()) {
+        if (!std::in_range<std::int32_t>(*y)) {
+            co_return formatMcpToolTextResult("y out of range", true);
+        }
         req.set_y(static_cast<std::int32_t>(*y));
     }
     if (const auto& toX = args.get<"to_x">()) {
+        if (!std::in_range<std::int32_t>(*toX)) {
+            co_return formatMcpToolTextResult("to_x out of range", true);
+        }
         req.set_to_x(static_cast<std::int32_t>(*toX));
     }
     if (const auto& toY = args.get<"to_y">()) {
+        if (!std::in_range<std::int32_t>(*toY)) {
+            co_return formatMcpToolTextResult("to_y out of range", true);
+        }
         req.set_to_y(static_cast<std::int32_t>(*toY));
     }
     const auto btn = parseMouseButton(optionalTextValue(args.get<"button">()));
@@ -691,6 +710,9 @@ ruvia::task<std::string> runToolDesktopAction(ruvia::context& context, const Aut
     }
     req.set_button(*btn);
     if (const auto& delta = args.get<"wheel_delta">()) {
+        if (!std::in_range<std::int32_t>(*delta)) {
+            co_return formatMcpToolTextResult("wheel_delta out of range", true);
+        }
         req.set_wheel_delta(static_cast<std::int32_t>(*delta));
     } else if (*actionKind == wire::DesktopActionRequest::ACTION_SCROLL) {
         req.set_wheel_delta(-120);

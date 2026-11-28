@@ -28,6 +28,7 @@ function createSocketHarness() {
     onclose: ((event: { code: number }) => void) | null = null;
     sent: ultraterimal.wire.Envelope[] = [];
     closed = false;
+    serverSequence = 0;
 
     constructor(readonly url: URL) {
       sockets.push(this);
@@ -44,7 +45,9 @@ function createSocketHarness() {
     emitServer(body: ultraterimal.wire.IEnvelope) {
       const encoded = wire.Envelope.encode({
         protocolVersion: 1,
-        sequence: 1,
+        sessionId: "session-1",
+        channelId: "chan-1",
+        sequence: ++this.serverSequence,
         ...body,
       }).finish();
       this.onmessage?.({
@@ -62,7 +65,10 @@ function createSocketHarness() {
     writable: true,
   });
   Object.defineProperty(globalThis, "location", {
-    value: { href: "https://panel.example.test/workbench/sessions", protocol: "https:" },
+    value: {
+      href: "https://panel.example.test/workbench/sessions",
+      protocol: "https:",
+    },
     configurable: true,
     writable: true,
   });

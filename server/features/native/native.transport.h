@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <channel.h>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <one_shot.h>
@@ -94,8 +95,8 @@ class NativeChannel {
             throw std::runtime_error("Native channel setup cancelled");
         }
     }
-    ruvia::task<std::optional<NativeMessage>> read() {
-        auto result = co_await incoming->second.receive();
+    ruvia::task<std::optional<NativeMessage>> read(std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
+        auto result = timeout ? co_await incoming->second.receive({.timeout_ = *timeout}) : co_await incoming->second.receive();
         if (!result.has_value()) {
             co_return std::nullopt;
         }
@@ -130,7 +131,6 @@ class NativeChannel {
     std::function<void()> abortNetwork;
     std::atomic<NativeCloseCause> closeCause = NativeCloseCause::kUnknown;
     std::atomic<bool> attached = false;
-    std::function<void(std::size_t)> authorizeNetwork;
     std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> outgoing;
     std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> readCredit, initialized;
     std::optional<std::pair<ruvia::channel_sender<NativeMessage>, ruvia::channel_receiver<NativeMessage>>> incoming;

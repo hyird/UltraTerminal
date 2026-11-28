@@ -588,6 +588,9 @@ struct FileDownloadStream::State {
             }
             child.fullPath.append(nameView);
             child.archiveName = dirTask.archiveName.empty() ? utf8Name : (dirTask.archiveName + "/" + utf8Name);
+            if (child.archiveName.size() > 65530) {
+                return wire::FILE_ERROR_LIMIT_EXCEEDED;
+            }
             child.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             child.depth = dirTask.depth + 1;
             child.modified = data.ftLastWriteTime;
@@ -838,6 +841,9 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
     state_->pendingOffset += take;
     if (state_->pendingOffset == state_->pending.size()) {
         state_->pending.clear();
+        state_->pendingOffset = 0;
+    } else if (state_->pendingOffset >= protocol::kFileTransferChunkBytes && state_->pendingOffset >= state_->pending.size() / 2) {
+        state_->pending.erase(0, state_->pendingOffset);
         state_->pendingOffset = 0;
     }
     state_->bytesProduced += take;

@@ -71,74 +71,32 @@ std::vector<std::string> ControlConnection::restartOperations() const {
     return {sentRestartOperations_.begin(), sentRestartOperations_.end()};
 }
 ruvia::task<std::optional<wire::FileListResult>> ControlConnection::fileList(wire::FileListRequest request) {
-    if (!ready || !capabilities.file_transfer() || fileListPending_.size() >= 16 || fileListRequest_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (!ready || !capabilities.file_transfer()) {
         co_return std::nullopt;
     }
-    const auto id = ++fileListRequest_;
-    auto [completion, receiver] = ruvia::make_one_shot<wire::FileListResult>(worker_);
-    fileListPending_.emplace(id, std::move(completion));
-    struct Pending {
-        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::FileListResult>>& map;
-        std::uint64_t id;
-        ~Pending() { map.erase(id); }
-    } pending{fileListPending_, id};
-    request.set_request_id(id);
-    wire::Envelope envelope;
-    envelope.mutable_file_list_request()->Swap(&request);
-    if (!enqueue(std::move(envelope))) {
-        co_return std::nullopt;
-    }
-    auto result = co_await receiver.wait({.timeout_ = std::chrono::seconds(10)});
-    if (!result.has_value()) {
-        co_return std::nullopt;
-    }
-    co_return std::move(result).take_value();
+    co_return co_await fileListPending_.send(*this, 16, std::chrono::seconds(10), [&](std::uint64_t id) {
+        request.set_request_id(id);
+        wire::Envelope envelope;
+        envelope.mutable_file_list_request()->Swap(&request);
+        return envelope;
+    });
 }
 bool ControlConnection::fileListReply(const wire::FileListResult& result) {
-    if (!result.request_id() || result.request_id() > fileListRequest_) {
-        return false;
-    }
-    if (const auto it = fileListPending_.find(result.request_id()); it != fileListPending_.end()) {
-        auto completion = std::move(it->second);
-        fileListPending_.erase(it);
-        (void)completion.complete(result);
-    }
-    return true;
+    return fileListPending_.reply(result.request_id(), result);
 }
 ruvia::task<std::optional<wire::FileStatResult>> ControlConnection::fileStat(wire::FileStatRequest request) {
-    if (!ready || !capabilities.file_transfer() || fileStatPending_.size() >= 16 || fileStatRequest_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (!ready || !capabilities.file_transfer()) {
         co_return std::nullopt;
     }
-    const auto id = ++fileStatRequest_;
-    auto [completion, receiver] = ruvia::make_one_shot<wire::FileStatResult>(worker_);
-    fileStatPending_.emplace(id, std::move(completion));
-    struct Pending {
-        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::FileStatResult>>& map;
-        std::uint64_t id;
-        ~Pending() { map.erase(id); }
-    } pending{fileStatPending_, id};
-    request.set_request_id(id);
-    wire::Envelope envelope;
-    envelope.mutable_file_stat_request()->Swap(&request);
-    if (!enqueue(std::move(envelope))) {
-        co_return std::nullopt;
-    }
-    auto result = co_await receiver.wait({.timeout_ = std::chrono::seconds(10)});
-    if (!result.has_value()) {
-        co_return std::nullopt;
-    }
-    co_return std::move(result).take_value();
+    co_return co_await fileStatPending_.send(*this, 16, std::chrono::seconds(10), [&](std::uint64_t id) {
+        request.set_request_id(id);
+        wire::Envelope envelope;
+        envelope.mutable_file_stat_request()->Swap(&request);
+        return envelope;
+    });
 }
 bool ControlConnection::fileStatReply(const wire::FileStatResult& result) {
-    if (!result.request_id() || result.request_id() > fileStatRequest_) {
-        return false;
-    }
-    if (const auto it = fileStatPending_.find(result.request_id()); it != fileStatPending_.end()) {
-        auto completion = std::move(it->second);
-        fileStatPending_.erase(it);
-        (void)completion.complete(result);
-    }
-    return true;
+    return fileStatPending_.reply(result.request_id(), result);
 }
 bool ControlConnection::enqueueFileTransfer(wire::FileTransferStart request) {
     if (!ready || !capabilities.file_transfer()) {
@@ -149,75 +107,33 @@ bool ControlConnection::enqueueFileTransfer(wire::FileTransferStart request) {
     return enqueue(std::move(envelope));
 }
 ruvia::task<std::optional<wire::ExecCommandResult>> ControlConnection::execCommand(wire::ExecCommandRequest request) {
-    if (!ready || !capabilities.exec_command() || execPending_.size() >= 8 || execRequest_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (!ready || !capabilities.exec_command()) {
         co_return std::nullopt;
     }
-    const auto id = ++execRequest_;
-    auto [completion, receiver] = ruvia::make_one_shot<wire::ExecCommandResult>(worker_);
-    execPending_.emplace(id, std::move(completion));
-    struct Pending {
-        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::ExecCommandResult>>& map;
-        std::uint64_t id;
-        ~Pending() { map.erase(id); }
-    } pending{execPending_, id};
-    request.set_request_id(id);
     const std::uint32_t waitMs = (request.timeout_ms() ? request.timeout_ms() : protocol::kDefaultExecTimeoutMs) + 5000;
-    wire::Envelope envelope;
-    envelope.mutable_exec_command_request()->Swap(&request);
-    if (!enqueue(std::move(envelope))) {
-        co_return std::nullopt;
-    }
-    auto result = co_await receiver.wait({.timeout_ = std::chrono::milliseconds(waitMs)});
-    if (!result.has_value()) {
-        co_return std::nullopt;
-    }
-    co_return std::move(result).take_value();
+    co_return co_await execPending_.send(*this, 8, std::chrono::milliseconds(waitMs), [&](std::uint64_t id) {
+        request.set_request_id(id);
+        wire::Envelope envelope;
+        envelope.mutable_exec_command_request()->Swap(&request);
+        return envelope;
+    });
 }
 bool ControlConnection::execCommandReply(const wire::ExecCommandResult& result) {
-    if (!result.request_id() || result.request_id() > execRequest_) {
-        return false;
-    }
-    if (const auto it = execPending_.find(result.request_id()); it != execPending_.end()) {
-        auto completion = std::move(it->second);
-        execPending_.erase(it);
-        (void)completion.complete(result);
-    }
-    return true;
+    return execPending_.reply(result.request_id(), result);
 }
 ruvia::task<std::optional<wire::DesktopActionResult>> ControlConnection::desktopAction(wire::DesktopActionRequest request) {
-    if (!ready || !capabilities.desktop_automation() || desktopActionPending_.size() >= 4 || desktopActionRequest_ == std::numeric_limits<std::uint64_t>::max()) {
+    if (!ready || !capabilities.desktop_automation()) {
         co_return std::nullopt;
     }
-    const auto id = ++desktopActionRequest_;
-    auto [completion, receiver] = ruvia::make_one_shot<wire::DesktopActionResult>(worker_);
-    desktopActionPending_.emplace(id, std::move(completion));
-    struct Pending {
-        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<wire::DesktopActionResult>>& map;
-        std::uint64_t id;
-        ~Pending() { map.erase(id); }
-    } pending{desktopActionPending_, id};
-    request.set_request_id(id);
-    wire::Envelope envelope;
-    envelope.mutable_desktop_action_request()->Swap(&request);
-    if (!enqueue(std::move(envelope))) {
-        co_return std::nullopt;
-    }
-    auto result = co_await receiver.wait({.timeout_ = std::chrono::seconds(15)});
-    if (!result.has_value()) {
-        co_return std::nullopt;
-    }
-    co_return std::move(result).take_value();
+    co_return co_await desktopActionPending_.send(*this, 4, std::chrono::seconds(15), [&](std::uint64_t id) {
+        request.set_request_id(id);
+        wire::Envelope envelope;
+        envelope.mutable_desktop_action_request()->Swap(&request);
+        return envelope;
+    });
 }
 bool ControlConnection::desktopActionReply(const wire::DesktopActionResult& result) {
-    if (!result.request_id() || result.request_id() > desktopActionRequest_) {
-        return false;
-    }
-    if (const auto it = desktopActionPending_.find(result.request_id()); it != desktopActionPending_.end()) {
-        auto completion = std::move(it->second);
-        desktopActionPending_.erase(it);
-        (void)completion.complete(result);
-    }
-    return true;
+    return desktopActionPending_.reply(result.request_id(), result);
 }
 bool ControlConnection::enqueueDesktopSnapshot(wire::DesktopSnapshotStart request) {
     if (!ready || !capabilities.desktop_automation()) {
@@ -262,38 +178,34 @@ void ControlConnection::close() {
         result.set_request_id(loginRequest_);
         (void)loginPending_->complete(std::move(result));
     }
-    for (auto& [id, completion] : fileListPending_) {
+    fileListPending_.closeAll([](std::uint64_t id) {
         wire::FileListResult result;
         result.set_request_id(id);
         result.set_success(false);
         result.set_error(wire::FILE_ERROR_CANCELLED);
-        (void)completion.complete(std::move(result));
-    }
-    fileListPending_.clear();
-    for (auto& [id, completion] : fileStatPending_) {
+        return result;
+    });
+    fileStatPending_.closeAll([](std::uint64_t id) {
         wire::FileStatResult result;
         result.set_request_id(id);
         result.set_success(false);
         result.set_error(wire::FILE_ERROR_CANCELLED);
-        (void)completion.complete(std::move(result));
-    }
-    fileStatPending_.clear();
-    for (auto& [id, completion] : execPending_) {
+        return result;
+    });
+    execPending_.closeAll([](std::uint64_t id) {
         wire::ExecCommandResult result;
         result.set_request_id(id);
         result.set_success(false);
         result.set_error(wire::EXEC_ERROR_CANCELLED);
         result.set_exit_code(-1);
-        (void)completion.complete(std::move(result));
-    }
-    execPending_.clear();
-    for (auto& [id, completion] : desktopActionPending_) {
+        return result;
+    });
+    desktopActionPending_.closeAll([](std::uint64_t id) {
         wire::DesktopActionResult result;
         result.set_request_id(id);
         result.set_success(false);
         result.set_error(wire::DESKTOP_TOOL_ERROR_FAILED);
-        (void)completion.complete(std::move(result));
-    }
-    desktopActionPending_.clear();
+        return result;
+    });
 }
 } // namespace ultraterimal::server
