@@ -6,6 +6,7 @@
 #include <asio/steady_timer.hpp>
 #include <blocking_pool.h>
 #include <event_loop.h>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -16,7 +17,8 @@
 #include "platform/platform.transport.h"
 namespace ultraterimal::agent {
 namespace {
-asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::path& configPath, const std::filesystem::path& stagePath, wire::AgentUpdate update) {
+// co_spawn starts this coroutine after the caller's temporary paths are destroyed.
+asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path configPath, std::filesystem::path stagePath, wire::AgentUpdate update) {
     auto config = loadConnectionConfig(configPath);
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes, wire::NativeConnect::AGENT_UPDATE);
     asio::steady_timer deadline(loop.executor());
