@@ -131,6 +131,7 @@ bool parseWaveFormat(const WAVEFORMATEX* wave, AudioPcmFormat& out) noexcept {
 
 struct WindowsAudioCapture::State {
     HANDLE changedEvent = nullptr;
+    HANDLE sampleReadyEvent = nullptr;
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<NotificationClient> notifications;
     ComPtr<IMMDevice> device;
@@ -139,9 +140,11 @@ struct WindowsAudioCapture::State {
     AudioPcmFormat format{};
     AudioResampler resampler;
     bool started = false;
+    bool eventCallbackActive = false;
 
     State() {
         changedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        sampleReadyEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         ensureEnumerator();
     }
 
@@ -152,6 +155,10 @@ struct WindowsAudioCapture::State {
         }
         notifications.Reset();
         enumerator.Reset();
+        if (sampleReadyEvent) {
+            CloseHandle(sampleReadyEvent);
+            sampleReadyEvent = nullptr;
+        }
         if (changedEvent) {
             CloseHandle(changedEvent);
             changedEvent = nullptr;
@@ -180,6 +187,7 @@ struct WindowsAudioCapture::State {
             (void)client->Stop();
         }
         started = false;
+        eventCallbackActive = false;
         resampler.reset();
         if (notifications) {
             notifications->setWatchedEndpointId({});
@@ -220,16 +228,30 @@ bool WindowsAudioCapture::openDefaultEndpoint() {
     desired.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
     constexpr REFERENCE_TIME kBufferDuration = 400000; // 40 ms
+    const auto initializeClient = [&](DWORD baseFlags, const WAVEFORMATEX* fmt) -> bool {
+        if (state_->sampleReadyEvent) {
+            HRESULT eventHr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, kBufferDuration, 0, fmt, nullptr);
+            if (SUCCEEDED(eventHr)) {
+                if (SUCCEEDED(client->SetEventHandle(state_->sampleReadyEvent))) {
+                    state_->eventCallbackActive = true;
+                    return true;
+                }
+            }
+            client.Reset();
+            if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+                return false;
+            }
+        }
+        state_->eventCallbackActive = false;
+        return SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, kBufferDuration, 0, fmt, nullptr));
+    };
+
     AudioPcmFormat format{};
-    HRESULT hr = client->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        kBufferDuration, 0, &desired.Format, nullptr);
-    if (SUCCEEDED(hr)) {
+    const DWORD convertFlags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (initializeClient(convertFlags, &desired.Format)) {
         format = {kAudioSampleRate, static_cast<std::uint16_t>(kAudioChannels), 32, true};
     } else {
-        client.Reset();
-        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+        if (!client) {
             return false;
         }
         WAVEFORMATEX* mixFormat = nullptr;
@@ -243,8 +265,7 @@ bool WindowsAudioCapture::openDefaultEndpoint() {
         if (!parseWaveFormat(mixFormat, format)) {
             return false;
         }
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, kBufferDuration, 0, mixFormat, nullptr);
-        if (FAILED(hr)) {
+        if (!initializeClient(AUDCLNT_STREAMFLAGS_LOOPBACK, mixFormat)) {
             return false;
         }
     }
@@ -317,6 +338,7 @@ bool WindowsAudioCapture::readAvailable(std::vector<float>& outStereo48k) {
 void WindowsAudioCapture::closeEndpoint() noexcept { state_->closeEndpoint(); }
 bool WindowsAudioCapture::isOpen() const noexcept { return state_->capture != nullptr; }
 void* WindowsAudioCapture::deviceChangeHandle() const noexcept { return state_->changedEvent; }
+void* WindowsAudioCapture::sampleReadyHandle() const noexcept { return state_->eventCallbackActive ? state_->sampleReadyEvent : nullptr; }
 void WindowsAudioCapture::resetDeviceChangeEvent() noexcept {
     if (state_->changedEvent) {
         ResetEvent(state_->changedEvent);

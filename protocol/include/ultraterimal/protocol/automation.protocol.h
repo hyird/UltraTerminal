@@ -86,7 +86,8 @@ inline bool validExecCommandRequest(const wire::ExecCommandRequest& request) noe
 }
 
 inline bool validExecCommandResult(const wire::ExecCommandResult& result) noexcept {
-    if (!result.request_id() || !wire::ExecErrorCode_IsValid(result.error())) {
+    if (!result.request_id() || !wire::ExecErrorCode_IsValid(result.error()) ||
+        (result.success() && result.error() != wire::EXEC_ERROR_NONE)) {
         return false;
     }
     const std::size_t total = result.stdout_data().size() + result.stderr_data().size();
@@ -104,7 +105,8 @@ inline bool validDesktopSnapshotStart(const wire::DesktopSnapshotStart& request)
 }
 
 inline bool validDesktopSnapshotResult(const wire::DesktopSnapshotResult& result) noexcept {
-    if (!validTransferId(result.snapshot_id()) || !wire::DesktopToolErrorCode_IsValid(result.error())) {
+    if (!validTransferId(result.snapshot_id()) || !wire::DesktopToolErrorCode_IsValid(result.error()) ||
+        (result.success() && result.error() != wire::DESKTOP_TOOL_ERROR_NONE)) {
         return false;
     }
     if (result.png_data().size() > kMaximumSnapshotBytes) {
@@ -116,6 +118,8 @@ inline bool validDesktopSnapshotResult(const wire::DesktopSnapshotResult& result
             result.png_data().empty()) {
             return false;
         }
+    } else if (!result.png_data().empty() || result.width() || result.height()) {
+        return false;
     }
     return true;
 }
@@ -159,52 +163,48 @@ inline bool validDesktopActionRequest(const wire::DesktopActionRequest& request)
 
 inline bool validDesktopActionResult(const wire::DesktopActionResult& result) noexcept {
     return result.request_id() != 0 && wire::DesktopToolErrorCode_IsValid(result.error()) &&
+           (!result.success() || result.error() == wire::DESKTOP_TOOL_ERROR_NONE) &&
            result.display_width() <= 16384 && result.display_height() <= 16384;
 }
 
 inline std::expected<wire::DesktopSnapshotResult, MessageError> decodeDesktopSnapshotResult(std::string_view bytes) {
-    if (bytes.empty() || bytes.size() > kMaximumSnapshotBytes + 4096) {
-        return std::unexpected(MessageError::kTooLarge);
+    auto parsed = parseBoundedProto<wire::DesktopSnapshotResult>(bytes, kMaximumSnapshotBytes + 4096, true);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
-    wire::DesktopSnapshotResult result;
-    if (!result.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
-        return std::unexpected(MessageError::kMalformed);
-    }
-    if (!validDesktopSnapshotResult(result)) {
+    if (!validDesktopSnapshotResult(*parsed)) {
         return std::unexpected(MessageError::kInvalidField);
     }
-    return result;
+    return parsed;
 }
 
 inline std::expected<wire::DesktopToolMessage, MessageError> decodeDesktopToolMessage(std::string_view bytes) {
-    if (bytes.empty() || bytes.size() > kMaximumSnapshotBytes + 16384) {
-        return std::unexpected(MessageError::kTooLarge);
+    auto parsed = parseBoundedProto<wire::DesktopToolMessage>(bytes, kMaximumSnapshotBytes + 16384, true);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
-    wire::DesktopToolMessage message;
-    if (!message.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
-        return std::unexpected(MessageError::kMalformed);
-    }
+    const auto& message = *parsed;
     switch (message.body_case()) {
     case wire::DesktopToolMessage::kSnapshotRequest:
         if (!validDesktopSnapshotStart(message.snapshot_request())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return message;
+        return parsed;
     case wire::DesktopToolMessage::kSnapshotResult:
         if (!validDesktopSnapshotResult(message.snapshot_result())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return message;
+        return parsed;
     case wire::DesktopToolMessage::kActionRequest:
         if (!validDesktopActionRequest(message.action_request())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return message;
+        return parsed;
     case wire::DesktopToolMessage::kActionResult:
         if (!validDesktopActionResult(message.action_result())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return message;
+        return parsed;
     default:
         return std::unexpected(MessageError::kMissingBody);
     }

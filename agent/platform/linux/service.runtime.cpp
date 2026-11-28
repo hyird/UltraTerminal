@@ -33,6 +33,15 @@ const char* systemctlPath() {
 }
 
 int runSystemctl(std::initializer_list<const char*> args, std::string* capturedStdout = nullptr) {
+    const char* exe = systemctlPath();
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe));
+    for (const char* arg : args) {
+        argv.push_back(const_cast<char*>(arg));
+    }
+    argv.push_back(nullptr);
+
     int pipeFds[2]{-1, -1};
     if (capturedStdout && ::pipe2(pipeFds, O_CLOEXEC) != 0) {
         throw std::system_error(errno, std::system_category(), "pipe2");
@@ -48,16 +57,11 @@ int runSystemctl(std::initializer_list<const char*> args, std::string* capturedS
     if (pid == 0) {
         if (capturedStdout) {
             ::close(pipeFds[0]);
-            ::dup2(pipeFds[1], STDOUT_FILENO);
+            if (::dup2(pipeFds[1], STDOUT_FILENO) < 0) {
+                ::_exit(127);
+            }
             ::close(pipeFds[1]);
         }
-        std::vector<char*> argv;
-        const char* exe = systemctlPath();
-        argv.push_back(const_cast<char*>(exe));
-        for (const char* arg : args) {
-            argv.push_back(const_cast<char*>(arg));
-        }
-        argv.push_back(nullptr);
         ::execv(exe, argv.data());
         ::_exit(127);
     }

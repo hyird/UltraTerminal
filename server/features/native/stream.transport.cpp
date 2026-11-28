@@ -1,5 +1,6 @@
 #include "stream.transport.h"
 
+#include <array>
 #include <asio/read.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/use_awaitable.hpp>
@@ -14,7 +15,14 @@ namespace ultraterimal::server {
 namespace {
 class TlsStream final : public NativeStream {
   public:
-    TlsStream(asio::ip::tcp::socket socket, asio::ssl::context& context) : socket_(std::move(socket), context) {}
+    TlsStream(asio::ip::tcp::socket socket, asio::ssl::context& context) : socket_(std::move(socket), context) {
+        asio::error_code ignored;
+        const auto endpoint = socket_.next_layer().remote_endpoint(ignored);
+        if (!ignored) {
+            peerAddress_ = endpoint.address().to_string();
+        }
+    }
+    std::string remoteAddress() const override { return peerAddress_; }
     asio::awaitable<void> handshake() override {
         socket_.next_layer().set_option(asio::ip::tcp::no_delay(true));
         co_await socket_.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
@@ -31,6 +39,13 @@ class TlsStream final : public NativeStream {
     asio::awaitable<void> write(std::span<const std::byte> bytes) override {
         co_await asio::async_write(socket_, asio::buffer(bytes.data(), bytes.size()), asio::use_awaitable);
     }
+    asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
+        const std::array<asio::const_buffer, 2> buffers{
+            asio::buffer(header.data(), header.size()),
+            asio::buffer(payload.data(), payload.size()),
+        };
+        co_await asio::async_write(socket_, buffers, asio::use_awaitable);
+    }
     void cancel() override {
         asio::error_code ignored;
         socket_.lowest_layer().cancel(ignored);
@@ -40,6 +55,7 @@ class TlsStream final : public NativeStream {
 
   private:
     asio::ssl::stream<asio::ip::tcp::socket> socket_;
+    std::string peerAddress_;
 };
 } // namespace
 std::unique_ptr<NativeStream> makeTlsStream(asio::ip::tcp::socket socket, asio::ssl::context& context) { return std::make_unique<TlsStream>(std::move(socket), context); }

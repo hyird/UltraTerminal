@@ -1,15 +1,18 @@
 #include "quic.transport.h"
 
 #include <algorithm>
+#include <array>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <chrono>
+#include <cstring>
 #include <limits>
-#include <set>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -24,8 +27,12 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{nullptr, SSL_CTX_free};
     std::unique_ptr<SSL, decltype(&SSL_free)> listener{nullptr, SSL_free};
     std::function<void(std::unique_ptr<NativeStream>)> accepted;
-    std::set<asio::steady_timer*> waiters;
-    std::set<SSL*> connections;
+    struct Waiter {
+        SSL* connection = nullptr;
+        asio::steady_timer* timer = nullptr;
+    };
+    std::vector<Waiter> waiters;
+    std::vector<SSL*> connections;
     std::string alpn;
     bool stopped = false;
 
@@ -58,9 +65,28 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             throw std::runtime_error("Native QUIC listen failed");
         }
     }
+    void addConnection(SSL* connection) {
+        if (std::find(connections.begin(), connections.end(), connection) == connections.end()) {
+            connections.push_back(connection);
+        }
+    }
+    void removeConnection(SSL* connection) {
+        const auto it = std::find(connections.begin(), connections.end(), connection);
+        if (it != connections.end()) {
+            *it = connections.back();
+            connections.pop_back();
+        }
+    }
+    void wakeConnection(SSL* connection) {
+        for (const auto& entry : waiters) {
+            if (entry.connection == connection) {
+                entry.timer->cancel();
+            }
+        }
+    }
     void wake() {
-        for (auto* waiter : waiters) {
-            waiter->cancel();
+        for (const auto& entry : waiters) {
+            entry.timer->cancel();
         }
     }
     void stop() {
@@ -82,11 +108,11 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 SSL_set_event_handling_mode(connection_.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
                 throw std::runtime_error("Cannot configure nonblocking QUIC stream");
             }
-            owner_->connections.insert(connection_.get());
+            owner_->addConnection(connection_.get());
         }
         ~Stream() override {
             abortConnection();
-            owner_->connections.erase(connection_.get());
+            owner_->removeConnection(connection_.get());
             owner_->timer.cancel();
         }
         asio::awaitable<void> handshake() override {
@@ -141,6 +167,19 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 }
             }
         }
+        asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
+            if (header.size() + payload.size() <= 4096) {
+                std::array<std::byte, 4096> combined{};
+                std::memcpy(combined.data(), header.data(), header.size());
+                if (!payload.empty()) {
+                    std::memcpy(combined.data() + header.size(), payload.data(), payload.size());
+                }
+                co_await write(std::span<const std::byte>(combined.data(), header.size() + payload.size()));
+                co_return;
+            }
+            co_await write(header);
+            co_await write(payload);
+        }
         void cancel() override {
             if (closed_) {
                 return;
@@ -186,7 +225,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             (void)SSL_shutdown_ex(connection_.get(), SSL_SHUTDOWN_FLAG_NO_BLOCK | SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, nullptr, 0);
             (void)SSL_handle_events(connection_.get());
             // This tick can process other connections on the shared socket.
-            owner_->wake();
+            owner_->wakeConnection(connection_.get());
         }
         void requireOpen() const {
             if (closed_ || owner_->stopped) {
@@ -206,11 +245,20 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         }
         asio::awaitable<void> wait(asio::steady_timer& timer, std::chrono::steady_clock::time_point deadline) {
             timer.expires_at(deadline);
-            owner_->waiters.insert(&timer);
+            owner_->waiters.push_back({connection_.get(), &timer});
             struct Registration {
                 State& owner;
                 asio::steady_timer* timer;
-                ~Registration() { owner.waiters.erase(timer); }
+                ~Registration() {
+                    auto& list = owner.waiters;
+                    for (std::size_t i = 0; i < list.size(); ++i) {
+                        if (list[i].timer == timer) {
+                            list[i] = list.back();
+                            list.pop_back();
+                            break;
+                        }
+                    }
+                }
             } registration{*owner_, &timer};
             asio::error_code ignored;
             co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
@@ -228,7 +276,11 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                     throw std::runtime_error("Native QUIC listener failed");
                 }
                 while (auto* connection = SSL_accept_connection(self->listener.get(), SSL_ACCEPT_CONNECTION_NO_BLOCK)) {
-                    self->accepted(std::make_unique<Stream>(self, connection));
+                    try {
+                        self->accepted(std::make_unique<Stream>(self, connection));
+                    } catch (const std::exception&) {
+                        SSL_free(connection);
+                    }
                 }
                 for (auto* connection : self->connections) {
                     (void)SSL_handle_events(connection);
@@ -252,8 +304,11 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 asio::error_code socketError, timerError;
                 using namespace asio::experimental::awaitable_operators;
                 const auto event = co_await (self->socket.async_wait(writeDesired ? asio::ip::udp::socket::wait_write : asio::ip::udp::socket::wait_read, asio::redirect_error(asio::use_awaitable, socketError)) || self->timer.async_wait(asio::redirect_error(asio::use_awaitable, timerError)));
-                if (event.index() == 0 && socketError && !self->stopped) {
-                    throw std::system_error(socketError);
+                if (event.index() == 0 && socketError && !self->stopped && socketError != asio::error::operation_aborted) {
+                    asio::steady_timer backoff(self->socket.get_executor());
+                    backoff.expires_after(std::chrono::milliseconds(20));
+                    asio::error_code ignored;
+                    co_await backoff.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
                 }
             }
         } catch (...) {

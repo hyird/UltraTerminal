@@ -1,7 +1,7 @@
 import { Navigate, Outlet, Route, Routes } from "react-router";
 import { DesktopProvider, useDesktops } from "./store/desktops";
 import { useAuth } from "./store/auth";
-import { DeviceProvider } from "./pages/devices/device_state";
+import { DeviceProvider } from "./store/devices";
 import { AppShell } from "./layout/app_shell";
 import { OverviewPage } from "./pages/overview";
 import { DevicesPage, DeviceGrantsPage } from "./pages/devices";

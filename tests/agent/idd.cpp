@@ -1,5 +1,7 @@
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <stdexcept>
 #include <vector>
 
 #include "platform/windows/idd/idd_shared.protocol.h"
@@ -7,6 +9,14 @@
 #include "platform/windows/idd_topology.transport.h"
 
 using namespace ultraterimal::agent;
+
+namespace {
+void require(bool condition) {
+    if (!condition) {
+        throw std::runtime_error("IDD invariant failed");
+    }
+}
+} // namespace
 
 int main() {
     // 1. Adapter classification tests
@@ -93,5 +103,106 @@ int main() {
     assert(!parseInfDriverVersion("[Version]\nDriverVer=11/28/2026,1..0\n").has_value());
     assert(!parseInfDriverVersion("[Version]\nDriverVer=11/28/2026,invalid\n").has_value());
     assert(!parseInfDriverVersion("[Strings]\nDriverVer=11/28/2026,1.0.0.0\n").has_value());
+
+    // 5. Shared-memory version, triple-slot count, and seqlock snapshot invariants
+    static_assert(idd::kShmVersion == 3u);
+    static_assert(idd::kSlotCount == 3u);
+    require(idd::kShmVersion == 3u);
+    require(idd::kSlotCount == 3u);
+    {
+        std::array<idd::SlotMetadata, idd::kSlotCount> slots{};
+        auto& slot = slots[2];
+        slot.writeSeq.store(1u, std::memory_order_release);
+        slot.frameSeq = 42u;
+        slot.width = 1920u;
+        slot.height = 1080u;
+        slot.pitch = 1920u * 4u;
+        slot.format = idd::kFormatBgra8;
+        slot.qpcTicks = 987654u;
+        slot.dirtyRowBegin = 10u;
+        slot.dirtyRowEnd = 20u;
+        slot.fullFrame = 0u;
+        slot.changedPixels = 19200u;
+        slot.writeSeq.store(2u, std::memory_order_release);
+
+        const auto seq1 = slot.writeSeq.load(std::memory_order_acquire);
+        const auto snap = slot.snapshot();
+        const auto seq2 = slot.writeSeq.load(std::memory_order_acquire);
+        require((seq1 & 1u) == 0u && seq1 == 2u && seq1 == seq2);
+        require(snap.frameSeq == 42u && snap.width == 1920u && snap.height == 1080u);
+        require(snap.pitch == 1920u * 4u && snap.format == idd::kFormatBgra8);
+        require(snap.qpcTicks == 987654u && snap.dirtyRowBegin == 10u && snap.dirtyRowEnd == 20u);
+        require(snap.fullFrame == 0u && snap.changedPixels == 19200u);
+    }
+
+    // 6. Unpainted transition frame detector tests
+    {
+        const auto makeFrame = [](std::uint32_t w, std::uint32_t h, std::uint8_t b, std::uint8_t g, std::uint8_t r) {
+            std::vector<std::uint8_t> buf(static_cast<std::size_t>(w) * h * 4u, 0u);
+            for (std::size_t i = 0; i < buf.size(); i += 4u) {
+                buf[i] = b;
+                buf[i + 1u] = g;
+                buf[i + 2u] = r;
+                buf[i + 3u] = 255u;
+            }
+            return buf;
+        };
+        const auto fillRect = [](std::vector<std::uint8_t>& buf, std::uint32_t w,
+                                 std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1,
+                                 std::uint8_t b, std::uint8_t g, std::uint8_t r) {
+            for (std::uint32_t y = y0; y < y1; ++y) {
+                for (std::uint32_t x = x0; x < x1; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+                    buf[off] = b;
+                    buf[off + 1u] = g;
+                    buf[off + 2u] = r;
+                    buf[off + 3u] = 255u;
+                }
+            }
+        };
+        constexpr std::uint32_t W = 200u, H = 200u, P = W * 4u;
+        // Normal non-black desktop frame -> false
+        {
+            const auto frame = makeFrame(W, H, 120u, 80u, 40u);
+            require(!idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // All-black (0,0,0) init frame -> true
+        {
+            const auto frame = makeFrame(W, H, 0u, 0u, 0u);
+            require(idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // Pure-black interior with non-black bottom taskbar strip -> true
+        {
+            auto frame = makeFrame(W, H, 0u, 0u, 0u);
+            fillRect(frame, W, 0u, H - 24u, W, H, 32u, 48u, 64u);
+            require(idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // Non-black top-left interior with pure-black right AND bottom borders -> true
+        {
+            auto frame = makeFrame(W, H, 0u, 0u, 0u);
+            fillRect(frame, W, 0u, 0u, 160u, 160u, 100u, 150u, 200u);
+            require(idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // Non-black interior with only dark-gray (#1e1e1e) borders -> false
+        {
+            auto frame = makeFrame(W, H, 0x1eu, 0x1eu, 0x1eu);
+            fillRect(frame, W, 0u, 0u, 160u, 160u, 100u, 150u, 200u);
+            require(!idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // Non-black interior with black right edge only (non-black bottom taskbar) -> false
+        {
+            auto frame = makeFrame(W, H, 100u, 150u, 200u);
+            fillRect(frame, W, W - 20u, 0u, W, H - 24u, 0u, 0u, 0u);
+            require(!idd::isLikelyUnpaintedTransitionFrame(frame, W, H, P));
+        }
+        // Small/invalid dimensions or undersized buffer -> false
+        {
+            const auto small = makeFrame(32u, 32u, 0u, 0u, 0u);
+            require(!idd::isLikelyUnpaintedTransitionFrame(small, 32u, 32u, 32u * 4u));
+            const auto tiny = std::vector<std::uint8_t>(100u, 0u);
+            require(!idd::isLikelyUnpaintedTransitionFrame(tiny, W, H, P));
+            require(!idd::isLikelyUnpaintedTransitionFrame(makeFrame(W, H, 0u, 0u, 0u), W, H, P - 4u));
+        }
+    }
     return 0;
 }

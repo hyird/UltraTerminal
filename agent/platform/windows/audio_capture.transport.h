@@ -19,6 +19,7 @@ class WindowsAudioCapture {
     void closeEndpoint() noexcept;
     bool isOpen() const noexcept;
     void* deviceChangeHandle() const noexcept;
+    void* sampleReadyHandle() const noexcept;
     void resetDeviceChangeEvent() noexcept;
 
   private:

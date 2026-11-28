@@ -157,6 +157,10 @@ class SharedMemoryPublisher {
         return region_ && region_->header.frameSeq.load(std::memory_order_acquire) == 0;
     }
 
+    bool hasPublishedFrame() const noexcept {
+        return region_ && region_->header.frameSeq.load(std::memory_order_relaxed) != 0;
+    }
+
     bool pollCustomModeRequest(UINT& outWidth, UINT& outHeight, std::uint32_t& outSeq) noexcept {
         ensureOpen();
         if (!region_) {
@@ -220,7 +224,12 @@ class SharedMemoryPublisher {
         if (totalBytes > kMaxFrameBytes || pitch < rowBytes) {
             return;
         }
-        const std::uint32_t nextSlot = 1u - (region_->header.activeSlot.load(std::memory_order_relaxed) & 1u);
+        const std::uint32_t currentSlot = region_->header.activeSlot.load(std::memory_order_relaxed) % kSlotCount;
+        const std::uint32_t nextSlot = (currentSlot + 1u) % kSlotCount;
+        auto& slot = region_->header.slots[nextSlot];
+        slot.writeSeq.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_release);
+
         auto* dst = region_->pixels[nextSlot];
         const auto copyStart = std::chrono::steady_clock::now();
         if (pitch == rowBytes) {
@@ -236,7 +245,6 @@ class SharedMemoryPublisher {
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - copyStart).count());
         const auto ticks = queryQpcTicks();
         const auto seq = region_->header.frameSeq.load(std::memory_order_relaxed) + 1u;
-        auto& slot = region_->header.slots[nextSlot];
         slot.frameSeq = seq;
         slot.qpcTicks = ticks;
         slot.width = width;
@@ -250,6 +258,7 @@ class SharedMemoryPublisher {
         slot.inSystemMemory = inSysMem ? 1u : 0u;
         slot.acquireMicroseconds = acquireUs;
         slot.copyMicroseconds = externalCopyUs ? externalCopyUs : measuredCopyUs;
+        slot.writeSeq.fetch_add(1u, std::memory_order_release);
 
         region_->header.width.store(width, std::memory_order_relaxed);
         region_->header.height.store(height, std::memory_order_relaxed);
@@ -449,7 +458,9 @@ class SwapChainProcessor {
                     break;
                 }
                 const auto dirty = queryDirtyBand(meta.DirtyRectCount, sysInfo.Width, sysInfo.Height);
-                cacheFrame(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch, sysInfo.Format);
+                if (!publisher.hasPublishedFrame()) {
+                    cacheFrame(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch, sysInfo.Format);
+                }
                 publisher.publish(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch,
                                   sysInfo.Format, true, acqUs, 0, dirty);
                 (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
@@ -501,7 +512,9 @@ class SwapChainProcessor {
                         if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
                             const auto mapUs = static_cast<std::uint32_t>(
                                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - mapStart).count());
-                            cacheFrame(mapped.pData, desc.Width, desc.Height, mapped.RowPitch, desc.Format);
+                            if (!publisher.hasPublishedFrame()) {
+                                cacheFrame(mapped.pData, desc.Width, desc.Height, mapped.RowPitch, desc.Format);
+                            }
                             publisher.publish(mapped.pData, desc.Width, desc.Height, mapped.RowPitch,
                                               desc.Format, false, acqUs, mapUs, dirty);
                             context->Unmap(staging.Get(), 0);
@@ -630,6 +643,8 @@ void EvtMonitorContextCleanup(WDFOBJECT object) noexcept {
 }
 
 NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
+    constexpr GUID kVirtualMonitorContainerId = {
+        0x8a5b3c1du, 0x4e2fu, 0x4a9bu, {0x9cu, 0x7du, 0x2eu, 0x1fu, 0x6au, 0x8bu, 0x3cu, 0x4du}};
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, MonitorContext);
     attr.EvtCleanupCallback = EvtMonitorContextCleanup;
@@ -642,7 +657,7 @@ NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
     info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
     info.MonitorDescription.DataSize = 0;
     info.MonitorDescription.pData = nullptr;
-    CoCreateGuid(&info.MonitorContainerId);
+    info.MonitorContainerId = kVirtualMonitorContainerId;
 
     IDARG_IN_MONITORCREATE createIn{};
     createIn.ObjectAttributes = &attr;

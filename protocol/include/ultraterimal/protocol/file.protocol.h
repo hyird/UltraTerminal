@@ -19,9 +19,7 @@ inline constexpr std::uint32_t kMaximumArchiveDepth = 64;
 inline constexpr std::uint64_t kMaximumArchiveBytes = 16ULL * 1024 * 1024 * 1024;
 
 inline bool validTransferId(std::string_view value) noexcept {
-    return value.size() == 64 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+    return validHexToken64(value);
 }
 
 inline bool validFilePathText(std::string_view value, bool allowEmpty) noexcept {
@@ -61,34 +59,32 @@ inline std::string_view fileErrorCodeName(wire::FileErrorCode code) noexcept {
 }
 
 inline std::expected<wire::FileTransferFrame, MessageError> decodeFileTransferFrame(std::string_view bytes) {
-    if (bytes.empty() || bytes.size() > kMaximumFileTransferFrameBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+    auto parsed = parseBoundedProto<wire::FileTransferFrame>(bytes, kMaximumFileTransferFrameBytes, true);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
-    wire::FileTransferFrame frame;
-    if (!frame.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
-        return std::unexpected(MessageError::kMalformed);
-    }
+    auto& frame = *parsed;
     switch (frame.body_case()) {
     case wire::FileTransferFrame::kHello:
         if (!validTransferId(frame.hello().transfer_id())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return frame;
+        return parsed;
     case wire::FileTransferFrame::kMeta:
         if (frame.meta().filename().size() > 512 || frame.meta().filename().find('\0') != std::string::npos) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return frame;
+        return parsed;
     case wire::FileTransferFrame::kChunk:
         if (frame.chunk().data().size() > kFileTransferChunkBytes) {
             return std::unexpected(MessageError::kTooLarge);
         }
-        return frame;
+        return parsed;
     case wire::FileTransferFrame::kFinish:
         if (!wire::FileErrorCode_IsValid(frame.finish().error())) {
             return std::unexpected(MessageError::kInvalidField);
         }
-        return frame;
+        return parsed;
     default:
         return std::unexpected(MessageError::kMissingBody);
     }

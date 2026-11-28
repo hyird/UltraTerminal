@@ -101,7 +101,12 @@ struct MediaEncoder::State {
         std::shared_ptr<std::atomic_bool> available = std::make_shared<std::atomic_bool>(true);
         ComPtr<IMFAsyncCallback> released;
     };
+    struct CachedInputView {
+        ID3D11Texture2D* texture = nullptr;
+        ComPtr<ID3D11VideoProcessorInputView> view;
+    };
     std::array<Surface, 4> surfaces;
+    std::vector<CachedInputView> inputViews;
 
     explicit State(MediaEncoderConfig settings, ID3D11Device* graphicsDevice) : config(settings), device(graphicsDevice) {
         if (settings.width < 16 || settings.height < 16 || settings.width % 2 || settings.height % 2 ||
@@ -361,10 +366,25 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Text
         if (!surface.available->exchange(false, std::memory_order_acquire)) {
             continue;
         }
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
-        inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11VideoProcessorInputView> view;
-        auto status = state.videoDevice->CreateVideoProcessorInputView(bgra, state.processorEnumerator.Get(), &inputDescription, &view);
+        for (auto it = state.inputViews.begin(); it != state.inputViews.end(); ++it) {
+            if (it->texture == bgra) {
+                view = it->view;
+                break;
+            }
+        }
+        HRESULT status = S_OK;
+        if (!view) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDescription{};
+            inputDescription.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            status = state.videoDevice->CreateVideoProcessorInputView(bgra, state.processorEnumerator.Get(), &inputDescription, &view);
+            if (SUCCEEDED(status) && view) {
+                if (state.inputViews.size() >= 8) {
+                    state.inputViews.erase(state.inputViews.begin());
+                }
+                state.inputViews.push_back({bgra, view});
+            }
+        }
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = view.Get();
@@ -382,7 +402,11 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Text
             surface.available->store(true, std::memory_order_release);
             return std::unexpected(status);
         }
-        return encodeBuffer(buffer.Get(), timestampMicroseconds, forceKeyFrame, surface.released.Get());
+        auto encoded = encodeBuffer(buffer.Get(), timestampMicroseconds, forceKeyFrame, surface.released.Get());
+        if (!encoded) {
+            surface.available->store(true, std::memory_order_release);
+        }
+        return encoded;
     }
     return std::unexpected(MF_E_NOTACCEPTING); // Bounded pool, never overwrite a live MFT input.
 }

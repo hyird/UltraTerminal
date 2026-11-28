@@ -21,8 +21,11 @@ bool isDisplayUltraterimalIdd(std::wstring_view displayDeviceName) noexcept;
 // Ensures Ultraterimal Virtual Display is the sole active primary monitor when
 // the machine has no active real hardware GPU monitor (headless or software/VM
 // display only). Leaves machines with real hardware GPU monitors untouched.
-// Returns true if Ultraterimal Virtual Display is now the sole active primary.
-bool ensureIddPrimaryIfSoftwareDisplay() noexcept;
+// When requestedWidth/requestedHeight form a valid custom mode, prefers that
+// resolution during takeover so the desktop does not briefly switch through
+// 1920x1080. Returns true if Ultraterimal Virtual Display is now the sole active
+// primary.
+bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth = 0, std::uint32_t requestedHeight = 0) noexcept;
 
 // Restores the non-IDD active display topology (or re-enables available non-IDD
 // monitors from QDC_ALL_PATHS when no saved snapshot exists) so VNC or physical

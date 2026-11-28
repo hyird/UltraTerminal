@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "features/connection/connection.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "platform/platform.transport.h"
 #include "platform/windows/desktop_launch.transport.h"
 #include "platform/windows/handle.types.h"
@@ -142,12 +143,9 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
     }
 
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumSnapshotBytes + 4096, wire::NativeConnect::DESKTOP_SNAPSHOT);
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::seconds(20));
-    deadline.async_wait([transport](std::error_code error) {
-        if (!error) {
-            transport->cancel();
-        }
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(std::chrono::seconds(20), [transport] {
+        transport->cancel();
     });
     try {
         const auto credential = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
@@ -155,10 +153,10 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
                                  }))).take_value());
         co_await transport->connect(credential);
         co_await transport->send(result.SerializeAsString());
-        deadline.cancel();
+        deadline.disarm();
         co_await transport->close();
     } catch (...) {
-        deadline.cancel();
+        deadline.disarm();
         transport->cancel();
     }
 }

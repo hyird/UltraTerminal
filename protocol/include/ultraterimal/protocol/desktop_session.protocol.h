@@ -22,10 +22,11 @@ inline wire::DesktopSessionCapabilities desktopSessionCapabilities(bool desktopA
     offer.set_features(kDesktopInputFreshness | (desktopAudio ? kDesktopAudio : 0));
     return offer;
 }
-inline DesktopSessionAgreement negotiateDesktopSession(const wire::DesktopSessionCapabilities& peer) {
+inline DesktopSessionAgreement negotiateDesktopSession(const wire::DesktopSessionCapabilities& peer, bool desktopAudio = false) {
     if (!validDesktopSessionCapabilities(peer) || peer.minimum_version() > kDesktopSessionVersion || peer.maximum_version() < kDesktopSessionVersion) {
         return {};
     }
-    return {kDesktopSessionVersion, peer.features() & kDesktopInputFreshness};
+    const std::uint64_t supported = kDesktopInputFreshness | (desktopAudio ? kDesktopAudio : 0);
+    return {kDesktopSessionVersion, peer.features() & supported};
 }
 } // namespace ultraterimal::protocol

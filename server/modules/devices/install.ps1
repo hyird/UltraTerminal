@@ -6,7 +6,11 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'This installer requires Windows x64 PowerShell.' }
 if ($utOrigin -cnotmatch '^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$' -or $utDevice -cnotmatch '^d-[0-9a-f]{64}$' -or ($utCode -ne '' -and $utCode -cnotmatch '^[0-9a-f]{64}$')) { throw 'Invalid installation command. Copy it again from device management.' }
 if (-not $utCode) { throw 'This installer requires a valid single-use enrollment code. Copy a new installation command or trigger an online upgrade from device management.' }
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$tlsProtocols = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
+    $tlsProtocols = $tlsProtocols -bor [Net.SecurityProtocolType]::Tls13
+}
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor $tlsProtocols
 $authBody = @{ device_id = $utDevice; code = $utCode } | ConvertTo-Json -Compress
 $manifest = Invoke-RestMethod -Method Post -Uri ($utOrigin + '/api/install/manifest') -ContentType 'application/json' -Body $authBody
 if ($manifest.file -cnotmatch '^ultraterimal-agent-[0-9]+\.[0-9]+\.[0-9]+\.msi$' -or $manifest.sha256 -cnotmatch '^[0-9A-Fa-f]{64}$') { throw 'Invalid installer manifest' }

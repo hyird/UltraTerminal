@@ -1,9 +1,10 @@
 import { ultraterimal } from "../../generated/session";
 import type { DesktopTicket, DesktopPerformance } from "./desktop.types";
+import { DesktopCursorController } from "./desktop_cursor.session";
 import {
-  DesktopVisibleFrameGaps,
-  visibleFrameTiming,
-} from "./visible_frames.session";
+  DesktopMetricsTracker,
+  type DesktopMetricsContext,
+} from "./desktop_metrics.session";
 import { DesktopInput } from "./input.session";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
@@ -68,35 +69,22 @@ export class DesktopSession {
   private cancelDecoderProbe: (() => void) | undefined;
   private readonly rejectedCodecs = new Set<ultraterimal.wire.VideoCodec>();
   private livenessDeadline: ReturnType<typeof setTimeout> | undefined;
-  private cursorShape: ImageData | null = null;
-  private cursorShapeVersion = 0;
-  private hotspot = { x: 0, y: 0 };
-  private cursor = { x: 0, y: 0, visible: false };
-  private drawnCursor: { x: number; y: number; shape: ImageData } | null = null;
-  private readonly cursorDataUrlCache = new Map<string, string>();
+  private readonly cursorController: DesktopCursorController;
+  private readonly metrics = new DesktopMetricsTracker();
   private context: CanvasRenderingContext2D;
-  private cursorContext: CanvasRenderingContext2D;
   private viewportResize: ResizeObserver | undefined;
   private visibility = new AbortController();
   private displayedFrame = 0;
   private observedFrame = 0;
-  private readonly visibleFrameGaps = new DesktopVisibleFrameGaps();
-  private renderReportAt = 0;
-  private observationAnimation: number | undefined;
   private visible = true;
   private scaleMode: "native" | "fit" = "fit";
-  private decodeMicroseconds = 0;
   private resizeSequence = 0;
   private resizePending = false;
   private queuedResize: { width: number; height: number } | null = null;
   private lastProbeNonce = 0;
   private lastAcceptedResponseNonce = 0;
   private resizeDeadline: ReturnType<typeof setTimeout> | undefined;
-  private startedAt = performance.now();
-  private firstFrameMilliseconds: number | null = null;
-  private displayedCount = 0;
-  private presentedCount = 0;
-  private decodeTotal = 0;
+  private hasDisplayedFrame = false;
   private codec = "";
   private readonly optimization = new DesktopVideoContract();
   private optimizationV2 = false;
@@ -115,9 +103,6 @@ export class DesktopSession {
   ];
   private rejectedGeneration = 0;
   private capabilitiesAccepted = false;
-  private videoBytes = 0;
-  private bitrateSince = 0;
-  private bitrateTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly audio: DesktopAudioPlayer;
   private audioMuted: boolean;
   private serverDesktopAudio = false;
@@ -152,11 +137,16 @@ export class DesktopSession {
         "当前浏览器不支持桌面视频解码，请使用新版 Chrome 或 Edge",
       );
     this.context = context;
-    this.cursorContext = cursorContext;
+    this.cursorController = new DesktopCursorController(
+      canvas,
+      cursorContext,
+      overlay,
+      ticket.writeControl,
+    );
     try {
       this.viewportResize = new ResizeObserver(() => {
         this.sizeDesktop();
-        this.updateLocalCursor();
+        this.cursorController.updateLocal(this.stopped);
       });
       this.viewportResize.observe(canvas);
       this.observePixelRatio();
@@ -166,7 +156,7 @@ export class DesktopSession {
       document.addEventListener(
         "visibilitychange",
         () => {
-          this.visibleFrameGaps.clear();
+          this.metrics.clearGaps();
           this.syncAudioControl();
           this.reportDisplay();
         },
@@ -204,7 +194,7 @@ export class DesktopSession {
           const receivedAt = performance.now();
           const data = event.data;
           if (!(data instanceof ArrayBuffer)) {
-            this.fail("桌面接收队列超出限制");
+            this.fail("桌面消息格式无效");
             return;
           }
           let probedConfiguration: Message | undefined;
@@ -382,12 +372,12 @@ export class DesktopSession {
   setVisible(visible: boolean): void {
     if (this.stopped || this.visible === visible) return;
     this.visible = visible;
-    this.visibleFrameGaps.clear();
+    this.metrics.clearGaps();
     if (!visible) {
       this.input?.release();
     } else {
       this.sizeDesktop();
-      this.updateLocalCursor();
+      this.cursorController.updateLocal(this.stopped);
     }
     this.syncAudioControl();
     this.reportDisplay();
@@ -404,7 +394,7 @@ export class DesktopSession {
         qualityFeedback: {
           displayedGeneration: this.generation,
           displayedFrame: this.displayedFrame,
-          decodeMicroseconds: this.decodeMicroseconds,
+          decodeMicroseconds: this.metrics.lastDecodeMicroseconds,
           queueDepth:
             this.pending.size +
             (this.videoChannel?.budget.queuedMessageCount ?? 0),
@@ -460,23 +450,21 @@ export class DesktopSession {
     this.status("正在切换兼容的视频编码…");
   }
   private observeCanvasFrame(): void {
-    if (this.observationAnimation !== undefined || this.stopped) return;
-    const generation = this.generation;
-    this.observationAnimation = requestAnimationFrame((at) => {
-      this.observationAnimation = undefined;
-      if (
-        this.stopped ||
-        generation !== this.generation ||
-        document.hidden ||
-        !this.visible
-      )
-        return;
-      if (this.displayedFrame > this.observedFrame) {
-        this.observedFrame = this.displayedFrame;
-        this.presentedCount++;
-        this.visibleFrameGaps.observe(at);
-      }
-    });
+    this.metrics.observeCanvasFrame(
+      this.stopped,
+      this.visible,
+      this.generation,
+      () => ({
+        stopped: this.stopped,
+        visible: this.visible,
+        generation: this.generation,
+        displayedFrame: this.displayedFrame,
+        observedFrame: this.observedFrame,
+      }),
+      (frame) => {
+        this.observedFrame = frame;
+      },
+    );
   }
   private async receive(
     channel: Channel,
@@ -520,7 +508,6 @@ export class DesktopSession {
       if (channel.purpose === 2) {
         this.serverDesktopAudio = !!message.channelReady.desktopAudio;
         this.syncAudioControl();
-        this.reportCapabilities();
         // The video socket may display a frame before this input socket pairs.
         // Never advertise writable input while its ordered channel is absent.
         this.reportDisplay();
@@ -651,29 +638,7 @@ export class DesktopSession {
       if (message.body !== "cursorUpdate" || !message.cursorUpdate)
         throw new Error("Invalid cursor channel");
       const cursor = wire.CursorUpdate.create(message.cursorUpdate);
-      const rgba = cursor.rgba;
-      this.cursor = { x: cursor.x, y: cursor.y, visible: cursor.visible };
-      if (rgba.length) {
-        const width = integer(cursor.width, 1),
-          height = integer(cursor.height, 1);
-        if (
-          width > 1024 ||
-          height > 1024 ||
-          rgba.length !== width * height * 4 ||
-          cursor.hotspotX >= width ||
-          cursor.hotspotY >= height
-        )
-          throw new Error("Invalid cursor shape");
-        this.cursorShape = new ImageData(
-          new Uint8ClampedArray(rgba),
-          width,
-          height,
-        );
-        this.cursorShapeVersion++;
-        this.hotspot = { x: cursor.hotspotX, y: cursor.hotspotY };
-      }
-      this.updateLocalCursor();
-      this.drawCursor();
+      this.cursorController.applyUpdate(cursor, this.stopped, integer);
       return;
     }
     if (message.body === "videoConfig" && message.videoConfig) {
@@ -759,13 +724,10 @@ export class DesktopSession {
       clearTimeout(this.decodeDeadline);
       this.decodeDeadline = undefined;
       this.pending.clear();
-      if (this.observationAnimation !== undefined)
-        cancelAnimationFrame(this.observationAnimation);
-      this.observationAnimation = undefined;
+      this.metrics.resetGeneration();
       this.generation = generationId;
       this.flushQueuedResize();
       this.displayedFrame = this.observedFrame = 0;
-      this.visibleFrameGaps.clear();
       this.frame = 0;
       this.displayedContentFrame = 0;
       if (
@@ -775,17 +737,17 @@ export class DesktopSession {
         this.overlay.width = video.width;
         this.overlay.height = video.height;
         // Resizing a canvas clears it, including any previously drawn cursor.
-        this.drawnCursor = null;
+        this.cursorController.resetDrawn();
       }
-      if (this.displayedCount === 0) {
+      if (!this.hasDisplayedFrame) {
         this.canvas.width = video.width;
         this.canvas.height = video.height;
       }
       this.canvas.dataset.sourceWidth = String(video.width);
       this.canvas.dataset.sourceHeight = String(video.height);
       this.sizeDesktop();
-      this.updateLocalCursor();
-      this.drawCursor();
+      this.cursorController.updateLocal(this.stopped);
+      this.cursorController.draw();
       const configuration: VideoDecoderConfig = {
         codec: video.codec,
         codedWidth: video.width,
@@ -862,6 +824,10 @@ export class DesktopSession {
                 canvasResized = true;
               }
               this.context.drawImage(frame, 0, 0);
+              if (canvasResized) {
+                this.sizeDesktop();
+                this.cursorController.updateLocal(this.stopped);
+              }
             }
             const canvasSubmitMicroseconds = desktopDuration(
               performance.now() - submitStarted,
@@ -878,6 +844,7 @@ export class DesktopSession {
             const firstDisplay = !this.displayedFrame;
             this.displayedFrame = pending.id;
             this.displayedContentFrame = pending.content;
+            this.hasDisplayedFrame = true;
 
             if (firstDisplay) {
               clearTimeout(this.decodeDeadline);
@@ -896,33 +863,14 @@ export class DesktopSession {
                 `${frame.displayWidth} × ${frame.displayHeight} · ${state}`,
               );
             }
-            this.decodeMicroseconds = Math.min(
-              1000000,
-              Math.round((performance.now() - pending.started) * 1000),
+            this.metrics.recordDecoded(
+              pending.started,
+              firstDisplay,
+              canvasResized,
+              this.metricsSnapshot(),
+              () => this.publishBitrate(),
+              this.performanceSample,
             );
-            this.firstFrameMilliseconds ??= performance.now() - this.startedAt;
-            this.displayedCount++;
-            this.decodeTotal += this.decodeMicroseconds / 1000;
-            this.recordVideoBytes(0);
-            if (firstDisplay || canvasResized) {
-              this.performanceSample({
-                framesPerSecond: 0,
-                decodeMilliseconds: this.decodeMicroseconds / 1000,
-                pendingFrames: this.pending.size,
-                bufferedBytes: this.channels.reduce(
-                  (sum, ch) => sum + ch.socket.bufferedAmount,
-                  0,
-                ),
-                receivedQueueBytes: this.channels.reduce(
-                  (sum, ch) => sum + ch.receive.budget.queuedMessageBytes,
-                  0,
-                ),
-                firstFrameMilliseconds: this.firstFrameMilliseconds,
-                width: this.canvas.width,
-                height: this.canvas.height,
-                codec: this.codec,
-              });
-            }
             this.reportDisplay();
             if (!document.hidden && this.visible) this.observeCanvasFrame();
           } catch {
@@ -979,7 +927,9 @@ export class DesktopSession {
     const timestamp = integer(image.timestampMicroseconds);
     const decoder = this.decoder;
     const generation = this.generation;
-    this.recordVideoBytes(image.data.length);
+    this.metrics.recordVideoBytes(image.data.length, () =>
+      this.publishBitrate(),
+    );
     const submitted = await channel.receive.submitFrame(
       reservation,
       timestamp,
@@ -1044,68 +994,13 @@ export class DesktopSession {
       throw new Error("Video decode admission was cancelled unexpectedly");
     }
   }
-  private drawCursor(): void {
-    const shape =
-      !this.ticket.writeControl && this.cursor.visible
-        ? this.cursorShape
-        : null;
-    const x = this.cursor.x - this.hotspot.x;
-    const y = this.cursor.y - this.hotspot.y;
-    const previous = this.drawnCursor;
-    if (
-      previous &&
-      previous.shape === shape &&
-      previous.x === x &&
-      previous.y === y
-    )
-      return;
-    if (previous) {
-      this.cursorContext.clearRect(
-        previous.x,
-        previous.y,
-        previous.shape.width,
-        previous.shape.height,
-      );
-      this.drawnCursor = null;
-    }
-    if (!shape) return;
-    this.cursorContext.putImageData(shape, x, y);
-    this.drawnCursor = { x, y, shape };
-  }
-  private recordVideoBytes(bytes: number): void {
-    this.videoBytes += bytes;
-    if (this.bitrateTimer !== undefined) return;
-    this.bitrateSince = performance.now();
-    this.bitrateTimer = setTimeout(() => this.publishBitrate(), 1000);
-  }
-  private publishBitrate(): void {
-    this.bitrateTimer = undefined;
-    if (this.stopped) return;
-    const now = performance.now();
-    const bytes = this.videoBytes;
-    this.videoBytes = 0;
-    const elapsed = Math.max(1, now - this.bitrateSince);
-    const frames = this.displayedCount;
-    const presentedFrames = this.presentedCount;
-    const decodeMilliseconds = frames ? this.decodeTotal / frames : null;
-    // An unchanged desktop is not a stalled video stream. Avoid carrying its
-    // idle time into the next visible frame or retaining stale gap metrics.
-    if (!frames && !presentedFrames) this.visibleFrameGaps.clear();
-    const visibleGaps = this.visibleFrameGaps.summary();
-    if (now - this.renderReportAt >= 5000 && this.visible && !document.hidden) {
-      const timing = visibleFrameTiming(
-        visibleGaps,
-        (presentedFrames * 1000) / elapsed,
-      );
-      if (timing) this.reportDisplay(timing);
-      this.renderReportAt = now;
-    }
-    this.bitrate((bytes * 8000) / elapsed);
-    this.performanceSample({
-      // Only count decoded images observed in a visible rAF, not every
-      // drawImage submission that may be overwritten before a paint cycle.
-      framesPerSecond: (presentedFrames * 1000) / elapsed,
-      decodeMilliseconds,
+  private metricsSnapshot(): DesktopMetricsContext {
+    return {
+      stopped: this.stopped,
+      visible: this.visible,
+      generation: this.generation,
+      displayedFrame: this.displayedFrame,
+      observedFrame: this.observedFrame,
       pendingFrames: this.pending.size,
       bufferedBytes: this.channels.reduce(
         (sum, channel) => sum + channel.socket.bufferedAmount,
@@ -1115,16 +1010,19 @@ export class DesktopSession {
         (sum, channel) => sum + channel.receive.budget.queuedMessageBytes,
         0,
       ),
-      firstFrameMilliseconds: this.firstFrameMilliseconds,
-      width: this.canvas.width,
-      height: this.canvas.height,
+      width: this.hasDisplayedFrame ? this.canvas.width : 0,
+      height: this.hasDisplayedFrame ? this.canvas.height : 0,
       codec: this.codec,
-    });
-    this.displayedCount = this.presentedCount = this.decodeTotal = 0;
-    this.bitrateSince = now;
-    // Publish one zero sample after traffic/display stops, then remain idle.
-    if (bytes || frames || presentedFrames)
-      this.bitrateTimer = setTimeout(() => this.publishBitrate(), 1000);
+    };
+  }
+  private publishBitrate(): void {
+    this.metrics.publishBitrate(
+      this.metricsSnapshot(),
+      this.bitrate,
+      this.performanceSample,
+      (timing) => this.reportDisplay(timing),
+      () => this.publishBitrate(),
+    );
   }
   private sizeDesktop(): void {
     const stage = this.canvas.parentElement;
@@ -1159,7 +1057,7 @@ export class DesktopSession {
   setScaleMode(mode: "native" | "fit"): void {
     this.scaleMode = mode;
     this.sizeDesktop();
-    this.updateLocalCursor();
+    this.cursorController.updateLocal(this.stopped);
   }
   private observePixelRatio(): void {
     const query = window.matchMedia(
@@ -1169,56 +1067,11 @@ export class DesktopSession {
       "change",
       () => {
         this.sizeDesktop();
-        this.updateLocalCursor();
+        this.cursorController.updateLocal(this.stopped);
         this.observePixelRatio();
       },
       { once: true, signal: this.visibility.signal },
     );
-  }
-  private updateLocalCursor(): void {
-    if (!this.ticket.writeControl || this.stopped) return;
-    if (!this.cursor.visible) {
-      this.canvas.style.setProperty("--desktop-cursor", "none");
-      return;
-    }
-    if (!this.cursorShape) return;
-    const shape = this.cursorShape;
-    const bounds = this.canvas.getBoundingClientRect();
-    let scaleX = bounds.width / this.overlay.width;
-    let scaleY = bounds.height / this.overlay.height;
-    if (scaleX <= 0 || scaleY <= 0) return;
-    const limit = Math.min(
-      1,
-      128 / (shape.width * scaleX),
-      128 / (shape.height * scaleY),
-    );
-    scaleX *= limit;
-    scaleY *= limit;
-    const renderedWidth = Math.max(1, Math.round(shape.width * scaleX));
-    const renderedHeight = Math.max(1, Math.round(shape.height * scaleY));
-    const x = Math.min(renderedWidth - 1, Math.round(this.hotspot.x * scaleX));
-    const y = Math.min(renderedHeight - 1, Math.round(this.hotspot.y * scaleY));
-    const cacheKey = `${shape.width}x${shape.height}->${renderedWidth}x${renderedHeight}@${x},${y}#${this.cursorShapeVersion}`;
-    let cssCursor = this.cursorDataUrlCache.get(cacheKey);
-    if (!cssCursor) {
-      const source = document.createElement("canvas");
-      source.width = shape.width;
-      source.height = shape.height;
-      source.getContext("2d")?.putImageData(shape, 0, 0);
-      const rendered = document.createElement("canvas");
-      rendered.width = renderedWidth;
-      rendered.height = renderedHeight;
-      rendered
-        .getContext("2d")
-        ?.drawImage(source, 0, 0, renderedWidth, renderedHeight);
-      cssCursor = `url("${rendered.toDataURL()}") ${x} ${y}, default`;
-      if (this.cursorDataUrlCache.size >= 16) {
-        const oldest = this.cursorDataUrlCache.keys().next().value;
-        if (oldest !== undefined) this.cursorDataUrlCache.delete(oldest);
-      }
-      this.cursorDataUrlCache.set(cacheKey, cssCursor);
-    }
-    this.canvas.style.setProperty("--desktop-cursor", cssCursor);
   }
   private completeStartup(): void {
     if (
@@ -1283,7 +1136,7 @@ export class DesktopSession {
         pendingVideoBytes: channel.receive.budget.pendingFrameBytes,
       })),
     });
-    const hadFrame = this.firstFrameMilliseconds !== null;
+    const hadFrame = this.metrics.firstFrame !== null;
     const phase = hadFrame
       ? ""
       : !this.channels.every((channel) => channel.ready)
@@ -1311,21 +1164,13 @@ export class DesktopSession {
     this.input = null;
     this.viewportResize?.disconnect();
     this.visibility.abort();
-    if (this.observationAnimation !== undefined)
-      cancelAnimationFrame(this.observationAnimation);
-    this.observationAnimation = undefined;
-    this.visibleFrameGaps.clear();
-    this.cursorDataUrlCache.clear();
-    this.canvas.style.removeProperty("--desktop-cursor");
+    this.metrics.clear();
     clearTimeout(this.deadline);
     clearTimeout(this.livenessDeadline);
     clearTimeout(this.decodeDeadline);
     this.decodeDeadline = undefined;
     this.livenessDeadline = undefined;
     clearTimeout(this.resizeDeadline);
-    clearTimeout(this.bitrateTimer);
-    this.bitrateTimer = undefined;
-    this.videoBytes = 0;
     for (const { socket, receive } of this.channels) {
       receive.close();
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
@@ -1335,7 +1180,6 @@ export class DesktopSession {
     this.decoder = null;
     this.pending.clear();
     this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    this.cursorContext.clearRect(0, 0, this.overlay.width, this.overlay.height);
-    this.drawnCursor = null;
+    this.cursorController.clear();
   }
 }

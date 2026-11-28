@@ -1,6 +1,7 @@
 import { Button, toast } from "@heroui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "../../components/form";
+import { formatLocalTime } from "../../lib/http";
 import {
   deviceFileDownloadUrl,
   joinRemotePath,
@@ -22,11 +23,6 @@ function formatBytes(bytes: number): string {
     index++;
   }
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[index]}`;
-}
-
-function formatModified(unixSeconds: number): string {
-  if (!unixSeconds) return "-";
-  return new Date(unixSeconds * 1000).toLocaleString();
 }
 
 interface UploadProgressState {
@@ -94,18 +90,35 @@ export function DesktopFilesPanel({
     [deviceId, sessionId],
   );
 
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const uploadLockRef = useRef(false);
+  const currentPathRef = useRef(currentPath);
+  currentPathRef.current = currentPath;
+  const overwritePromptRef = useRef(overwritePrompt);
+  overwritePromptRef.current = overwritePrompt;
+  const unmountingRef = useRef(false);
+
   useEffect(() => {
     mounted.current = true;
+    unmountingRef.current = false;
     void loadDirectory("");
     return () => {
       mounted.current = false;
+      unmountingRef.current = true;
+      overwritePromptRef.current?.resolve(false);
       activeUpload.current?.abort();
     };
   }, [loadDirectory]);
 
   function askOverwrite(file: File, targetPath: string): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      setOverwritePrompt({ file, targetPath, resolve });
+      let settled = false;
+      const settle = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      setOverwritePrompt({ file, targetPath, resolve: settle });
     });
   }
 
@@ -114,64 +127,93 @@ export function DesktopFilesPanel({
       toast.danger("当前为只读会话，无权上传文件");
       return;
     }
-    if (!currentPath) {
+    const targetDir = currentPathRef.current;
+    if (!targetDir) {
       toast.danger("请先进入目标磁盘或文件夹后再上传");
+      return;
+    }
+    if (uploadLockRef.current) {
+      toast.danger("已有文件正在上传，请等待完成");
       return;
     }
     const list = Array.from(files);
     if (!list.length) return;
+    uploadLockRef.current = true;
+    setUploadBusy(true);
     let uploadedAny = false;
-    for (const file of list) {
-      if (!mounted.current) break;
-      const targetPath = joinRemotePath(currentPath, file.name, platform);
-      let overwrite = false;
-      try {
-        const info = await statDeviceFile(deviceId, sessionId, targetPath);
-        if (info.exists) {
-          if (info.directory) {
-            toast.danger(`目标路径“${file.name}”是同名目录，无法覆盖为文件`);
-            continue;
+    try {
+      for (const file of list) {
+        if (!mounted.current) break;
+        const targetPath = joinRemotePath(targetDir, file.name, platform);
+        let overwrite = false;
+        try {
+          const info = await statDeviceFile(deviceId, sessionId, targetPath);
+          if (!mounted.current) break;
+          if (info.exists) {
+            if (info.directory) {
+              toast.danger(`目标路径“${file.name}”是同名目录，无法覆盖为文件`);
+              continue;
+            }
+            const confirmed = await askOverwrite(file, targetPath);
+            if (!mounted.current || !confirmed) {
+              continue;
+            }
+            overwrite = true;
           }
-          const confirmed = await askOverwrite(file, targetPath);
-          if (!confirmed) {
-            continue;
-          }
-          overwrite = true;
-        }
-      } catch (err) {
-        toast.danger(err instanceof Error ? err.message : "检查目标文件失败");
-        continue;
-      }
-
-      setUploading({ name: file.name, loaded: 0, total: file.size });
-      const handle = uploadDeviceFile(
-        deviceId,
-        sessionId,
-        targetPath,
-        file,
-        overwrite,
-        (loaded, total) => {
+        } catch (err) {
           if (mounted.current) {
-            setUploading({ name: file.name, loaded, total });
+            toast.danger(
+              err instanceof Error ? err.message : "检查目标文件失败",
+            );
           }
-        },
-      );
-      activeUpload.current = handle;
-      try {
-        await handle.promise;
-        uploadedAny = true;
-        toast.success(`已上传 ${file.name}`);
-      } catch (err) {
-        toast.danger(
-          err instanceof Error ? err.message : `上传 ${file.name} 失败`,
+          continue;
+        }
+
+        setUploading({ name: file.name, loaded: 0, total: file.size });
+        const handle = uploadDeviceFile(
+          deviceId,
+          sessionId,
+          targetPath,
+          file,
+          overwrite,
+          (loaded, total) => {
+            if (mounted.current) {
+              setUploading({ name: file.name, loaded, total });
+            }
+          },
         );
-      } finally {
-        activeUpload.current = null;
-        if (mounted.current) setUploading(null);
+        let abortedByUser = false;
+        const wrappedHandle = {
+          promise: handle.promise,
+          abort: () => {
+            abortedByUser = true;
+            handle.abort();
+          },
+        };
+        activeUpload.current = wrappedHandle;
+        try {
+          await handle.promise;
+          uploadedAny = true;
+          if (mounted.current) {
+            toast.success(`已上传 ${file.name}`);
+          }
+        } catch (err) {
+          if (mounted.current && !unmountingRef.current && !abortedByUser) {
+            toast.danger(
+              err instanceof Error ? err.message : `上传 ${file.name} 失败`,
+            );
+          }
+        } finally {
+          activeUpload.current = null;
+          if (mounted.current) setUploading(null);
+        }
       }
-    }
-    if (uploadedAny && mounted.current) {
-      void loadDirectory(currentPath);
+      if (uploadedAny && mounted.current) {
+        void loadDirectory(currentPathRef.current);
+      }
+    } finally {
+      uploadLockRef.current = false;
+      if (mounted.current) setUploadBusy(false);
     }
   }
 
@@ -195,11 +237,19 @@ export function DesktopFilesPanel({
           event.preventDefault();
           setDragging(true);
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(event) => {
+          if (
+            event.relatedTarget instanceof Node &&
+            event.currentTarget.contains(event.relatedTarget)
+          ) {
+            return;
+          }
+          setDragging(false);
+        }}
         onDrop={(event) => {
           event.preventDefault();
           setDragging(false);
-          if (event.dataTransfer.files.length && !uploading) {
+          if (event.dataTransfer.files.length && !uploading && !uploadBusy) {
             void handleUploadFiles(event.dataTransfer.files);
           }
         }}
@@ -386,7 +436,7 @@ export function DesktopFilesPanel({
                       {entry.directory ? "文件夹" : formatBytes(entry.size)}
                     </td>
                     <td className="text-muted px-3 py-2 whitespace-nowrap max-sm:hidden">
-                      {formatModified(entry.modifiedUnixSeconds)}
+                      {formatLocalTime(entry.modifiedUnixSeconds, "-")}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
                       <Button

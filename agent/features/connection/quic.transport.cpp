@@ -8,7 +8,6 @@
 #include <asio/use_awaitable.hpp>
 #include <chrono>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -28,7 +27,9 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     asio::ip::udp::socket socket;
     asio::steady_timer connectDeadline;
     asio::steady_timer eventTimer;
-    std::set<asio::steady_timer*> waiters;
+    asio::steady_timer* readWaiter = nullptr;
+    asio::steady_timer* writeWaiter = nullptr;
+    std::string sendBuffer;
     std::uint64_t eventGeneration = 0;
     bool started = false, connected = false, cancelled = false;
     bool reading = false, writing = false;
@@ -60,8 +61,11 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         resolver.cancel();
         connectDeadline.cancel();
         eventTimer.cancel();
-        for (auto* waiter : waiters) {
-            waiter->cancel();
+        if (readWaiter) {
+            readWaiter->cancel();
+        }
+        if (writeWaiter) {
+            writeWaiter->cancel();
         }
         asio::error_code ignored;
         socket.cancel(ignored);
@@ -94,8 +98,11 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                 self->cancel();
                 return;
             }
-            for (auto* waiter : self->waiters) {
-                waiter->cancel();
+            if (self->readWaiter) {
+                self->readWaiter->cancel();
+            }
+            if (self->writeWaiter) {
+                self->writeWaiter->cancel();
             }
             try {
                 self->scheduleEvents();
@@ -106,19 +113,19 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         socket.async_wait(SSL_net_write_desired(connection.get()) ? asio::ip::udp::socket::wait_write : asio::ip::udp::socket::wait_read, ready);
         eventTimer.async_wait(ready);
     }
-    asio::awaitable<bool> wait(Clock::time_point deadline) {
+    asio::awaitable<bool> wait(Clock::time_point deadline, bool write = false) {
         if (cancelled || Clock::now() >= deadline) {
             co_return false;
         }
         if (connected) {
             asio::steady_timer timer(socket.get_executor());
             timer.expires_at(deadline);
-            waiters.insert(&timer);
+            auto*& slot = write ? writeWaiter : readWaiter;
+            slot = &timer;
             struct Registration {
-                State& state;
-                asio::steady_timer* timer;
-                ~Registration() { state.waiters.erase(timer); }
-            } registration{*this, &timer};
+                asio::steady_timer*& slot;
+                ~Registration() { slot = nullptr; }
+            } registration{slot};
             asio::error_code ignored;
             co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
             co_return !cancelled && Clock::now() < deadline;
@@ -152,9 +159,18 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         self->started = true;
         const auto deadline = Clock::now() + std::min(self->config.connectTimeout, std::chrono::seconds(2));
+        auto connectAlive = std::make_shared<bool>(true);
+        struct ConnectTimerGuard {
+            asio::steady_timer& timer;
+            std::shared_ptr<bool> alive;
+            ~ConnectTimerGuard() {
+                *alive = false;
+                timer.cancel();
+            }
+        } connectGuard{self->connectDeadline, connectAlive};
         self->connectDeadline.expires_at(deadline);
-        self->connectDeadline.async_wait([self](const asio::error_code& error) {
-            if (!error) {
+        self->connectDeadline.async_wait([self, connectAlive](const asio::error_code& error) {
+            if (!error && *connectAlive) {
                 self->cancel();
             }
         });
@@ -231,6 +247,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                     co_return false;
                 }
             }
+            *connectAlive = false;
             self->connectDeadline.cancel();
             const unsigned char* selectedAlpn = nullptr;
             unsigned length = 0;
@@ -246,7 +263,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
-    asio::awaitable<void> transfer(char* data, std::size_t size, bool write, Clock::time_point deadline) {
+    asio::awaitable<void> transfer(char* data, std::size_t size, bool write, Clock::time_point deadline, bool flushEvents = true) {
         auto idleDeadline = deadline == Clock::time_point::max() ? deadline : std::min(deadline, Clock::now() + std::chrono::seconds(10));
         while (size) {
             if (!connected || cancelled) {
@@ -259,20 +276,27 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             std::size_t transferred = 0;
             const int result = write ? SSL_write_ex(connection.get(), data, size, &transferred) : SSL_read_ex(connection.get(), data, size, &transferred);
             const int reason = result == 1 ? SSL_ERROR_NONE : SSL_get_error(connection.get(), result);
-            scheduleEvents();
             if (result == 1 && transferred > 0) {
-                // Either API may process incoming datagrams for the other direction.
-                for (auto* waiter : waiters) {
-                    waiter->cancel();
+                // Only wake the opposite direction if buffered progress is actually ready for it.
+                if (write) {
+                    if (readWaiter && SSL_pending(connection.get()) > 0) {
+                        readWaiter->cancel();
+                    }
+                } else if (writeWaiter) {
+                    writeWaiter->cancel();
                 }
                 data += transferred;
                 size -= transferred;
                 idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(10));
                 continue;
             }
-            if ((reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) || !(co_await wait(idleDeadline))) {
+            scheduleEvents();
+            if ((reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) || !(co_await wait(idleDeadline, write))) {
                 throw std::runtime_error("QUIC stream closed or timed out");
             }
+        }
+        if (flushEvents) {
+            scheduleEvents();
         }
     }
     static asio::awaitable<void> close(std::shared_ptr<State> self) {
@@ -311,12 +335,22 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         self->writing = true;
         try {
-            std::string record(reinterpret_cast<const char*>(header->data()), header->size());
-            record += bytes;
             // A record may take longer than the idle-stall window on a lossy
             // path. Keep the operation bounded, but let steady retransmission
             // progress continue for the same assembly budget as downloads.
-            co_await self->transfer(record.data(), record.size(), true, Clock::now() + std::chrono::seconds(60));
+            const auto deadline = Clock::now() + std::chrono::seconds(60);
+            constexpr std::size_t kCoalesceThreshold = 16 * 1024;
+            if (bytes.size() <= kCoalesceThreshold) {
+                self->sendBuffer.clear();
+                self->sendBuffer.reserve(header->size() + bytes.size());
+                self->sendBuffer.append(reinterpret_cast<const char*>(header->data()), header->size());
+                self->sendBuffer.append(bytes);
+                co_await self->transfer(self->sendBuffer.data(), self->sendBuffer.size(), true, deadline);
+            } else {
+                auto headerBytes = *header;
+                co_await self->transfer(reinterpret_cast<char*>(headerBytes.data()), headerBytes.size(), true, deadline, false);
+                co_await self->transfer(bytes.data(), bytes.size(), true, deadline, true);
+            }
             self->writing = false;
         } catch (...) {
             self->writing = false;

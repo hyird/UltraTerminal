@@ -249,8 +249,8 @@ int main() {
         require(!protocol::validateMessage(ready), "SSH stream readiness accepted desktop optimization");
         ready.mutable_channel_ready()->set_continuous_frames(false);
         ready.mutable_channel_ready()->set_desktop_optimization_contract(0);
-        ready.mutable_channel_ready()->set_purpose(wire::VNC_STREAM);
-        require(!protocol::validateMessage(ready), "VNC stream readiness accepted");
+        ready.mutable_channel_ready()->set_purpose(wire::DEVICE_CONTROL);
+        require(!protocol::validateMessage(ready), "Control channel readiness accepted");
         wire::InputEvent input;
         require(!protocol::validateInputEvent(input), "Unspecified input accepted");
         input.set_kind(wire::InputEvent::POINTER_MOVE);
@@ -488,6 +488,46 @@ int main() {
         require(protocol::encodeMessage(actionReq).has_value(), "Valid DesktopActionRequest rejected");
         actionReq.mutable_desktop_action_request()->set_x(1001);
         require(!protocol::encodeMessage(actionReq), "Out-of-range normalized DesktopActionRequest coordinate accepted");
+
+        require(protocol::validIdentifier("abc-DEF_01"), "Valid identifier rejected");
+        require(!protocol::validIdentifier(""), "Empty identifier accepted");
+        require(!protocol::validIdentifier("bad/id"), "Slash identifier accepted");
+        require(protocol::validHexToken64(std::string(64, 'a')), "Valid hex token rejected");
+        require(!protocol::validHexToken64(std::string(64, 'A')), "Uppercase hex token accepted");
+
+        wire::Envelope probe;
+        probe.set_protocol_version(protocol::kVersion);
+        probe.set_session_id("session");
+        probe.set_channel_id("input");
+        probe.set_sequence(10);
+        probe.mutable_desktop_probe()->set_nonce(2);
+        probe.mutable_desktop_probe()->set_accepted_response_nonce(1);
+        require(protocol::encodeMessage(probe).has_value(), "Valid DesktopProbe rejected");
+        probe.set_generation(1);
+        require(!protocol::encodeMessage(probe), "DesktopProbe with generation accepted");
+
+        wire::Envelope refresh;
+        refresh.set_protocol_version(protocol::kVersion);
+        refresh.set_session_id("session");
+        refresh.set_sequence(11);
+        refresh.mutable_request_refresh();
+        require(!protocol::encodeMessage(refresh), "RequestRefresh without channel_id accepted");
+        refresh.set_channel_id("input");
+        refresh.set_generation(2);
+        require(protocol::encodeMessage(refresh).has_value(), "Valid RequestRefresh rejected");
+        refresh.set_frame_id(1);
+        require(!protocol::encodeMessage(refresh), "RequestRefresh with frame_id accepted");
+
+        wire::DesktopToolMessage snap;
+        snap.mutable_snapshot_result()->set_snapshot_id(std::string(64, 'a'));
+        snap.mutable_snapshot_result()->set_success(true);
+        snap.mutable_snapshot_result()->set_error(wire::DESKTOP_TOOL_ERROR_FAILED);
+        snap.mutable_snapshot_result()->set_width(10);
+        snap.mutable_snapshot_result()->set_height(10);
+        snap.mutable_snapshot_result()->set_display_width(10);
+        snap.mutable_snapshot_result()->set_display_height(10);
+        snap.mutable_snapshot_result()->set_png_data("png");
+        require(!protocol::validDesktopSnapshotResult(snap.snapshot_result()), "Snapshot success with non-NONE error accepted");
 
         std::cout << "Protocol bounds, compatibility and channel type checks passed\n";
         return 0;

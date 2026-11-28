@@ -24,6 +24,7 @@
 #include "idd/idd_shared.protocol.h"
 #include "idd_capture.transport.h"
 #include "idd_topology.transport.h"
+#include "win32_platform.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -97,20 +98,6 @@ class DisplayActivity {
   private:
     UniqueHandle request_;
 };
-class ScopedDpiContext {
-  public:
-    ScopedDpiContext() noexcept : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {}
-    ~ScopedDpiContext() {
-        if (previous_) {
-            SetThreadDpiAwarenessContext(previous_);
-        }
-    }
-    ScopedDpiContext(const ScopedDpiContext&) = delete;
-    ScopedDpiContext& operator=(const ScopedDpiContext&) = delete;
-
-  private:
-    DPI_AWARENESS_CONTEXT previous_;
-};
 } // namespace
 struct DesktopCapture::State {
     std::optional<DisplayActivity> activity;
@@ -118,13 +105,15 @@ struct DesktopCapture::State {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGIOutputDuplication> duplication;
     std::array<ComPtr<ID3D11Texture2D>, 2> staging;
+    std::array<std::uint64_t, 2> stagingSerial{0, 0};
     std::size_t stagingIndex = 0;
     ComPtr<ID3D11Texture2D> latest;
     std::optional<CapturedFrame> deferred;
     DXGI_OUTDUPL_DESC description{};
     DXGI_OUTDUPL_POINTER_SHAPE_INFO pointerInfo{};
     DXGI_OUTDUPL_POINTER_POSITION pointerPosition{};
-    std::vector<std::uint8_t> pointerShape;
+    std::shared_ptr<const std::vector<std::uint8_t>> pointerShapeRef;
+    std::uint64_t pointerShapeSerial = 0;
     RECT bounds{};
     std::wstring displayName;
     std::uint64_t desktopGeneration = 0;
@@ -183,8 +172,9 @@ struct DesktopCapture::State {
         }
         return !dirtyRects.empty() && dirtyRects.size() <= 64 && totalArea <= static_cast<std::uint64_t>(width) * height * 3 / 5;
     }
-    ID3D11Texture2D* ensureStaging(const D3D11_TEXTURE2D_DESC& textureDescription) {
-        auto& slot = staging[stagingIndex];
+    std::pair<ID3D11Texture2D*, std::size_t> ensureStaging(const D3D11_TEXTURE2D_DESC& textureDescription) {
+        const std::size_t index = stagingIndex;
+        auto& slot = staging[index];
         stagingIndex = (stagingIndex + 1) % staging.size();
         D3D11_TEXTURE2D_DESC previous{};
         if (slot) {
@@ -195,6 +185,9 @@ struct DesktopCapture::State {
                 for (auto& entry : staging) {
                     entry.Reset();
                 }
+                stagingSerial.fill(0);
+            } else {
+                stagingSerial[index] = 0;
             }
             auto stagingDescription = textureDescription;
             stagingDescription.BindFlags = 0;
@@ -203,12 +196,13 @@ struct DesktopCapture::State {
             stagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             require(device->CreateTexture2D(&stagingDescription, nullptr, &slot), "Create staging texture");
         }
-        return slot.Get();
+        return {slot.Get(), index};
     }
     void copyStagingPixels(const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
-        auto* target = ensureStaging(textureDescription);
+        auto [target, index] = ensureStaging(textureDescription);
         const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
         context->CopyResource(target, source.Get());
+        stagingSerial[index] = sourceSerial;
         if (releaseBeforeMap) {
             context->Flush();
             releaseBeforeMap->release();
@@ -235,12 +229,13 @@ struct DesktopCapture::State {
         }
     }
     void copyStagingRects(const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
-        auto* target = ensureStaging(textureDescription);
+        auto [target, index] = ensureStaging(textureDescription);
         const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
         for (const auto& rect : dirtyRects) {
             const D3D11_BOX box{rect.left, rect.top, 0, rect.right, rect.bottom, 1};
             context->CopySubresourceRegion(target, 0, rect.left, rect.top, 0, source.Get(), 0, &box);
         }
+        stagingSerial[index] = (stagingSerial[index] != 0 && stagingSerial[index] + 1 == sourceSerial) ? sourceSerial : 0;
         if (releaseBeforeMap) {
             context->Flush();
             releaseBeforeMap->release();
@@ -309,14 +304,17 @@ struct DesktopCapture::State {
                 timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
             }
         } else {
-            auto* target = ensureStaging(textureDescription);
+            auto [target, index] = ensureStaging(textureDescription);
+            const bool targetContinuous = stagingSerial[index] != 0 && stagingSerial[index] + 1 == frame.sourceSerial;
+            const bool stagingIncremental = incremental && targetContinuous && rowBegin < rowEnd;
             const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
-            if (incremental && rowBegin < rowEnd) {
+            if (stagingIncremental) {
                 const D3D11_BOX box{0, rowBegin, 0, frame.width, rowEnd, 1};
                 context->CopySubresourceRegion(target, 0, 0, rowBegin, 0, source.Get(), 0, &box);
             } else {
                 context->CopyResource(target, source.Get());
             }
+            stagingSerial[index] = frame.sourceSerial;
             if (releaseBeforeMap) {
                 context->Flush();
                 releaseBeforeMap->release();
@@ -330,7 +328,8 @@ struct DesktopCapture::State {
                 MappedTexture mapping{context.Get(), target};
                 const auto pitch = static_cast<std::size_t>(mapped.RowPitch);
                 consumed = consumer(std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(mapped.pData), pitch * frame.height), pitch,
-                                    frame.width, frame.height, rowBegin, rowEnd, frame.captureEpoch, frame.sourceSerial, incremental);
+                                    frame.width, frame.height, stagingIncremental ? rowBegin : 0u, stagingIncremental ? rowEnd : frame.height,
+                                    frame.captureEpoch, frame.sourceSerial, stagingIncremental);
                 rowsEnded = timing ? Clock::now() : Clock::time_point{};
             }
             if (timing) {
@@ -591,7 +590,7 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
         // activate the software fallback display; re-assert IDD primary and
         // refresh the GDI display name if needed.
         Sleep(150);
-        (void)ensureIddPrimaryIfSoftwareDisplay();
+        (void)ensureIddPrimaryIfSoftwareDisplay(width, height);
         DISPLAY_DEVICEW dd{};
         dd.cb = sizeof(dd);
         for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
@@ -615,6 +614,7 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
         return false;
     }
     if (current.dmPelsWidth == width && current.dmPelsHeight == height) {
+        (void)RedrawWindow(nullptr, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         return true;
     }
     // Preserve orientation, position, depth and refresh rate. The driver must
@@ -627,7 +627,11 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
     }
     current.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
     const DWORD applyFlags = state_->iddCapture ? 0U : (CDS_UPDATEREGISTRY | CDS_GLOBAL);
-    return ChangeDisplaySettingsExW(state_->displayName.c_str(), &current, nullptr, applyFlags, nullptr) == DISP_CHANGE_SUCCESSFUL;
+    if (ChangeDisplaySettingsExW(state_->displayName.c_str(), &current, nullptr, applyFlags, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+        return false;
+    }
+    (void)RedrawWindow(nullptr, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    return true;
 }
 ID3D11Device* DesktopCapture::device() const { return state_->device.Get(); }
 ID3D11Texture2D* DesktopCapture::texture() const { return state_->latest.Get(); }
@@ -704,7 +708,9 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
                 cursorFrame.captureEpoch = state_->captureEpoch;
                 cursorFrame.sourceSerial = state_->sourceSerial;
                 if (state_->cursorSuppression.pollCursorChange(cursorFrame, state_->bounds.left, state_->bounds.top)) {
-                    cursorFrame.stageTiming = timing->stages;
+                    if (timing) {
+                        cursorFrame.stageTiming = timing->stages;
+                    }
                     return cursorFrame;
                 }
             }
@@ -777,7 +783,9 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             cursorFrame.captureEpoch = state_->captureEpoch;
             cursorFrame.sourceSerial = state_->sourceSerial;
             if (state_->cursorSuppression.pollCursorChange(cursorFrame, state_->bounds.left, state_->bounds.top)) {
-                cursorFrame.stageTiming = timing->stages;
+                if (timing) {
+                    cursorFrame.stageTiming = timing->stages;
+                }
                 return cursorFrame;
             }
         }
@@ -824,6 +832,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             for (auto& entry : state_->staging) {
                 entry.Reset();
             }
+            state_->stagingSerial.fill(0);
             auto latestDescription = description;
             latestDescription.Usage = D3D11_USAGE_DEFAULT;
             latestDescription.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -840,15 +849,19 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         if (info.PointerShapeBufferSize > 4 * 1024 * 1024) {
             throw std::runtime_error("Pointer shape exceeds limit");
         }
-        state_->pointerShape.resize(info.PointerShapeBufferSize);
+        auto nextShape = std::make_shared<std::vector<std::uint8_t>>(info.PointerShapeBufferSize);
         UINT used = 0;
-        require(state_->duplication->GetFramePointerShape(info.PointerShapeBufferSize, state_->pointerShape.data(), &used, &state_->pointerInfo), "GetFramePointerShape");
-        state_->pointerShape.resize(used);
+        require(state_->duplication->GetFramePointerShape(info.PointerShapeBufferSize, nextShape->data(), &used, &state_->pointerInfo), "GetFramePointerShape");
+        nextShape->resize(used);
+        state_->pointerShapeRef = std::move(nextShape);
+        state_->pointerShapeSerial = nextCursorShapeSerial();
     }
     frame.pointerVisible = state_->pointerPosition.Visible != FALSE;
     frame.pointerX = state_->pointerPosition.Position.x;
     frame.pointerY = state_->pointerPosition.Position.y;
-    frame.pointerShape = state_->pointerShape;
+    frame.pointerShape.clear();
+    frame.pointerShapeRef = state_->pointerShapeRef;
+    frame.pointerShapeSerial = state_->pointerShapeSerial;
     frame.pointerType = state_->pointerInfo.Type;
     frame.pointerWidth = state_->pointerInfo.Width;
     frame.pointerHeight = state_->pointerInfo.Height;

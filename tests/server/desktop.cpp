@@ -144,7 +144,7 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
     auto budget = std::make_shared<server::DesktopBudget>(256 * 1024 * 1024);
     auto owner = std::make_shared<server::DesktopSession>(worker, budget);
     auto& session = *owner;
-    std::array<server::ChannelState, 4> states;
+    std::array<server::detail::ChannelState, 4> states;
     std::array<TestDesktopWriter, 4> writers{{{worker, {}, false}, {worker, {}, false}, {worker, {}, false}, {worker, {}, false}}};
     {
         const auto scopeWorker = worker;
@@ -161,7 +161,7 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
                 require(bool(state.endpoint));
             }
             for (std::size_t slot = 0; slot < states.size(); ++slot) {
-                scope.spawn(server::writeChannel(writers[slot], states[slot], scope));
+                scope.spawn(server::detail::writeChannel(writers[slot], states[slot], scope));
             }
             require(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10)) == ruvia::sleep_status::elapsed);
             for (std::size_t slot = 0; slot < writers.size(); ++slot) {

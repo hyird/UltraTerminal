@@ -77,11 +77,15 @@ std::wstring currentLogonSid() {
 struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
     asio::windows::stream_handle pipe;
     asio::steady_timer acceptDeadline, readDeadline, writeDeadline;
+    std::uint64_t acceptGeneration = 0, readGeneration = 0, writeGeneration = 0;
     std::wstring name;
     bool server = false, accepting = false, reading = false, writing = false, ready = false;
     explicit State(asio::any_io_executor executor) : pipe(executor), acceptDeadline(executor), readDeadline(executor), writeDeadline(executor) {}
     void cancel() {
         ready = false;
+        ++acceptGeneration;
+        ++readGeneration;
+        ++writeGeneration;
         std::error_code ignored;
         pipe.cancel(ignored);
         pipe.close(ignored);
@@ -89,10 +93,11 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
         readDeadline.cancel();
         writeDeadline.cancel();
     }
-    void arm(asio::steady_timer& timer) {
+    void arm(asio::steady_timer& timer, std::uint64_t& generationSlot) {
+        const auto generation = ++generationSlot;
         timer.expires_after(std::chrono::seconds(10));
-        timer.async_wait([weak = weak_from_this()](std::error_code error) {
-            if (auto state = weak.lock(); state && !error) {
+        timer.async_wait([weak = weak_from_this(), &generationSlot, generation](std::error_code error) {
+            if (auto state = weak.lock(); state && !error && generationSlot == generation) {
                 state->cancel();
             }
         });
@@ -103,7 +108,7 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             if (!process || !self->server || self->ready || !self->pipe.is_open()) {
                 throw std::logic_error("Invalid pipe accept state");
             }
-            self->arm(self->acceptDeadline);
+            self->arm(self->acceptDeadline, self->acceptGeneration);
             (void)co_await asio::async_initiate<decltype(asio::use_awaitable), void(std::error_code, std::size_t)>(
                 [self](auto handler) {
                     asio::windows::overlapped_ptr overlapped(self->pipe.get_executor(), std::move(handler));
@@ -119,6 +124,7 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
                     }
                 },
                 asio::use_awaitable);
+            ++self->acceptGeneration;
             self->acceptDeadline.cancel();
             ULONG peerProcess = 0, peerSession = 0;
             require(GetNamedPipeClientProcessId(self->pipe.native_handle(), &peerProcess), "Get pipe client process");
@@ -143,9 +149,10 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             for (unsigned i = 0; i < 4; ++i) {
                 length[i] = static_cast<unsigned char>(size >> (i * 8));
             }
-            self->arm(self->writeDeadline);
+            self->arm(self->writeDeadline, self->writeGeneration);
             const std::array<asio::const_buffer, 2> buffers{asio::buffer(length), asio::buffer(message)};
             co_await asio::async_write(self->pipe, buffers, asio::use_awaitable);
+            ++self->writeGeneration;
             self->writeDeadline.cancel();
         } catch (...) {
             self->cancel();
@@ -163,7 +170,7 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             if (headerBytes == 0) {
                 throw std::runtime_error("Empty pipe frame header");
             }
-            self->arm(self->readDeadline);
+            self->arm(self->readDeadline, self->readGeneration);
             if (headerBytes < length.size()) {
                 co_await asio::async_read(self->pipe, asio::buffer(length.data() + headerBytes, length.size() - headerBytes), asio::use_awaitable);
             }
@@ -176,6 +183,7 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             }
             std::string message(size, '\0');
             co_await asio::async_read(self->pipe, asio::buffer(message), asio::use_awaitable);
+            ++self->readGeneration;
             self->readDeadline.cancel();
             co_return message;
         } catch (...) {

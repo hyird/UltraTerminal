@@ -13,17 +13,19 @@
 #include "ultraterimal/protocol/update.protocol.h"
 
 namespace ultraterimal::protocol {
-namespace {
-bool identifier(std::string_view value) {
+bool validIdentifier(std::string_view value) noexcept {
     return !value.empty() && value.size() <= 128 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
     });
 }
-bool restartOperationId(std::string_view value) {
+bool validHexToken64(std::string_view value) noexcept {
     return value.size() == 64 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
            });
 }
+namespace {
+bool identifier(std::string_view value) { return validIdentifier(value); }
+bool restartOperationId(std::string_view value) { return validHexToken64(value); }
 bool restartDeviceId(std::string_view value) {
     return value.size() == 66 && value.substr(0, 2) == "d-" && restartOperationId(value.substr(2));
 }
@@ -89,21 +91,14 @@ bool purposeMatches(wire::SessionKind kind, wire::ChannelPurpose purpose) noexce
     switch (kind) {
     case wire::DESKTOP:
         return purpose == wire::DESKTOP_INPUT || purpose == wire::DESKTOP_VIDEO;
-    case wire::VNC:
-        return purpose == wire::VNC_STREAM;
     case wire::SSH:
         return purpose == wire::SSH_STREAM;
     default:
         return false;
     }
 }
-std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
-    if (m.has_desktop_probe() && (!m.desktop_probe().nonce() || m.desktop_probe().accepted_response_nonce() >= m.desktop_probe().nonce() || m.channel_id().empty() || m.generation() || m.frame_id() || m.base_frame_id())) {
-        return std::unexpected(MessageError::kInvalidField);
-    }
-    if (m.ByteSizeLong() > kMaximumMessageBytes) {
-        return std::unexpected(MessageError::kTooLarge);
-    }
+namespace {
+std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m) {
     if (m.protocol_version() != kVersion) {
         return std::unexpected(MessageError::kVersion);
     }
@@ -257,7 +252,20 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
         }
         break;
     case wire::Envelope::kChannelOpen:
-        if (!identifier(m.channel_id()) || !wire::ChannelPurpose_IsValid(m.channel_open().purpose()) || m.channel_open().purpose() == wire::CHANNEL_UNSPECIFIED || m.channel_open().purpose() == wire::DEVICE_CONTROL || m.channel_open().ticket().empty() || m.channel_open().ticket().size() > 4096) {
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() ||
+            !wire::ChannelPurpose_IsValid(m.channel_open().purpose()) || m.channel_open().purpose() == wire::CHANNEL_UNSPECIFIED ||
+            m.channel_open().purpose() == wire::DEVICE_CONTROL || m.channel_open().ticket().empty() || m.channel_open().ticket().size() > 4096) {
+            return invalid();
+        }
+        break;
+    case wire::Envelope::kDesktopProbe:
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() ||
+            !m.desktop_probe().nonce() || m.desktop_probe().accepted_response_nonce() >= m.desktop_probe().nonce()) {
+            return invalid();
+        }
+        break;
+    case wire::Envelope::kRequestRefresh:
+        if (!identifier(m.channel_id()) || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
@@ -277,11 +285,6 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
             return invalid();
         }
         break;
-    case wire::Envelope::kChannelData:
-        if (!identifier(m.channel_id()) || m.channel_data().data().size() > 1024 * 1024) {
-            return invalid();
-        }
-        break;
     case wire::Envelope::kVideoConfig:
         if ((m.video_config().has_session_capabilities() && !validDesktopSessionCapabilities(m.video_config().session_capabilities())) ||
             (m.video_config().session_version() && (!m.video_config().has_session_capabilities() || m.video_config().session_version() < m.video_config().session_capabilities().minimum_version() || m.video_config().session_version() > m.video_config().session_capabilities().maximum_version())) ||
@@ -292,11 +295,13 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
             return invalid();
         }
         for (const auto& mode : m.video_config().display_modes()) {
-            if (!dimensions(mode.width(), mode.height()) || mode.width() > 4096 || mode.height() > 2160 || mode.width() % 2 || mode.height() % 2) {
+            if (mode.width() < 16 || mode.height() < 16 || mode.width() > 4096 || mode.height() > 2160 || mode.width() % 2 || mode.height() % 2) {
                 return invalid();
             }
         }
-        if (!m.generation() || !dimensions(m.video_config().width(), m.video_config().height()) || m.video_config().codec().empty() || m.video_config().codec().size() > 128) {
+        if (!m.generation() || !dimensions(m.video_config().width(), m.video_config().height()) ||
+            static_cast<std::uint64_t>(m.video_config().width()) * m.video_config().height() > 33554432ULL ||
+            m.video_config().codec().empty() || m.video_config().codec().size() > 128) {
             return invalid();
         }
         break;
@@ -406,7 +411,8 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
         }
         break;
     case wire::Envelope::kTerminalResize:
-        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) || m.terminal_resize().columns() > 1000 || m.terminal_resize().rows() > 1000) {
+        if (!identifier(m.channel_id()) || m.generation() || m.frame_id() || m.base_frame_id() || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) ||
+            m.terminal_resize().columns() > kMaximumTerminalColumns || m.terminal_resize().rows() > kMaximumTerminalRows) {
             return invalid();
         }
         break;
@@ -421,7 +427,9 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
         }
         break;
     case wire::Envelope::kSessionError:
-        if (m.session_error().code().empty() || m.session_error().code().size() > 128 || m.session_error().message().size() > 1024 || m.generation() || m.frame_id() || m.base_frame_id()) {
+        if (m.session_error().code().empty() || m.session_error().code().size() > 128 || m.session_error().code().find('\0') != std::string::npos ||
+            m.session_error().message().size() > 1024 || m.session_error().message().find('\0') != std::string::npos ||
+            m.generation() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
@@ -519,30 +527,37 @@ std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
     }
     return {};
 }
-std::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes) {
-    if (bytes.size() > kMaximumMessageBytes) {
+} // namespace
+std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
+    if (m.ByteSizeLong() > kMaximumMessageBytes) {
         return std::unexpected(MessageError::kTooLarge);
     }
-    google::protobuf::io::CodedInputStream input(reinterpret_cast<const std::uint8_t*>(bytes.data()), static_cast<int>(bytes.size()));
-    input.SetTotalBytesLimit(static_cast<int>(kMaximumMessageBytes));
-    input.SetRecursionLimit(32);
-    wire::Envelope message;
-    if (!message.ParseFromCodedStream(&input) || !input.ConsumedEntireMessage()) {
-        return std::unexpected(MessageError::kMalformed);
+    return validateEnvelopeFields(m);
+}
+std::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes) {
+    auto message = parseBoundedProto<wire::Envelope>(bytes, kMaximumMessageBytes, false);
+    if (!message) {
+        return std::unexpected(message.error());
     }
-    if (auto result = validateMessage(message); !result) {
+    if (auto result = validateEnvelopeFields(*message); !result) {
         return std::unexpected(result.error());
     }
     return message;
 }
-std::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message) {
-    if (auto result = validateMessage(message); !result) {
-        return std::unexpected(result.error());
+std::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message) {
+    if (message.ByteSizeLong() > kMaximumMessageBytes) {
+        return std::unexpected(MessageError::kTooLarge);
     }
     std::string bytes;
     if (!message.SerializeToString(&bytes)) {
         return std::unexpected(MessageError::kMalformed);
     }
     return bytes;
+}
+std::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message) {
+    if (auto result = validateMessage(message); !result) {
+        return std::unexpected(result.error());
+    }
+    return encodeMessageValidated(message);
 }
 } // namespace ultraterimal::protocol

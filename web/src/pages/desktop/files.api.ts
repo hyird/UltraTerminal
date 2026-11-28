@@ -130,10 +130,6 @@ export function joinRemotePath(
   return base.endsWith("\\") ? `${base}${name}` : `${base}\\${name}`;
 }
 
-export function joinWindowsPath(base: string, name: string): string {
-  return joinRemotePath(base, name, "windows-x64");
-}
-
 export function uploadDeviceFile(
   deviceId: string,
   sessionId: string,

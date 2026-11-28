@@ -203,16 +203,9 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
         if (!state.software) {
             state.fallback();
         }
-        auto result = state.software->encode(bgra, stride, timestampMicroseconds, true);
-        if (result) {
-            result->baselineReset = state.baselinePending;
-            state.baselinePending = false;
-            state.codec = result->codec;
-            state.lastTimestamp = timestampMicroseconds;
-        }
-        return result;
+        forceKeyFrame = true;
     }
-    auto result = format == VideoPixelFormat::kI420
+    auto result = (!state.media && format == VideoPixelFormat::kI420)
                       ? state.software->encodeI420(yuv, timestampMicroseconds, forceKeyFrame || state.baselinePending)
                       : state.software->encode(bgra, stride, timestampMicroseconds, forceKeyFrame || state.baselinePending);
     if (result) {
@@ -228,33 +221,16 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encode(std::spa
     if (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height) {
         return std::unexpected(VideoEncodeError::kInvalidPixels);
     }
-    if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 ||
-        (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
-    }
     if (state.media) {
         state.nv12.resize(static_cast<std::size_t>(state.config.width) * state.config.height * 3 / 2);
         if (!convertVideoPixels(bgra, stride, state.config.width, state.config.height, VideoPixelFormat::kNv12, state.nv12)) {
             return std::unexpected(VideoEncodeError::kInvalidPixels);
         }
-        const bool keyRequired = forceKeyFrame || state.codec.empty() || state.baselinePending;
-        const auto started = std::chrono::steady_clock::now();
-        auto encoded = state.media->encode(state.nv12, timestampMicroseconds, keyRequired);
-        if (state.withinLatencyBudget(started)) {
-            if (auto result = state.acceptHardware(std::move(encoded), timestampMicroseconds, keyRequired)) {
-                return std::move(*result);
-            }
-        }
-        if (state.fallbackHardware(false)) {
-            if (auto result = state.acceptHardware(state.media->encode(state.nv12, timestampMicroseconds, true), timestampMicroseconds, true)) {
-                return std::move(*result);
-            }
-        }
-        // Discard the failed codec's private output, never a transmitted delta.
-        // Re-encode these same pixels as an independent software baseline.
-        if (!state.software) {
-            state.fallback();
-        }
+        return encodePreconverted(bgra, stride, state.nv12, VideoPixelFormat::kNv12, timestampMicroseconds, forceKeyFrame);
+    }
+    if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 ||
+        (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
+        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     auto result = state.software->encode(bgra, stride, timestampMicroseconds, forceKeyFrame || state.baselinePending);
     if (result) {

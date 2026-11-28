@@ -115,9 +115,13 @@ int WindowsAgentUpdate::install() {
     std::uint32_t result = ERROR_INSTALL_FAILURE;
     bool installAttempted = false;
     try {
-        std::filesystem::create_directory(directory / "backup");
+        std::error_code ec;
+        std::filesystem::create_directory(directory / "backup", ec);
         for (const auto* file : {L"agent.exe", L"ultraterimal_login.dll", L"agent.json", L"agent.credential", L"ca.pem"}) {
-            std::filesystem::copy_file(installed / file, directory / "backup" / file, std::filesystem::copy_options::overwrite_existing);
+            const auto source = installed / file;
+            if (std::filesystem::exists(source, ec) && !ec) {
+                std::filesystem::copy_file(source, directory / "backup" / file, std::filesystem::copy_options::overwrite_existing);
+            }
         }
         installAttempted = true;
         MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
@@ -146,7 +150,8 @@ std::optional<std::uint32_t> takeAgentUpdateResult(const std::filesystem::path& 
         return {};
     }
     input.close();
-    std::filesystem::remove(file);
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
     return result;
 }
 } // namespace ultraterimal::agent

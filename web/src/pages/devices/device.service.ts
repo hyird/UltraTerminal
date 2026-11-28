@@ -1,7 +1,17 @@
 import { StatusSession } from "../../sessions/status/status.session";
-import { approvalList } from "../identity/identity.service";
-import type { Approval, SecurityProof } from "../identity/identity.types";
-import { ApiError, record, text } from "../../lib/http";
+import { approvalList, telegramInfo } from "../identity/identity.service";
+import type {
+  Approval,
+  SecurityProof,
+  TelegramInfo,
+} from "../identity/identity.types";
+import {
+  boolField,
+  nullableText,
+  numberField,
+  record,
+  text,
+} from "../../lib/http";
 import { deviceApi } from "./device.api";
 import type { Device, DeviceGrant, DevicePlatform } from "./device.types";
 import type { TerminalTicket } from "../../sessions/terminal/terminal.types";
@@ -77,7 +87,8 @@ function verificationMethod(value: unknown): "direct" | "telegram" | "totp" {
   return value;
 }
 function devicePlatform(value: unknown): DevicePlatform {
-  return value === "linux-x64" ? "linux-x64" : "windows-x64";
+  if (value === "windows-x64" || value === "linux-x64") return value;
+  throw new Error("设备平台不受支持");
 }
 
 function parseDevice(entry: unknown): Device {
@@ -90,7 +101,7 @@ function parseDevice(entry: unknown): Device {
     "write_control",
     "manage_credentials",
   ]) {
-    if (typeof item[key] !== "boolean") throw new Error("设备状态格式错误");
+    boolField(item[key]);
   }
   const platform = devicePlatform(item.platform);
   const captureAvailable =
@@ -109,7 +120,7 @@ function parseDevice(entry: unknown): Device {
     id: text(item.id),
     name: text(item.name),
     platform,
-    agentVersion: item.agent_version == null ? null : text(item.agent_version),
+    agentVersion: nullableText(item.agent_version),
     online: item.online === true,
     canManage: item.can_manage === true,
     enrolled: item.enrolled === true,
@@ -122,7 +133,7 @@ function parseDevice(entry: unknown): Device {
     manageCredentials: item.manage_credentials === true,
     ownerUsername:
       item.owner_username === undefined ? undefined : text(item.owner_username),
-    lastSeen: item.last_seen === null ? null : text(item.last_seen),
+    lastSeen: nullableText(item.last_seen),
   };
 }
 
@@ -155,7 +166,7 @@ export async function createEnrollment(
   const webOrigin = text(item.web_origin);
   const nativeHost = text(item.native_host);
   const nativeAddress = text(item.native_address);
-  const nativePort = item.native_port;
+  const nativePort = numberField(item.native_port, true);
   if (code !== "" && !/^[0-9a-f]{64}$/.test(code))
     throw new Error("注册码格式错误");
   if (!/^https:\/\/[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(webOrigin))
@@ -165,12 +176,7 @@ export async function createEnrollment(
     !/^[a-zA-Z0-9.-]+$/.test(nativeAddress)
   )
     throw new Error("Agent 接入地址格式错误");
-  if (
-    typeof nativePort !== "number" ||
-    !Number.isInteger(nativePort) ||
-    nativePort < 1 ||
-    nativePort > 65535
-  )
+  if (nativePort < 1 || nativePort > 65535)
     throw new Error("Agent 接入端口格式错误");
   return {
     code,
@@ -282,6 +288,7 @@ export function observeDevices(
   approvals: (items: Approval[]) => void,
   failed: (message: string) => void,
   scope: "personal" | "administration" = "personal",
+  onTelegram?: (telegram: TelegramInfo) => void,
 ): () => void {
   const session = new StatusSession(
     (event) => {
@@ -290,8 +297,12 @@ export function observeDevices(
         snapshot(event.devices.map(parseDevice));
       } else if (event.type === "upsert") upsert(parseDevice(event.device));
       else if (event.type === "remove") remove(text(event.id));
-      else if (event.type === "account")
+      else if (event.type === "account") {
         approvals(approvalList(event.approvals));
+        if (onTelegram && event.telegram !== undefined) {
+          onTelegram(telegramInfo(event.telegram));
+        }
+      }
     },
     failed,
     scope,

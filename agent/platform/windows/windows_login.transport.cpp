@@ -14,6 +14,7 @@
 #include <sddl.h>
 
 #include "credential.transport.h"
+#include "win32_platform.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -34,15 +35,15 @@ struct WideSecret {
     std::wstring_view view() const { return {value.data(), value.size()}; }
 };
 bool decodeText(std::string_view input, WideSecret& output) {
-    if (input.empty()) {
-        return true;
-    }
-    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
-    if (count <= 0) {
+    auto wide = tryUtf8ToWide(input);
+    if (!wide) {
         return false;
     }
-    output.value.resize(count);
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), output.value.data(), count) == count;
+    output.value.assign(wide->begin(), wide->end());
+    if (!wide->empty()) {
+        SecureZeroMemory(wide->data(), wide->size() * sizeof(wchar_t));
+    }
+    return true;
 }
 bool validStoredRequest(wire::WindowsLoginRequest& request) {
     if (request.action() != wire::WindowsLoginRequest::SAVE || request.username().empty() || request.password().empty()) {

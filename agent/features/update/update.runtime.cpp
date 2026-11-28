@@ -3,7 +3,6 @@
 #include <array>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
-#include <asio/steady_timer.hpp>
 #include <blocking_pool.h>
 #include <event_loop.h>
 #include <fstream>
@@ -13,15 +12,15 @@
 #include <openssl/evp.h>
 
 #include "features/connection/connection.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "platform/platform.transport.h"
 namespace ultraterimal::agent {
 namespace {
 asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::path& configPath, const std::filesystem::path& stagePath, wire::AgentUpdate update) {
     auto config = loadConnectionConfig(configPath);
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes, wire::NativeConnect::AGENT_UPDATE);
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::minutes(15));
-    deadline.async_wait([transport](std::error_code error) { if (!error) { transport->cancel(); } });
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(std::chrono::minutes(15), [transport] { transport->cancel(); });
     try {
         co_await transport->connect(loadCredential(config.credentialFile));
         co_await transport->send(update.SerializeAsString());
@@ -59,10 +58,10 @@ asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::pa
             throw std::runtime_error("Package digest mismatch");
         }
         co_await transport->send("verified");
-        deadline.cancel();
+        deadline.disarm();
         co_await transport->close();
     } catch (...) {
-        deadline.cancel();
+        deadline.disarm();
         transport->cancel();
         throw;
     }

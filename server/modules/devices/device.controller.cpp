@@ -96,7 +96,13 @@ ruvia::task<ruvia::http_response> DeviceController::installSh(ruvia::context& co
     context.policy().header("Cache-Control", "no-store");
     context.policy().header("Referrer-Policy", "no-referrer");
     const auto code = std::string(context.request().query("code").value_or(""));
-    const auto device = !code.empty() ? co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(context.db(), code) : std::nullopt;
+    const auto repair = std::string(context.request().query("device").value_or(""));
+    std::optional<std::string> device;
+    if (!code.empty() && repair.empty()) {
+        device = co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(context.db(), code);
+    } else if (code.empty() && repair.starts_with("d-") && validToken(std::string_view(repair).substr(2))) {
+        device = repair;
+    }
     if (!device) {
         co_return context.text(ruvia::static_text("echo 'Installation command expired or invalid. Copy a new command from device management.' >&2; exit 1\n"), {.status_ = ruvia::http_status::not_found});
     }
@@ -235,7 +241,7 @@ ruvia::task<ruvia::http_response> DeviceController::windowsLogin(ruvia::context&
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Windows credential configuration requires control permission"});
     }
     const auto online = co_await queryDeviceOnlineState(context.worker(), runtime, device);
-    if (!online.online) {
+    if (!online.online || !online.windowsLoginAvailable) {
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or does not support Windows credentials"});
     }
     auto result = co_await requestDeviceWindowsLogin(context.worker(), runtime, device, std::move(request));
@@ -325,6 +331,9 @@ ruvia::task<ruvia::http_response> DeviceController::enrollment(ruvia::context& c
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto code = co_await runtime.devices.createEnrollment(context.db(), context.request_state<UserIdentity>().id, id);
     if (!code) {
+        if (code.error() == EnrollmentCreateError::kLimitReached) {
+            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "enrollment_limit", .message_ = "Active enrollment code limit reached"});
+        }
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device owner can install an Agent"});
     }
     const auto& config = runtime.config;
@@ -345,7 +354,17 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto device = co_await runtime.devices.createDevice(context.db(), context.request_state<UserIdentity>().id, name, platform);
+    const auto created = co_await runtime.devices.createDevice(context.db(), context.request_state<UserIdentity>().id, name, platform);
+    if (!created) {
+        if (created.error() == DeviceCreateError::kDeviceLimitReached) {
+            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_limit", .message_ = "Device limit reached"});
+        }
+        if (created.error() == DeviceCreateError::kInvalidInput) {
+            co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid device name or platform"});
+        }
+        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "User account unavailable"});
+    }
+    const auto& device = *created;
     publishClusterStatus(runtime, "d:" + device.id);
     DeviceCreateResponse response;
     response.set<"id">(device.id)

@@ -10,23 +10,13 @@
 
 #include "platform/platform.transport.h"
 #include "platform/windows/handle.types.h"
+#include "platform/windows/win32_platform.transport.h"
 #include "ultraterimal/protocol/automation.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
 std::wstring utf8ToWide(std::string_view utf8) {
-    if (utf8.empty()) {
-        return {};
-    }
-    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) {
-        return {};
-    }
-    std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed) != needed) {
-        return {};
-    }
-    return out;
+    return tryUtf8ToWide(utf8).value_or(std::wstring{});
 }
 
 struct SharedCaptureBudget {

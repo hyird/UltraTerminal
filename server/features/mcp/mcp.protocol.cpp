@@ -134,9 +134,11 @@ std::string formatMcpToolTextResult(std::string_view text, bool isError) {
 }
 
 std::string formatMcpToolImageAndTextResult(std::string_view base64Png, std::string_view metadataText) {
-    std::string out = "{\"content\":[{\"type\":\"image\",\"data\":";
-    out.append(jsonEscape(base64Png));
-    out.append(",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":");
+    std::string out;
+    out.reserve(base64Png.size() + metadataText.size() + 128);
+    out.append("{\"content\":[{\"type\":\"image\",\"data\":\"");
+    out.append(base64Png);
+    out.append("\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":");
     out.append(jsonEscape(metadataText));
     out.append("}],\"isError\":false}");
     return out;

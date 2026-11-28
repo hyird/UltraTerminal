@@ -19,12 +19,14 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include "features/connection/deadline.runtime.h"
 #include "features/desktop/png.protocol.h"
 #include "platform/windows/capture.transport.h"
 #include "platform/windows/desktop.transport.h"
 #include "platform/windows/idd_topology.transport.h"
 #include "platform/windows/input.transport.h"
 #include "platform/windows/pipe.transport.h"
+#include "platform/windows/win32_platform.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -53,15 +55,7 @@ wire::DesktopToolErrorCode mapCaptureError(wire::DesktopFault::Code code) noexce
 
 DisplayBounds resolveAttachedDisplayBounds(std::uint32_t displayIndex) {
     (void)requireInputDesktop();
-    const auto previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    struct DpiRestore {
-        DPI_AWARENESS_CONTEXT prev;
-        ~DpiRestore() {
-            if (prev) {
-                SetThreadDpiAwarenessContext(prev);
-            }
-        }
-    } dpiRestore{previousDpi};
+    const ScopedDpiContext dpiRestore;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         throw DesktopChanged("Cannot enumerate displays");
@@ -139,18 +133,11 @@ void sendKey(DesktopInput& input, std::uint32_t vk, bool pressed) {
 }
 
 std::wstring utf8ToWide(std::string_view utf8) {
-    if (utf8.empty()) {
-        return {};
-    }
-    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) {
+    auto out = tryUtf8ToWide(utf8);
+    if (!out) {
         throw std::invalid_argument("Text must be valid UTF-8");
     }
-    std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed) != needed) {
-        throw std::invalid_argument("Text conversion failed");
-    }
-    return out;
+    return std::move(*out);
 }
 
 void sendUnicodeSequence(const wchar_t* units, std::size_t count) {
@@ -399,16 +386,11 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
 }
 
 asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop loop, NamedPipeTransport& pipe) {
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::seconds(10));
-    deadline.async_wait([&pipe](std::error_code error) {
-        if (!error) {
-            pipe.cancel();
-        }
-    });
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(std::chrono::seconds(10), [&pipe] { pipe.cancel(); });
     try {
         auto raw = co_await pipe.receive();
-        deadline.cancel();
+        deadline.disarm();
         auto decoded = protocol::decodeDesktopToolMessage(raw);
         if (!decoded) {
             co_return 1;
@@ -430,7 +412,7 @@ asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop loop, Name
         co_await pipe.send(reply.SerializeAsString());
         co_return 0;
     } catch (...) {
-        deadline.cancel();
+        deadline.disarm();
         co_return 1;
     }
 }

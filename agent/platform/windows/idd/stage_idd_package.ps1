@@ -84,7 +84,7 @@ if ($SignSha1) {
 
 foreach ($signedFile in @($stagedDll, $stagedCat)) {
     $sig = Get-AuthenticodeSignature -LiteralPath $signedFile
-    if (-not $sig -or $sig.Status -eq 'NotSigned' -or -not $sig.SignerCertificate) {
-        throw "IDD driver artifact is missing an Authenticode signature: $signedFile"
+    if (-not $sig -or $sig.Status -notin @('Valid', 'UnknownError') -or -not $sig.SignerCertificate) {
+        throw "IDD driver artifact has an invalid or missing Authenticode signature: $signedFile (status=$($sig.Status))"
     }
 }

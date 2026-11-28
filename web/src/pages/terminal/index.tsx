@@ -1,23 +1,17 @@
 import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { Button, Popover, toast } from "@heroui/react";
+import { Button } from "@heroui/react";
 import { useEffect, useRef, useState } from "react";
 import {
-  Dialog,
-  FormActions,
-  Notice,
-  failureText,
-} from "../../components/form";
-import {
-  closeDesktop,
-  requestRestart,
-  restartPermission,
-} from "../devices/device.service";
+  SessionFilesButton,
+  SessionRestartControl,
+} from "../../components/session_actions";
+import { closeDesktop, restartPermission } from "../devices/device.service";
 import { DesktopFilesPanel } from "../desktop/files.panel";
 import { TerminalSession } from "../../sessions/terminal/terminal.session";
 import type { TerminalStatus } from "../../sessions/terminal/terminal.types";
-import type { SessionEntry } from "../../store/desktops";
+import { useDesktops, type SessionEntry } from "../../store/desktops";
 
 type TerminalEntry = Extract<SessionEntry, { kind: "terminal" }>;
 
@@ -34,18 +28,18 @@ export function TerminalPanel({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionRef = useRef<TerminalSession | null>(null);
-  const restartKey = useRef("");
+  const { markTerminalEnded } = useDesktops();
 
   const [statusKind, setStatusKind] = useState<TerminalStatus>("connecting");
   const [statusText, setStatusText] = useState("正在建立加密终端…");
   const [fontSize, setFontSize] = useState(14);
-  const [filesOpen, setFilesOpen] = useState(false);
   const [canRestart, setCanRestart] = useState(false);
-  const [restart, setRestart] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
 
   const ended = statusKind === "exited" || statusKind === "disconnected";
+
+  useEffect(() => {
+    if (ended) markTerminalEnded(entry.ticket.id);
+  }, [ended, entry.ticket.id, markTerminalEnded]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -139,7 +133,7 @@ export function TerminalPanel({
         void navigator.clipboard
           ?.readText()
           .then((text) => {
-            if (text) terminal.paste(text);
+            if (live && text) terminal.paste(text);
           })
           .catch(() => {});
         return false;
@@ -173,12 +167,19 @@ export function TerminalPanel({
       return true;
     });
 
+    let resizeFrame = 0;
     const observer = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        // Ignore fit attempts when hidden or collapsed.
-      }
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => {
+        if (!live) return;
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        try {
+          fit.fit();
+        } catch {
+          // Ignore fit attempts when hidden or collapsed.
+        }
+      });
     });
     observer.observe(container);
 
@@ -190,6 +191,7 @@ export function TerminalPanel({
 
     return () => {
       live = false;
+      cancelAnimationFrame(resizeFrame);
       observer.disconnect();
       dataDisposable.dispose();
       resizeDisposable.dispose();
@@ -200,7 +202,7 @@ export function TerminalPanel({
       terminal.dispose();
       void closeDesktop(entry.ticket.id).catch(() => {});
     };
-  }, [entry]);
+  }, [entry.ticket, entry.device.id]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -227,24 +229,6 @@ export function TerminalPanel({
     });
     return () => cancelAnimationFrame(frame);
   }, [visible]);
-
-  async function reboot(event: React.FormEvent) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      if (!restartKey.current) restartKey.current = crypto.randomUUID();
-      const result = await requestRestart(entry.device.id, restartKey.current);
-      if (result.status === "failed") throw new Error("设备未能执行重启");
-      setRestart(false);
-      toast.success("重启请求已提交，设备会短暂离线");
-    } catch (err) {
-      setError(failureText(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <div
@@ -291,38 +275,23 @@ export function TerminalPanel({
         >
           清屏
         </Button>
-        <Popover isOpen={filesOpen && !ended} onOpenChange={setFilesOpen}>
-          <Button variant="tertiary" isDisabled={ended}>
-            文件
-          </Button>
-          <Popover.Content
-            placement="bottom end"
-            className="w-[min(44rem,calc(100vw-2rem))] max-w-none"
-          >
-            <Popover.Dialog className="p-3">
-              {filesOpen && !ended && (
-                <DesktopFilesPanel
-                  deviceId={entry.device.id}
-                  sessionId={entry.ticket.id}
-                  writeControl={entry.device.writeControl}
-                  platform={entry.device.platform}
-                />
-              )}
-            </Popover.Dialog>
-          </Popover.Content>
-        </Popover>
-        {canRestart && (
-          <Button
-            variant="tertiary"
-            isDisabled={ended}
-            onPress={() => {
-              restartKey.current = "";
-              setRestart(true);
-            }}
-          >
-            重启
-          </Button>
-        )}
+        <SessionFilesButton disabled={ended} resetKey={entry.ticket.id}>
+          <DesktopFilesPanel
+            deviceId={entry.device.id}
+            sessionId={entry.ticket.id}
+            writeControl={entry.device.writeControl}
+            platform={entry.device.platform}
+          />
+        </SessionFilesButton>
+        <SessionRestartControl
+          deviceId={entry.device.id}
+          deviceName={entry.device.name}
+          platform={entry.device.platform}
+          canRestart={canRestart}
+          disabled={ended}
+          resetKey={entry.ticket.id}
+          sessionLabel="终端会话"
+        />
         <Button variant="tertiary" onPress={onClose}>
           关闭
         </Button>
@@ -337,28 +306,6 @@ export function TerminalPanel({
           aria-label={`${entry.device.name} 交互式终端`}
         />
       </div>
-      {restart && (
-        <Dialog
-          title={`重启 ${entry.device.name}`}
-          onClose={() => setRestart(false)}
-          busy={busy}
-        >
-          <form className="flex flex-col gap-3" onSubmit={reboot}>
-            <Notice>{error}</Notice>
-            <p className="text-sm leading-7">
-              {entry.device.platform === "linux-x64"
-                ? "此操作将重启 Linux 主机并中断当前终端会话。请先保存远程设备上的工作。"
-                : "此操作将重启 Windows 系统并中断当前终端会话。请先保存远程设备上的工作。"}
-            </p>
-            <FormActions
-              onCancel={() => setRestart(false)}
-              busy={busy}
-              label="确认重启"
-              danger
-            />
-          </form>
-        </Dialog>
-      )}
     </div>
   );
 }

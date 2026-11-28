@@ -47,8 +47,11 @@ void GatewayRuntime::start() {
     auto submitted = loop.submit([](std::shared_ptr<ruvia::db_client> client, std::string ownerId, std::shared_ptr<std::atomic<bool>> failed, ruvia::stop_token stopToken, ruvia::worker_ref worker) -> ruvia::task<void> {
         const auto db = client->db();
         auto nextPrune = std::chrono::steady_clock::now() + std::chrono::hours(1);
+        int consecutiveFailures = 0;
         while (co_await ruvia::sleep_for(worker, std::chrono::seconds(2), stopToken) == ruvia::sleep_status::elapsed) {
-            if (!(co_await renewGatewayLease(db, ownerId))) {
+            if (co_await renewGatewayLease(db, ownerId)) {
+                consecutiveFailures = 0;
+            } else if (++consecutiveFailures >= 3) {
                 *failed = true;
                 ruvia::app().request_stop();
                 break;

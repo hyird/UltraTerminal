@@ -10,44 +10,23 @@
 #include <limits>
 #include <utility>
 #include <vector>
-#include <zlib.h>
 
 #include <windows.h>
 
 #include "platform/windows/handle.types.h"
+#include "platform/windows/win32_platform.transport.h"
+#include "platform/zip.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
 std::atomic<std::uint64_t> nextUploadNonce{1};
 
 std::wstring utf8ToWide(std::string_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
-    if (needed <= 0) {
-        return {};
-    }
-    std::wstring result(static_cast<std::size_t>(needed), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), needed) != needed) {
-        return {};
-    }
-    return result;
+    return tryUtf8ToWide(text).value_or(std::wstring{});
 }
 
 std::string wideToUtf8(std::wstring_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
-    }
-    std::string result(static_cast<std::size_t>(needed), '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), needed, nullptr, nullptr) != needed) {
-        return {};
-    }
-    return result;
+    return tryWideToUtf8(text).value_or(std::string{});
 }
 
 wire::FileErrorCode mapWin32Error(DWORD error) {
@@ -150,57 +129,6 @@ std::wstring extendedPath(const std::wstring& path) {
     return L"\\\\?\\" + path;
 }
 
-bool shouldStoreUncompressed(std::string_view name) {
-    const auto dot = name.rfind('.');
-    if (dot == std::string_view::npos || dot + 1 >= name.size()) {
-        return false;
-    }
-    std::string ext(name.substr(dot + 1));
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    static constexpr std::array<std::string_view, 22> kPrecompressed = {
-        "zip",
-        "7z",
-        "rar",
-        "gz",
-        "tgz",
-        "xz",
-        "bz2",
-        "zst",
-        "mp4",
-        "mkv",
-        "avi",
-        "mov",
-        "mp3",
-        "aac",
-        "flac",
-        "jpg",
-        "jpeg",
-        "png",
-        "webp",
-        "gif",
-        "msi",
-        "cab",
-    };
-    return std::find(kPrecompressed.begin(), kPrecompressed.end(), ext) != kPrecompressed.end();
-}
-
-void appendLe16(std::string& out, std::uint16_t v) {
-    out.push_back(static_cast<char>(v & 0xFF));
-    out.push_back(static_cast<char>((v >> 8) & 0xFF));
-}
-
-void appendLe32(std::string& out, std::uint32_t v) {
-    out.push_back(static_cast<char>(v & 0xFF));
-    out.push_back(static_cast<char>((v >> 8) & 0xFF));
-    out.push_back(static_cast<char>((v >> 16) & 0xFF));
-    out.push_back(static_cast<char>((v >> 24) & 0xFF));
-}
-
-void appendLe64(std::string& out, std::uint64_t v) {
-    appendLe32(out, static_cast<std::uint32_t>(v & 0xFFFFFFFFULL));
-    appendLe32(out, static_cast<std::uint32_t>((v >> 32) & 0xFFFFFFFFULL));
-}
-
 struct ScopedFindHandle {
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~ScopedFindHandle() {
@@ -208,19 +136,6 @@ struct ScopedFindHandle {
             FindClose(handle);
         }
     }
-};
-
-struct ZipCentralEntry {
-    std::string name;
-    std::uint16_t method = 0;
-    std::uint16_t flags = 0;
-    std::uint16_t dosTime = 0;
-    std::uint16_t dosDate = 0;
-    std::uint32_t crc = 0;
-    std::uint64_t compressedSize = 0;
-    std::uint64_t uncompressedSize = 0;
-    std::uint64_t localHeaderOffset = 0;
-    bool directory = false;
 };
 
 struct PendingZipTask {
@@ -325,6 +240,10 @@ wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
             }
             entry.modified = fileTimeToUnixSeconds(data.ftLastWriteTime);
             entries.push_back(std::move(entry));
+            if (entries.size() >= protocol::kMaximumFileListEntries * 4) {
+                result.set_truncated(true);
+                break;
+            }
         } while (FindNextFileW(finder.handle, &data));
     }
 
@@ -414,138 +333,13 @@ struct FileDownloadStream::State {
 
     // Streaming ZIP64 mode
     std::deque<PendingZipTask> queue;
-    std::vector<ZipCentralEntry> central;
-    std::string pending;
-    std::size_t pendingOffset = 0;
-    std::uint64_t streamOffset = 0;
+    StreamingZipWriter zip;
     std::uint32_t totalFiles = 0;
-    std::uint64_t totalUncompressed = 0;
 
     // Active file inside ZIP
     UniqueHandle activeFile;
-    ZipCentralEntry activeEntry;
-    bool activeDeflate = false;
-    bool deflateInitialized = false;
-    z_stream zstream{};
     bool activeFileEof = false;
     std::array<unsigned char, 32768> readBuffer{};
-    std::array<unsigned char, 32768> deflateBuffer{};
-
-    ~State() {
-        if (deflateInitialized) {
-            deflateEnd(&zstream);
-            deflateInitialized = false;
-        }
-    }
-
-    void appendOut(std::string_view bytes) {
-        if (pendingOffset > 0 && pendingOffset == pending.size()) {
-            pending.clear();
-            pendingOffset = 0;
-        }
-        pending.append(bytes.data(), bytes.size());
-        streamOffset += bytes.size();
-    }
-
-    void appendLocalHeader(const ZipCentralEntry& entry) {
-        std::string header;
-        header.reserve(30 + entry.name.size());
-        appendLe32(header, 0x04034b50u); // Local file header signature
-        appendLe16(header, 45);          // Version needed: 4.5 (ZIP64)
-        appendLe16(header, entry.flags); // UTF-8 (+ Data Descriptor if file)
-        appendLe16(header, entry.method);
-        appendLe16(header, entry.dosTime);
-        appendLe16(header, entry.dosDate);
-        appendLe32(header, 0); // CRC-32 in data descriptor
-        appendLe32(header, 0); // Compressed size in data descriptor
-        appendLe32(header, 0); // Uncompressed size in data descriptor
-        appendLe16(header, static_cast<std::uint16_t>(entry.name.size()));
-        appendLe16(header, 0); // Extra field length
-        header.append(entry.name);
-        appendOut(header);
-    }
-
-    void appendDataDescriptor(const ZipCentralEntry& entry) {
-        std::string descriptor;
-        descriptor.reserve(24);
-        appendLe32(descriptor, 0x08074b50u);
-        appendLe32(descriptor, entry.crc);
-        appendLe64(descriptor, entry.compressedSize);
-        appendLe64(descriptor, entry.uncompressedSize);
-        appendOut(descriptor);
-    }
-
-    void appendCentralDirectoryAndEnd() {
-        const std::uint64_t cdOffset = streamOffset;
-        for (const auto& entry : central) {
-            const bool needZip64 = entry.compressedSize >= 0xFFFFFFFFULL || entry.uncompressedSize >= 0xFFFFFFFFULL || entry.localHeaderOffset >= 0xFFFFFFFFULL;
-            std::string extra;
-            if (needZip64) {
-                extra.reserve(28);
-                appendLe16(extra, 0x0001);
-                appendLe16(extra, 24);
-                appendLe64(extra, entry.uncompressedSize);
-                appendLe64(extra, entry.compressedSize);
-                appendLe64(extra, entry.localHeaderOffset);
-            }
-            std::string record;
-            record.reserve(46 + entry.name.size() + extra.size());
-            appendLe32(record, 0x02014b50u);
-            appendLe16(record, (3u << 8) | 45u); // Version made by: Unix + 4.5
-            appendLe16(record, 45u);
-            appendLe16(record, entry.flags);
-            appendLe16(record, entry.method);
-            appendLe16(record, entry.dosTime);
-            appendLe16(record, entry.dosDate);
-            appendLe32(record, entry.crc);
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.compressedSize));
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.uncompressedSize));
-            appendLe16(record, static_cast<std::uint16_t>(entry.name.size()));
-            appendLe16(record, static_cast<std::uint16_t>(extra.size()));
-            appendLe16(record, 0); // Comment length
-            appendLe16(record, 0); // Disk number start
-            appendLe16(record, 0); // Internal attributes
-            appendLe32(record, entry.directory ? 0x10u : 0x20u);
-            appendLe32(record, needZip64 ? 0xFFFFFFFFu : static_cast<std::uint32_t>(entry.localHeaderOffset));
-            record.append(entry.name);
-            record.append(extra);
-            appendOut(record);
-        }
-        const std::uint64_t cdSize = streamOffset - cdOffset;
-        const std::uint64_t entryCount = central.size();
-        const std::uint64_t zip64EocdOffset = streamOffset;
-
-        // ZIP64 End of Central Directory Record
-        std::string z64;
-        z64.reserve(56 + 20 + 22);
-        appendLe32(z64, 0x06064b50u);
-        appendLe64(z64, 44); // Remaining size of ZIP64 EOCD
-        appendLe16(z64, 45);
-        appendLe16(z64, 45);
-        appendLe32(z64, 0);
-        appendLe32(z64, 0);
-        appendLe64(z64, entryCount);
-        appendLe64(z64, entryCount);
-        appendLe64(z64, cdSize);
-        appendLe64(z64, cdOffset);
-
-        // ZIP64 End of Central Directory Locator
-        appendLe32(z64, 0x07064b50u);
-        appendLe32(z64, 0);
-        appendLe64(z64, zip64EocdOffset);
-        appendLe32(z64, 1);
-
-        // Classic End of Central Directory Record
-        appendLe32(z64, 0x06054b50u);
-        appendLe16(z64, 0);
-        appendLe16(z64, 0);
-        appendLe16(z64, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
-        appendLe16(z64, entryCount >= 0xFFFFu ? 0xFFFFu : static_cast<std::uint16_t>(entryCount));
-        appendLe32(z64, cdSize >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(cdSize));
-        appendLe32(z64, cdOffset >= 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<std::uint32_t>(cdOffset));
-        appendLe16(z64, 0);
-        appendOut(z64);
-    }
 
     wire::FileErrorCode enqueueDirectoryChildren(const PendingZipTask& dirTask) {
         if (dirTask.depth >= protocol::kMaximumArchiveDepth) {
@@ -594,6 +388,9 @@ struct FileDownloadStream::State {
             child.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             child.depth = dirTask.depth + 1;
             child.modified = data.ftLastWriteTime;
+            if (totalFiles + queue.size() + children.size() >= protocol::kMaximumArchiveFiles) {
+                return wire::FILE_ERROR_LIMIT_EXCEEDED;
+            }
             children.push_back(std::move(child));
         } while (FindNextFileW(finder.handle, &data));
 
@@ -609,7 +406,7 @@ struct FileDownloadStream::State {
     }
 
     wire::FileErrorCode advanceZip(std::size_t targetBytes) {
-        while ((pending.size() - pendingOffset) < targetBytes && !finished) {
+        while (zip.pendingBytes() < targetBytes && !finished) {
             if (activeFile) {
                 if (!activeFileEof) {
                     DWORD readBytes = 0;
@@ -619,66 +416,24 @@ struct FileDownloadStream::State {
                     if (readBytes == 0) {
                         activeFileEof = true;
                     } else {
-                        if (totalUncompressed + readBytes > protocol::kMaximumArchiveBytes) {
-                            return wire::FILE_ERROR_LIMIT_EXCEEDED;
-                        }
-                        totalUncompressed += readBytes;
-                        activeEntry.uncompressedSize += readBytes;
-                        activeEntry.crc = static_cast<std::uint32_t>(crc32(activeEntry.crc, readBuffer.data(), readBytes));
-                        if (!activeDeflate) {
-                            activeEntry.compressedSize += readBytes;
-                            appendOut(std::string_view(reinterpret_cast<const char*>(readBuffer.data()), readBytes));
-                        } else {
-                            zstream.next_in = readBuffer.data();
-                            zstream.avail_in = readBytes;
-                            while (zstream.avail_in > 0) {
-                                zstream.next_out = deflateBuffer.data();
-                                zstream.avail_out = static_cast<uInt>(deflateBuffer.size());
-                                const int rc = deflate(&zstream, Z_NO_FLUSH);
-                                if (rc != Z_OK) {
-                                    return wire::FILE_ERROR_IO_FAILED;
-                                }
-                                const std::size_t produced = deflateBuffer.size() - zstream.avail_out;
-                                if (produced > 0) {
-                                    activeEntry.compressedSize += produced;
-                                    appendOut(std::string_view(reinterpret_cast<const char*>(deflateBuffer.data()), produced));
-                                }
-                            }
+                        const auto err = zip.feedFileBytes(std::span<const unsigned char>(readBuffer.data(), readBytes));
+                        if (err != wire::FILE_ERROR_NONE) {
+                            return err;
                         }
                     }
                 }
                 if (activeFileEof) {
-                    if (activeDeflate) {
-                        zstream.next_in = nullptr;
-                        zstream.avail_in = 0;
-                        while (true) {
-                            zstream.next_out = deflateBuffer.data();
-                            zstream.avail_out = static_cast<uInt>(deflateBuffer.size());
-                            const int rc = deflate(&zstream, Z_FINISH);
-                            const std::size_t produced = deflateBuffer.size() - zstream.avail_out;
-                            if (produced > 0) {
-                                activeEntry.compressedSize += produced;
-                                appendOut(std::string_view(reinterpret_cast<const char*>(deflateBuffer.data()), produced));
-                            }
-                            if (rc == Z_STREAM_END) {
-                                break;
-                            }
-                            if (rc != Z_OK && rc != Z_BUF_ERROR) {
-                                return wire::FILE_ERROR_IO_FAILED;
-                            }
-                        }
-                        deflateEnd(&zstream);
-                        deflateInitialized = false;
-                    }
                     activeFile.reset();
-                    appendDataDescriptor(activeEntry);
-                    central.push_back(std::move(activeEntry));
+                    const auto err = zip.finishFileEntry();
+                    if (err != wire::FILE_ERROR_NONE) {
+                        return err;
+                    }
                 }
                 continue;
             }
 
             if (queue.empty()) {
-                appendCentralDirectoryAndEnd();
+                zip.finishArchive();
                 finished = true;
                 break;
             }
@@ -690,24 +445,18 @@ struct FileDownloadStream::State {
             }
 
             if (task.directory) {
-                const auto prevSize = queue.size();
                 const auto err = enqueueDirectoryChildren(task);
                 if (err != wire::FILE_ERROR_NONE) {
                     return err;
                 }
-                // Write explicit directory entry (preserves empty directories too).
                 if (!task.archiveName.empty()) {
-                    ZipCentralEntry dirEntry;
-                    dirEntry.name = task.archiveName + "/";
-                    dirEntry.method = 0;
-                    dirEntry.flags = 0x0800u; // UTF-8
-                    fileTimeToDosDateTime(task.modified, dirEntry.dosTime, dirEntry.dosDate);
-                    dirEntry.localHeaderOffset = streamOffset;
-                    dirEntry.directory = true;
-                    appendLocalHeader(dirEntry);
-                    central.push_back(std::move(dirEntry));
+                    std::uint16_t dosTime = 0, dosDate = 0;
+                    fileTimeToDosDateTime(task.modified, dosTime, dosDate);
+                    const auto dirErr = zip.writeDirectoryEntry(std::move(task.archiveName), dosTime, dosDate);
+                    if (dirErr != wire::FILE_ERROR_NONE) {
+                        return dirErr;
+                    }
                 }
-                (void)prevSize;
                 continue;
             }
 
@@ -716,27 +465,15 @@ struct FileDownloadStream::State {
             if (raw == INVALID_HANDLE_VALUE) {
                 return mapWin32Error(GetLastError());
             }
+            std::uint16_t dosTime = 0, dosDate = 0;
+            fileTimeToDosDateTime(task.modified, dosTime, dosDate);
+            const auto fileErr = zip.beginFileEntry(std::move(task.archiveName), dosTime, dosDate);
+            if (fileErr != wire::FILE_ERROR_NONE) {
+                CloseHandle(raw);
+                return fileErr;
+            }
             activeFile.reset(raw);
             activeFileEof = false;
-            activeEntry = ZipCentralEntry{};
-            activeEntry.name = std::move(task.archiveName);
-            activeDeflate = !shouldStoreUncompressed(activeEntry.name);
-            activeEntry.method = activeDeflate ? 8u : 0u;
-            activeEntry.flags = 0x0808u; // UTF-8 + Data Descriptor
-            fileTimeToDosDateTime(task.modified, activeEntry.dosTime, activeEntry.dosDate);
-            activeEntry.crc = static_cast<std::uint32_t>(crc32(0L, Z_NULL, 0));
-            activeEntry.localHeaderOffset = streamOffset;
-            activeEntry.directory = false;
-
-            if (activeDeflate) {
-                std::memset(&zstream, 0, sizeof(zstream));
-                if (deflateInit2(&zstream, Z_BEST_SPEED, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-                    activeFile.reset();
-                    return wire::FILE_ERROR_IO_FAILED;
-                }
-                deflateInitialized = true;
-            }
-            appendLocalHeader(activeEntry);
         }
         return wire::FILE_ERROR_NONE;
     }
@@ -832,21 +569,8 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
     if (err != wire::FILE_ERROR_NONE) {
         return std::unexpected(err);
     }
-    const std::size_t available = state_->pending.size() - state_->pendingOffset;
-    if (available == 0) {
-        return std::string{};
-    }
-    const std::size_t take = std::min(maxBytes, available);
-    std::string chunk(state_->pending.data() + state_->pendingOffset, take);
-    state_->pendingOffset += take;
-    if (state_->pendingOffset == state_->pending.size()) {
-        state_->pending.clear();
-        state_->pendingOffset = 0;
-    } else if (state_->pendingOffset >= protocol::kFileTransferChunkBytes && state_->pendingOffset >= state_->pending.size() / 2) {
-        state_->pending.erase(0, state_->pendingOffset);
-        state_->pendingOffset = 0;
-    }
-    state_->bytesProduced += take;
+    std::string chunk = state_->zip.takeChunk(maxBytes);
+    state_->bytesProduced += chunk.size();
     return chunk;
 }
 
@@ -903,7 +627,7 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
 
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
     const std::wstring tempPath = widePath + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(nonce) + L".utpart";
-    HANDLE raw = CreateFileW(extendedPath(tempPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    HANDLE raw = CreateFileW(extendedPath(tempPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (raw == INVALID_HANDLE_VALUE) {
         return std::unexpected(mapWin32Error(GetLastError()));
     }

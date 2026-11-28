@@ -1,7 +1,6 @@
 #include "login_broker.transport.h"
 
 #include <array>
-#include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/windows/object_handle.hpp>
 #include <asio/windows/stream_handle.hpp>
@@ -14,21 +13,19 @@
 
 #include <sddl.h>
 
+#include "features/connection/deadline.runtime.h"
 #include "login_peer.transport.h"
+#include "win32_platform.transport.h"
 #include "windows_login.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
 std::string utf8(std::wstring_view value) {
-    const auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (count <= 0) {
+    auto out = tryWideToUtf8(value, WC_ERR_INVALID_CHARS);
+    if (!out || out->empty()) {
         throw std::runtime_error("Invalid login identity");
     }
-    std::string result(static_cast<std::size_t>(count), '\0');
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), count, nullptr, nullptr) != count) {
-        throw std::runtime_error("Invalid login identity");
-    }
-    return result;
+    return std::move(*out);
 }
 struct ProtectedRecord {
     std::string bytes;
@@ -41,7 +38,7 @@ struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
     DWORD session;
     asio::windows::object_handle ready;
     asio::windows::stream_handle pipe;
-    asio::steady_timer deadline;
+    ScopedDeadline deadline;
     UniqueHandle peer;
     bool stopped = false, started = false;
 
@@ -69,12 +66,11 @@ struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
         pipe.cancel(ignored);
         pipe.close(ignored);
         peer.reset();
-        deadline.cancel();
+        deadline.disarm();
     }
     void arm(std::chrono::milliseconds timeout) {
-        deadline.expires_after(timeout);
-        deadline.async_wait([weak = weak_from_this()](std::error_code error) {
-            if (auto self = weak.lock(); self && !error) {
+        deadline.arm(timeout, [weak = weak_from_this()] {
+            if (auto self = weak.lock()) {
                 self->stop();
             }
         });

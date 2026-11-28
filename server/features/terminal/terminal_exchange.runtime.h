@@ -12,7 +12,7 @@
 #include "modules/identity/identity.service.h"
 
 namespace ultraterimal::server {
-namespace {
+namespace detail {
 struct TerminalChannelState {
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     protocol::ChannelSource source = protocol::ChannelSource::kBrowser;
@@ -190,20 +190,28 @@ ruvia::task<void> exchangeTerminalChannel(Context& context, Connection& socket, 
     } else {
         using Attached = std::tuple<std::shared_ptr<TerminalSession>, std::shared_ptr<TerminalEndpoint>, bool>;
         auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<Attached>>(context.worker());
-        const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attachLocal](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+        const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attachLocal, sessionId = state.authorization->sessionId](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
             WorkerRpcOutcome<Attached> out;
+            std::shared_ptr<TerminalSession> createdSession;
+            bool createdOwner = false;
             try {
-                out.value.emplace(attachLocal(ctx.worker_state<ServerRuntime>(), ctx.worker()));
+                auto attached = attachLocal(ctx.worker_state<ServerRuntime>(), ctx.worker());
+                createdSession = std::get<0>(attached);
+                createdOwner = std::get<2>(attached);
+                out.value.emplace(std::move(attached));
             } catch (...) {
                 out.failure = std::current_exception();
             }
-            guard.answer(std::move(out));
+            if (!guard.answer(std::move(out)) && createdOwner && createdSession) {
+                createdSession->close(TerminalCloseReason::kQueueClosed);
+                ctx.worker_state<ServerRuntime>().terminalSessions.erase(sessionId);
+            }
             co_return;
         });
         if (!posted.accepted()) {
             co_return;
         }
-        auto waited = co_await receiver.wait();
+        auto waited = co_await receiver.wait({.stop_token_ = scope.token()});
         if (!waited.has_value()) {
             co_return;
         }
@@ -236,6 +244,7 @@ ruvia::task<void> exchangeTerminalChannel(Context& context, Connection& socket, 
             break;
         }
         auto message = protocol::decodeMessage(incoming->payload());
+        incoming.reset();
         if (!message) {
             closeTerminalChannelSession(state, TerminalCloseReason::kMalformedMessage);
             break;
@@ -245,11 +254,11 @@ ruvia::task<void> exchangeTerminalChannel(Context& context, Connection& socket, 
         }
     }
 }
-} // namespace
+} // namespace detail
 
 template <typename Context, typename Connection>
 ruvia::task<void> runTerminalChannel(Context& context, Connection& socket, protocol::ChannelSource source) {
-    TerminalChannelState state;
+    detail::TerminalChannelState state;
     state.source = source;
     auto worker = context.worker();
     const auto scopeWorker = worker;
@@ -257,43 +266,25 @@ ruvia::task<void> runTerminalChannel(Context& context, Connection& socket, proto
     bool scopeJoined = false;
     std::exception_ptr scopeFailure;
     try {
-        scope.spawn(watchTerminalChannel(context, socket, state, scope));
+        scope.spawn(detail::watchTerminalChannel(context, socket, state, scope));
         try {
-            co_await exchangeTerminalChannel(context, socket, source, state, scope);
+            co_await detail::exchangeTerminalChannel(context, socket, source, state, scope);
         } catch (const std::exception&) {
             if (state.session) {
-                closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
+                detail::closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
             }
         }
         if (state.session) {
-            closeTerminalChannelSession(state, TerminalCloseReason::kPeerClosed);
+            detail::closeTerminalChannelSession(state, TerminalCloseReason::kPeerClosed);
         }
         socket.abort();
         scope.request_stop();
         scopeJoined = true;
         co_await scope.join();
-        if (state.authorization) {
-            auto& runtime = context.template worker_state<ServerRuntime>();
-            try {
-                (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
-            } catch (const std::exception&) {
-            }
-            if (state.owner) {
-                if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-                    runtime.terminalSessions.erase(state.authorization->sessionId);
-                } else {
-                    (void)state.sessionWorker.post([sessionId = state.authorization->sessionId](ruvia::web_worker_context& ctx) -> ruvia::task<void> {
-                        ctx.worker_state<ServerRuntime>().terminalSessions.erase(sessionId);
-                        co_return;
-                    });
-                }
-                sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
-            }
-        }
     } catch (...) {
         scopeFailure = std::current_exception();
         if (state.session) {
-            closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
+            detail::closeTerminalChannelSession(state, TerminalCloseReason::kReadFailed);
         }
         socket.abort();
     }
@@ -305,6 +296,21 @@ ruvia::task<void> runTerminalChannel(Context& context, Connection& socket, proto
             if (!scopeFailure) {
                 scopeFailure = std::current_exception();
             }
+        }
+    }
+    if (state.authorization) {
+        auto& runtime = context.template worker_state<ServerRuntime>();
+        if (state.owner || !state.endpoint) {
+            try {
+                (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
+            } catch (const std::exception&) {
+            }
+        }
+        if (state.owner) {
+            postToWebWorker(state.sessionWorker, runtime, [sessionId = state.authorization->sessionId](ServerRuntime& targetRuntime) {
+                targetRuntime.terminalSessions.erase(sessionId);
+            });
+            sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
         }
     }
     if (scopeFailure) {

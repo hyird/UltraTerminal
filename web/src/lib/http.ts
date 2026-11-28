@@ -101,3 +101,46 @@ export function text(value: unknown): string {
     throw new Error("服务器响应字段错误");
   return value;
 }
+
+export function nullableText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  return text(value);
+}
+
+export function numberField(value: unknown, integer = true): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    (integer && !Number.isSafeInteger(value))
+  ) {
+    throw new Error("服务器数值字段错误");
+  }
+  return value;
+}
+
+export function boolField(value: unknown): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error("服务器布尔字段错误");
+  }
+  return value;
+}
+
+export function formatLocalTime(
+  value: string | number | null | undefined,
+  fallback = "—",
+  options?: Intl.DateTimeFormatOptions,
+): string {
+  if (value === null || value === undefined || value === "" || value === 0) {
+    return fallback;
+  }
+  const date =
+    typeof value === "number"
+      ? new Date(value * 1000)
+      : new Date(value.includes("T") ? value : value.replace(" ", "T") + "Z");
+  if (Number.isNaN(date.getTime())) {
+    return typeof value === "string" ? value : fallback;
+  }
+  return options
+    ? date.toLocaleString(undefined, options)
+    : date.toLocaleString();
+}

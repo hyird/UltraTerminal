@@ -1,5 +1,11 @@
-import { StatusSession } from "../../sessions/status/status.session";
-import { ApiError, record, text } from "../../lib/http";
+import {
+  ApiError,
+  boolField,
+  nullableText,
+  numberField,
+  record,
+  text,
+} from "../../lib/http";
 import { identityApi } from "./identity.api";
 import type {
   User,
@@ -54,13 +60,8 @@ export function approvalList(value: unknown): Approval[] {
 
   return value.map((entry: unknown) => {
     const item = record(entry);
-
-    if (
-      typeof item.write_control !== "boolean" ||
-      typeof item.expires_at !== "number" ||
-      !Number.isSafeInteger(item.expires_at)
-    )
-      throw new Error("验证字段格式错误");
+    const writeControl = boolField(item.write_control);
+    const expiresAt = numberField(item.expires_at, true);
 
     const state = text(item.state);
 
@@ -80,8 +81,8 @@ export function approvalList(value: unknown): Approval[] {
       id: text(item.id),
       deviceId: text(item.device_id),
       state,
-      writeControl: item.write_control,
-      expiresAt: item.expires_at,
+      writeControl,
+      expiresAt,
     };
   });
 }
@@ -179,15 +180,8 @@ export async function loadTelegram(): Promise<TelegramInfo> {
   return telegramInfo(await identityApi.telegram());
 }
 
-export function observeAccount(
-  update: (telegram: TelegramInfo) => void,
-  failed: (message: string) => void,
-): () => void {
-  const session = new StatusSession((event) => {
-    if (event.type === "account") update(telegramInfo(event.telegram));
-  }, failed);
-
-  return () => session.close();
+export async function verifyTelegram(): Promise<string> {
+  return text(record(await identityApi.verifyTelegram()).id);
 }
 
 export async function requestApproval(
@@ -225,11 +219,6 @@ const VALID_SCOPES: ReadonlySet<string> = new Set([
   "desktop:read",
   "desktop:input",
 ]);
-
-function nullableText(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  return text(value);
-}
 
 function parseApiTokenItem(value: unknown): ApiToken {
   const item = record(value);

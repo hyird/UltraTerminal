@@ -1,7 +1,7 @@
 import { LoadingSkeleton } from "../../components/loading";
 import { SearchField } from "@heroui/react";
 import { DataGrid, type DataGridColumn } from "@heroui-pro/react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Avatar, Button, Chip, toast } from "@heroui/react";
 import { Page, Empty } from "../../layout/page";
 import {
@@ -25,18 +25,21 @@ export function AccountsPage() {
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState<Account | "new" | null>(null);
+  const mounted = useRef(true);
   async function refresh() {
     setLoading(true);
     setError("");
     try {
-      setAccounts(await listAccounts());
+      const items = await listAccounts();
+      if (mounted.current) setAccounts(items);
     } catch (error) {
-      setError(failureText(error));
+      if (mounted.current) setError(failureText(error));
     } finally {
-      setLoading(false);
+      if (mounted.current) setLoading(false);
     }
   }
   useEffect(() => {
+    mounted.current = true;
     let live = true;
     listAccounts()
       .then((items) => {
@@ -49,6 +52,7 @@ export function AccountsPage() {
         if (live) setLoading(false);
       });
     return () => {
+      mounted.current = false;
       live = false;
     };
   }, []);

@@ -7,6 +7,11 @@
 #include "common/http.h"
 
 namespace ultraterimal::server {
+enum class DeviceCreateError { kInvalidInput,
+                               kUserUnavailable,
+                               kDeviceLimitReached };
+enum class EnrollmentCreateError { kForbidden,
+                                   kLimitReached };
 struct DeviceRegistration {
     std::string deviceId;
     std::string credential;

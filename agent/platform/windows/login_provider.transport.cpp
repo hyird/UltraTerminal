@@ -5,6 +5,8 @@
 #include <new>
 #include <utility>
 
+#include "platform/windows/win32_platform.transport.h"
+
 namespace ultraterimal::agent {
 namespace {
 constexpr wchar_t kWindowClassPrefix[] = L"Ultraterimal.Login";
@@ -14,15 +16,7 @@ std::wstring wideText(std::string_view text) {
     if (text.empty() || text.size() > 4096 || text.find('\0') != std::string_view::npos) {
         return {};
     }
-    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
-    if (!size) {
-        return {};
-    }
-    std::wstring result(static_cast<std::size_t>(size), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), size) != size) {
-        return {};
-    }
-    return result;
+    return tryUtf8ToWide(text).value_or(std::wstring{});
 }
 } // namespace
 WindowsLoginProvider::WindowsLoginProvider() noexcept : thread_(GetCurrentThreadId()) {}

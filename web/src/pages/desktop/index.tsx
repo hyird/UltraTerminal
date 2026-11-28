@@ -3,7 +3,6 @@ import {
   Button,
   Dropdown,
   Label,
-  Popover,
   ToggleButton,
   ToggleButtonGroup,
   toast,
@@ -18,6 +17,10 @@ import {
   failureText,
 } from "../../components/form";
 import { Icon } from "../../components/icon";
+import {
+  SessionFilesButton,
+  SessionRestartControl,
+} from "../../components/session_actions";
 import { useDesktops, type DesktopEntry } from "../../store/desktops";
 import { useAuth } from "../../store/auth";
 import {
@@ -29,15 +32,11 @@ import { DesktopSession } from "../../sessions/desktop/desktop.session";
 import type { DesktopAudioState } from "../../sessions/desktop/audio.session";
 import { desktopShortcuts } from "../../sessions/desktop/shortcuts.protocol";
 import type { DesktopPerformance } from "../../sessions/desktop/desktop.types";
-import {
-  closeDesktop,
-  requestRestart,
-  restartPermission,
-} from "../devices/device.service";
+import { closeDesktop, restartPermission } from "../devices/device.service";
 import { DesktopReconnect } from "./reconnect.service";
 import { DesktopFilesPanel } from "./files.panel";
 import { requestApproval } from "../identity/identity.service";
-import { useDevices } from "../devices/device_state";
+import { useApprovals } from "../../store/devices";
 import { TerminalPanel } from "../terminal";
 
 type DesktopOnlyEntry = Extract<DesktopEntry, { kind: "desktop" }>;
@@ -141,12 +140,15 @@ function DesktopPanel({
   latestMuted.current = preferences.muted;
   const latestScale = useRef(preferences.scale);
   latestScale.current = preferences.scale;
+  const latestPreferences = useRef(preferences);
+  latestPreferences.current = preferences;
   const resolutionRestored = useRef(false);
   const [audioState, setAudioState] =
     useState<DesktopAudioState>("unsupported");
   function updatePreferences(change: Partial<DesktopPreferences>) {
-    setPreferences((prev) => {
-      const next = { ...prev, ...change };
+    setPreferences(() => {
+      const next = { ...latestPreferences.current, ...change };
+      latestPreferences.current = next;
       saveDesktopPreferences(userId, entry.device.id, next);
       return next;
     });
@@ -155,8 +157,6 @@ function DesktopPanel({
   const [sample, setSample] = useState<DesktopPerformance | null>(null);
   const [bitrate, setBitrate] = useState(0);
   const [canRestart, setCanRestart] = useState(false);
-  const [restart, setRestart] = useState(false);
-  const [filesOpen, setFilesOpen] = useState(false);
   const [autoResolution, setAutoResolution] = useState(
     () =>
       initialPreferences.current.resolution === "auto" ||
@@ -166,23 +166,28 @@ function DesktopPanel({
     width: number;
     height: number;
   } | null>(null);
+  const resizingTargetRef = useRef<{ width: number; height: number } | null>(
+    null,
+  );
+  resizingTargetRef.current = resizingTarget;
   const resizingClearTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
   const lastAutoResize = useRef("");
   const viewport = useRef<HTMLDivElement>(null);
   function triggerResize(width: number, height: number) {
-    setResizingTarget({ width, height });
+    const target = { width, height };
+    resizingTargetRef.current = target;
+    setResizingTarget(target);
     clearTimeout(resizingClearTimer.current);
-    resizingClearTimer.current = setTimeout(
-      () => setResizingTarget(null),
-      3000,
-    );
+    resizingClearTimer.current = setTimeout(() => {
+      resizingTargetRef.current = null;
+      setResizingTarget(null);
+    }, 4000);
     session.current?.resize(width, height);
   }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const restartKey = useRef("");
   const desktops = useDesktops();
   const desktopsRef = useRef(desktops);
   desktopsRef.current = desktops;
@@ -193,7 +198,7 @@ function DesktopPanel({
   const [code, setCode] = useState("");
   const [approvalId, setApprovalId] = useState("");
   const [approvalExpiresAt, setApprovalExpiresAt] = useState(0);
-  const { approvals } = useDevices();
+  const approvals = useApprovals();
   const approval = approvals.find((item) => item.id === approvalId);
   useEffect(() => {
     const syncFullscreen = () =>
@@ -263,8 +268,17 @@ function DesktopPanel({
     const currentTicket = entry.ticket;
     const deviceId = entry.device.id;
     setEnded(false);
+    setStatus("正在建立加密连接…");
     setVerification(null);
+    setCode("");
     setApprovalId("");
+    setApprovalExpiresAt(0);
+    setError("");
+    setBusy(false);
+    clearTimeout(resizingClearTimer.current);
+    resizingTargetRef.current = null;
+    setResizingTarget(null);
+    lastAutoResize.current = "";
     setAudioState("unsupported");
     resolutionRestored.current = false;
     if (!canvas.current || !cursor.current) return;
@@ -323,7 +337,10 @@ function DesktopPanel({
       .catch(() => {});
     return () => {
       live = false;
+      clearTimeout(resizingClearTimer.current);
+      resizingTargetRef.current = null;
       reconnect.current?.stop();
+      reconnect.current = null;
       session.current?.stop();
       session.current = null;
       void closeDesktop(currentTicket.id).catch(() => {});
@@ -367,7 +384,13 @@ function DesktopPanel({
     return () => clearTimeout(resizingClearTimer.current);
   }, []);
   useEffect(() => {
-    if (!autoResolution || !visible || ended || !entry.ticket.writeControl) {
+    if (
+      !autoResolution ||
+      !visible ||
+      ended ||
+      !entry.ticket.writeControl ||
+      !sample?.width
+    ) {
       return;
     }
     const container = viewport.current;
@@ -377,6 +400,7 @@ function DesktopPanel({
       clearTimeout(timer);
       timer = setTimeout(() => {
         const rect = container.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1) return;
         const dpr = window.devicePixelRatio || 1;
         const width = Math.min(
           3840,
@@ -390,8 +414,10 @@ function DesktopPanel({
         if (
           width >= 640 &&
           height >= 480 &&
-          (sample?.width !== width || sample?.height !== height) &&
-          (resizingTarget?.width !== width || resizingTarget?.height !== height)
+          lastAutoResize.current !== targetKey &&
+          (sample.width !== width || sample.height !== height) &&
+          (resizingTargetRef.current?.width !== width ||
+            resizingTargetRef.current?.height !== height)
         ) {
           lastAutoResize.current = targetKey;
           triggerResize(width, height);
@@ -415,23 +441,6 @@ function DesktopPanel({
     sample?.width,
     sample?.height,
   ]);
-  async function reboot(event: React.FormEvent) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      if (!restartKey.current) restartKey.current = crypto.randomUUID();
-      const result = await requestRestart(entry.device.id, restartKey.current);
-      if (result.status === "failed") throw new Error("设备未能执行重启");
-      setRestart(false);
-      toast.success("重启请求已提交，设备会短暂离线");
-    } catch (error) {
-      setError(failureText(error));
-    } finally {
-      setBusy(false);
-    }
-  }
   return (
     <div
       ref={root}
@@ -541,11 +550,7 @@ function DesktopPanel({
             ]}
           />
         )}
-        <div className="text-muted flex shrink-0 flex-wrap items-center gap-2 p-0 text-xs max-md:gap-1">
-          <span>
-            {`${(sample?.framesPerSecond ?? 0).toFixed(0)} FPS · ${(bitrate / 1000000).toFixed(1)} Mbps`}
-          </span>
-        </div>
+        <DesktopStatsBadge sample={sample} bitrate={bitrate} />
         <div className="flex-1" />
         {audioState !== "unsupported" && (
           <Button
@@ -577,26 +582,14 @@ function DesktopPanel({
             </span>
           </Button>
         )}
-        <Popover isOpen={filesOpen && !ended} onOpenChange={setFilesOpen}>
-          <Button variant="tertiary" isDisabled={ended}>
-            文件
-          </Button>
-          <Popover.Content
-            placement="bottom end"
-            className="w-[min(44rem,calc(100vw-2rem))] max-w-none"
-          >
-            <Popover.Dialog className="p-3">
-              {filesOpen && !ended && (
-                <DesktopFilesPanel
-                  deviceId={entry.device.id}
-                  sessionId={entry.ticket.id}
-                  writeControl={entry.ticket.writeControl}
-                  platform={entry.device.platform}
-                />
-              )}
-            </Popover.Dialog>
-          </Popover.Content>
-        </Popover>
+        <SessionFilesButton disabled={ended} resetKey={entry.ticket.id}>
+          <DesktopFilesPanel
+            deviceId={entry.device.id}
+            sessionId={entry.ticket.id}
+            writeControl={entry.ticket.writeControl}
+            platform={entry.device.platform}
+          />
+        </SessionFilesButton>
         <Button
           variant="tertiary"
           onPress={() => {
@@ -608,18 +601,14 @@ function DesktopPanel({
         >
           全屏
         </Button>
-        {canRestart && (
-          <Button
-            variant="tertiary"
-            isDisabled={ended}
-            onPress={() => {
-              restartKey.current = "";
-              setRestart(true);
-            }}
-          >
-            重启
-          </Button>
-        )}
+        <SessionRestartControl
+          deviceId={entry.device.id}
+          deviceName={entry.device.name}
+          platform={entry.device.platform}
+          canRestart={canRestart}
+          disabled={ended}
+          resetKey={entry.ticket.id}
+        />
         <Button variant="tertiary" onPress={onClose}>
           关闭
         </Button>
@@ -672,7 +661,9 @@ function DesktopPanel({
 
       {verification && (
         <Dialog
-          title={verification === "totp" ? "重连验证" : "重连验证"}
+          title={
+            verification === "totp" ? "动态码重连验证" : "Telegram 重连验证"
+          }
           onClose={() => {
             reconnect.current?.stop();
             setVerification(null);
@@ -715,27 +706,22 @@ function DesktopPanel({
           </form>
         </Dialog>
       )}
-      {restart && (
-        <Dialog
-          title={`重启 ${entry.device.name}`}
-          onClose={() => setRestart(false)}
-          busy={busy}
-        >
-          <form className="flex flex-col gap-3" onSubmit={reboot}>
-            <Notice>{error}</Notice>
-            <p className="text-sm leading-7">
-              此操作将重启 Windows
-              系统并中断当前会话。请先保存远程设备上的工作。
-            </p>
-            <FormActions
-              onCancel={() => setRestart(false)}
-              busy={busy}
-              label="确认重启"
-              danger
-            />
-          </form>
-        </Dialog>
-      )}
+    </div>
+  );
+}
+
+function DesktopStatsBadge({
+  sample,
+  bitrate,
+}: {
+  sample: DesktopPerformance | null;
+  bitrate: number;
+}) {
+  return (
+    <div className="text-muted flex shrink-0 flex-wrap items-center gap-2 p-0 text-xs max-md:gap-1">
+      <span>
+        {`${(sample?.framesPerSecond ?? 0).toFixed(0)} FPS · ${(bitrate / 1000000).toFixed(1)} Mbps`}
+      </span>
     </div>
   );
 }

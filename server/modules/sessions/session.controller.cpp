@@ -12,8 +12,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     }
     request.deviceId = textValue(body.get<"device_id">());
     const auto kind = body.get<"kind">().view();
-    request.kind = kind == "desktop" ? wire::DESKTOP : kind == "vnc" ? wire::VNC
-                                                   : kind == "ssh"   ? wire::SSH
+    request.kind = kind == "desktop" ? wire::DESKTOP : kind == "ssh" ? wire::SSH
                                                                      : wire::SESSION_UNSPECIFIED;
     request.writeControl = body.get<"write_control">();
     request.preempt = body.get<"preempt">().value_or(false);
@@ -32,10 +31,14 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto caps = co_await queryDeviceSessionCapabilities(context.worker(), runtime, request.deviceId, request.kind, request.writeControl, request.desktopInputContract);
     request.agentInputContractSupported = caps.inputSupported;
+    request.agentRequestedSupported = caps.requestedSupported;
     const auto db = context.db();
     // Authorize before exposing online/capability state or dispatching to the device.
     const auto issued = co_await runtime.sessions.create(db, request);
     if (!issued) {
+        if (issued.error() == SessionFailure::kUnavailable) {
+            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "Device capability or control connection unavailable"});
+        }
         if (issued.error() == SessionFailure::kVerificationRequired || issued.error() == SessionFailure::kVerificationFailed) {
             co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = issued.error() == SessionFailure::kVerificationRequired ? "connection_verification_required" : "connection_verification_failed", .message_ = "Authenticator verification required"});
         }
@@ -68,7 +71,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
         item.set<"id">(channel.id).set<"purpose">(static_cast<std::int32_t>(channel.purpose)).set<"ticket">(channel.browserTicket);
         channels.push_back(std::move(item));
     }
-    const bool dispatched = caps.requestedSupported && co_await dispatchSessionOpen(context.worker(), runtime, request.deviceId, std::move(command), issued->preemptedSessions);
+    const bool dispatched = co_await dispatchSessionOpen(context.worker(), runtime, request.deviceId, std::move(command), issued->preemptedSessions);
     if (!dispatched) {
         (void)co_await runtime.sessions.close(db, request.userId, issued->id, SessionEnd::kFailure);
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "Device capability or control connection unavailable"});

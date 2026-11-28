@@ -13,12 +13,15 @@ ruvia::task<bool> activeUser(ruvia::db_transaction& tx, const UserIdentity& user
 }
 // Connection confirmations are tied to the requester binding, grant revision and login.
 constexpr std::string_view kValidApproval =
-    " SELECT a.id FROM connection_verifications a JOIN devices d ON d.id=a.device_id AND d.revoked_at IS NULL"
-    " JOIN device_grants g ON g.device_id=a.device_id AND g.user_id=a.user_id AND g.revision=a.grant_revision AND (g.desktop OR g.ssh) AND a.write_control AND g.write_control AND g.verification_method='telegram'"
-    " JOIN users u ON u.id=a.user_id AND NOT u.disabled"
-    " JOIN login_sessions l ON l.token_hash=a.login_token_hash AND l.user_id=a.user_id AND l.expires_at>UTC_TIMESTAMP(6)"
-    " JOIN telegram_accounts r ON r.user_id=a.user_id AND r.telegram_id=a.requester_telegram_id"
-    " JOIN telegram_settings b ON b.generation=a.bot_generation WHERE a.expires_at>UTC_TIMESTAMP(6)";
+    " EXISTS (SELECT 1 FROM devices d"
+    " JOIN device_grants g ON g.device_id=d.id AND g.user_id=connection_verifications.user_id AND g.revision=connection_verifications.grant_revision"
+    " JOIN users u ON u.id=connection_verifications.user_id AND NOT u.disabled"
+    " JOIN login_sessions l ON l.token_hash=connection_verifications.login_token_hash AND l.user_id=connection_verifications.user_id AND l.expires_at>UTC_TIMESTAMP(6)"
+    " JOIN telegram_accounts r ON r.user_id=connection_verifications.user_id AND r.telegram_id=connection_verifications.requester_telegram_id"
+    " JOIN telegram_settings b ON b.generation=connection_verifications.bot_generation"
+    " WHERE d.id=connection_verifications.device_id AND d.revoked_at IS NULL"
+    " AND (g.desktop OR g.ssh) AND connection_verifications.write_control AND g.write_control AND g.verification_method='telegram'"
+    " AND connection_verifications.expires_at>UTC_TIMESTAMP(6))";
 } // namespace
 ruvia::task<TelegramState> TelegramService::state(ruvia::db_executor db, std::string userId) const {
     TelegramState result;
@@ -41,6 +44,7 @@ ruvia::task<bool> TelegramService::configure(ruvia::db_executor db, UserIdentity
     auto tx = co_await db.begin_transaction(kReadCommitted);
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='telegram' FOR UPDATE");
     if (!(co_await activeUser(tx, actor, true))) {
+        co_await tx.rollback();
         co_return false;
     }
     co_await tx.execute("DELETE FROM telegram_bindings");
@@ -58,6 +62,7 @@ ruvia::task<bool> TelegramService::disable(ruvia::db_executor db, UserIdentity a
     auto tx = co_await db.begin_transaction(kReadCommitted);
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='telegram' FOR UPDATE");
     if (!(co_await activeUser(tx, actor, true))) {
+        co_await tx.rollback();
         co_return false;
     }
     co_await tx.execute("DELETE FROM telegram_settings");
@@ -73,17 +78,20 @@ ruvia::task<std::optional<std::string>> TelegramService::beginBinding(ruvia::db_
     auto tx = co_await db.begin_transaction(kReadCommitted);
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='telegram' FOR UPDATE");
     if (!(co_await activeUser(tx, user))) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     if (co_await tx.repository<TelegramAccountEntity>().exists({.where_ = TelegramAccountEntity::column<"user_id">() == user.id})) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto bot = co_await tx.repository<TelegramSettingsEntity>().find_first({});
     if (!bot) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto token = randomToken();
-    co_await tx.execute("DELETE FROM telegram_bindings WHERE user_id=? OR expires_at<=UTC_TIMESTAMP(6)", user.id);
+    co_await tx.execute("DELETE FROM telegram_bindings WHERE user_id=?", user.id);
     co_await tx.execute("INSERT INTO telegram_bindings(token_hash,user_id,login_token_hash,expires_at) VALUES(?,?,?,UTC_TIMESTAMP(6)+INTERVAL 10 MINUTE)", tokenHash(token), user.id, user.loginHash);
     co_await tx.commit();
     co_return "https://t.me/" + bot->get<"bot_username">() + "?start=" + token;
@@ -95,14 +103,17 @@ ruvia::task<std::optional<std::string>> TelegramService::bind(ruvia::db_executor
     auto tx = co_await db.begin_transaction(kReadCommitted);
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='telegram' FOR UPDATE");
     if (!(co_await tx.repository<TelegramSettingsEntity>().exists({.where_ = TelegramSettingsEntity::column<"generation">() == generation}))) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto rows = co_await tx.query("SELECT b.user_id FROM telegram_bindings b JOIN users u ON u.id=b.user_id JOIN login_sessions s ON s.token_hash=b.login_token_hash AND s.user_id=b.user_id WHERE b.token_hash=? AND b.expires_at>UTC_TIMESTAMP(6) AND s.expires_at>UTC_TIMESTAMP(6) AND NOT u.disabled FOR UPDATE", tokenHash(token));
     if (rows.empty()) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto user = dbField<std::string>(rows[0][0]);
     if (co_await tx.repository<TelegramAccountEntity>().exists({.where_ = TelegramAccountEntity::column<"user_id">() == user || TelegramAccountEntity::column<"telegram_id">() == telegramId})) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     TelegramAccountEntity account;
@@ -117,6 +128,7 @@ ruvia::task<void> TelegramService::unbind(ruvia::db_executor db, UserIdentity us
     auto tx = co_await db.begin_transaction(kReadCommitted);
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='telegram' FOR UPDATE");
     if (!(co_await activeUser(tx, user))) {
+        co_await tx.rollback();
         co_return;
     }
     co_await tx.repository<IdentityTelegramVerificationEntity>().delete_by(IdentityTelegramVerificationEntity::column<"user_id">() == user.id);
@@ -133,17 +145,19 @@ ruvia::task<std::optional<ApprovalDispatch>> TelegramService::requestApproval(ru
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto devRows = co_await tx.query("SELECT id FROM devices WHERE id=? AND revoked_at IS NULL FOR UPDATE", deviceId);
     if (devRows.empty() || !(co_await activeUser(tx, user))) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto rows = co_await tx.query("SELECT d.name,g.revision,u.username,r.telegram_id,b.token,b.generation FROM devices d JOIN device_grants g ON g.device_id=d.id AND g.user_id=? JOIN users u ON u.id=g.user_id JOIN telegram_accounts r ON r.user_id=u.id CROSS JOIN telegram_settings b WHERE d.id=? AND (g.desktop OR g.ssh) AND ? AND g.write_control AND g.verification_method='telegram'", user.id, deviceId, writeControl);
     if (rows.empty()) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE user_id=? AND state IN ('pending','approved') AND expires_at<=UTC_TIMESTAMP(6)", user.id);
-    co_await tx.execute("DELETE FROM connection_verifications WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY");
     // Bound notification volume per requester, including retries after cancellation.
     const auto recent = co_await tx.query("SELECT count(*) FROM connection_verifications WHERE user_id=? AND created_at>UTC_TIMESTAMP(6)-INTERVAL 1 MINUTE", user.id);
     if (dbField<int>(recent[0][0]) >= 5) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto existing = co_await tx.query("SELECT id,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at) FROM connection_verifications WHERE user_id=? AND device_id=? AND login_token_hash=? AND state='pending'", user.id, deviceId, user.loginHash);
@@ -167,9 +181,10 @@ ruvia::task<void> TelegramService::deliveryFailed(ruvia::db_executor db, std::st
 }
 ruvia::task<std::optional<std::string>> TelegramService::decide(ruvia::db_executor db, std::string generation, std::string id, std::int64_t telegramId, bool accept) const {
     auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto sql = "UPDATE connection_verifications SET state=?,decided_at=UTC_TIMESTAMP(6) WHERE id=? AND requester_telegram_id=? AND bot_generation=? AND state='pending' AND id IN (" + std::string(kValidApproval) + ")";
+    const auto sql = "UPDATE connection_verifications SET state=?,decided_at=UTC_TIMESTAMP(6) WHERE id=? AND requester_telegram_id=? AND bot_generation=? AND state='pending' AND " + std::string(kValidApproval);
     const auto changed = co_await tx.execute(sql, accept ? "approved" : "denied", id, telegramId, generation);
     if (changed.affected_rows() == 0) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto rows = co_await tx.query("SELECT user_id,device_id FROM connection_verifications WHERE id=?", id);
@@ -179,7 +194,7 @@ ruvia::task<std::optional<std::string>> TelegramService::decide(ruvia::db_execut
     co_return userId;
 }
 ruvia::task<std::vector<ApprovalInfo>> TelegramService::approvals(ruvia::db_executor db, UserIdentity user) const {
-    const auto sql = "SELECT id,device_id,CASE WHEN state IN ('pending','approved') AND (expires_at<=UTC_TIMESTAMP(6) OR id NOT IN (" + std::string(kValidApproval) + ")) THEN 'cancelled' ELSE state END,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at) FROM connection_verifications WHERE user_id=? AND login_token_hash=? ORDER BY created_at DESC LIMIT 20";
+    const auto sql = "SELECT id,device_id,CASE WHEN state IN ('pending','approved') AND (expires_at<=UTC_TIMESTAMP(6) OR NOT " + std::string(kValidApproval) + ") THEN 'cancelled' ELSE state END,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at) FROM connection_verifications WHERE user_id=? AND login_token_hash=? ORDER BY created_at DESC LIMIT 20";
     const auto rows = co_await db.query(sql, user.id, user.loginHash);
     std::vector<ApprovalInfo> result;
     for (const auto& row : rows) {

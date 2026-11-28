@@ -32,6 +32,7 @@ class DesktopChannelValidator {
     DesktopChannelValidator(DesktopChannelValidator&&) noexcept = default;
     DesktopChannelValidator& operator=(DesktopChannelValidator&&) noexcept = default;
     std::expected<void, DesktopMessageError> accept(const wire::Envelope& message);
+    std::expected<void, DesktopMessageError> acceptValidated(const wire::Envelope& message);
     // Exact version 2 permits v2 at the NEXT VideoConfig/generation barrier.
     // Zero/unknown disables permission, without changing the active generation.
     void setOptimizationContract(std::uint32_t contract) noexcept;

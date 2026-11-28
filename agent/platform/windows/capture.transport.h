@@ -57,8 +57,19 @@ struct CapturedFrame {
     bool pointerVisible = false;
     std::int32_t pointerX = 0, pointerY = 0;
     std::vector<std::uint8_t> pointerShape;
+    std::shared_ptr<const std::vector<std::uint8_t>> pointerShapeRef;
+    std::uint64_t pointerShapeSerial = 0;
     std::uint32_t pointerType = 0, pointerWidth = 0, pointerHeight = 0, pointerPitch = 0;
     std::int32_t hotspotX = 0, hotspotY = 0;
+    std::span<const std::uint8_t> pointerShapeBytes() const noexcept {
+        if (!pointerShape.empty()) {
+            return pointerShape;
+        }
+        if (pointerShapeRef) {
+            return *pointerShapeRef;
+        }
+        return {};
+    }
 };
 class DesktopCapture {
   public:

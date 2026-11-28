@@ -11,6 +11,7 @@
 
 #include "desktop.transport.h"
 #include "handle.types.h"
+#include "win32_platform.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -82,18 +83,13 @@ class PreemptObserver {
   private:
     UniqueHandle handle_;
 };
-class DpiScope {
-  public:
-    DpiScope() : previous_(SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
-        if (!previous_) {
-            throw std::runtime_error("Cannot select physical desktop coordinates");
-        }
+ScopedDpiContext requireDpiContext() {
+    ScopedDpiContext dpi;
+    if (!dpi.valid()) {
+        throw std::runtime_error("Cannot select physical desktop coordinates");
     }
-    ~DpiScope() { SetThreadDpiAwarenessContext(previous_); }
-
-  private:
-    DPI_AWARENESS_CONTEXT previous_;
-};
+    return dpi;
+}
 struct VirtualDesktop {
     int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -155,7 +151,7 @@ struct DesktopInput::State {
             preemptLease.emplace();
         }
         desktopGeneration = requireInputDesktop();
-        DpiScope dpi;
+        const auto dpi = requireDpiContext();
         desktop = VirtualDesktop{};
         lastDesktopCheck = std::chrono::steady_clock::now();
         if (desktop.width <= 0 || desktop.height <= 0 ||
@@ -174,7 +170,7 @@ struct DesktopInput::State {
             input.mi.dwExtraInfo = kDesktopInputMarker;
         }
         {
-            DpiScope dpi;
+            const auto dpi = requireDpiContext();
             if (SendInput(1, &input, sizeof(input)) == 1) {
                 return true;
             }
@@ -188,7 +184,7 @@ struct DesktopInput::State {
             switched = true;
         }
         if (!switched) {
-            DpiScope dpi;
+            const auto dpi = requireDpiContext();
             if (!(desktop == VirtualDesktop{})) {
                 switched = true;
             }
@@ -205,6 +201,10 @@ struct DesktopInput::State {
     }
     void release() {
         requireThread();
+        if (std::none_of(keys.begin(), keys.end(), [](bool held) { return held; }) &&
+            std::none_of(buttons.begin(), buttons.end(), [](bool held) { return held; })) {
+            return;
+        }
         std::vector<INPUT> inputs;
         std::vector<bool*> owned;
         inputs.reserve(keys.size() + buttons.size());
@@ -221,11 +221,8 @@ struct DesktopInput::State {
                 owned.push_back(&buttons[code]);
             }
         }
-        if (inputs.empty()) {
-            return;
-        }
         const PreemptObserver::Guard guard(preemptObserver ? &*preemptObserver : nullptr, kPreemptTimeoutMs);
-        DpiScope dpi;
+        const auto dpi = requireDpiContext();
         const auto count = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
         for (std::size_t i = 0; i < count; ++i) {
             *owned[i] = false;
@@ -267,7 +264,7 @@ struct DesktopInput::State {
                 }
                 return;
             }
-            DpiScope dpi;
+            const auto dpi = requireDpiContext();
             if (!(desktop == VirtualDesktop{})) {
                 stale = true;
                 try {

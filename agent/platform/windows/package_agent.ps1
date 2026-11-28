@@ -96,8 +96,8 @@ if (-not $SkipIdd) {
     }
     foreach ($signedName in @('ultraterimal_idd.dll', 'ultraterimal_idd.cat')) {
         $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $iddStage $signedName)
-        if (-not $sig -or $sig.Status -eq 'NotSigned' -or -not $sig.SignerCertificate) {
-            throw "Refusing to package unsigned IDD driver artifact: $signedName"
+        if (-not $sig -or $sig.Status -notin @('Valid', 'UnknownError') -or -not $sig.SignerCertificate) {
+            throw "Refusing to package invalid or unsigned IDD driver artifact: $signedName (status=$($sig.Status))"
         }
     }
     $wixDefines += @('-d', 'IncludeIdd=1')

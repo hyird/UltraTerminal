@@ -17,28 +17,41 @@ ruvia::task<void> serveAgentUpdate(Context& context, Connection& socket) {
             return socket.read();
         }
     }();
-    wire::AgentUpdate requested;
-    if (!first || first->payload().size() > 1024 || !requested.ParseFromArray(first->payload().data(), static_cast<int>(first->payload().size())) || !protocol::validUpdate(requested)) {
+    const auto parsed = protocol::parseBoundedProto<wire::AgentUpdate>(first ? first->payload() : std::string_view{}, 1024, true);
+    if (!first || !parsed || !protocol::validUpdate(*parsed)) {
         co_return;
     }
+    const auto& requested = *parsed;
     const auto& deviceId = context.template request_state<DeviceIdentity>().id;
-    const auto rows = co_await context.db().query("SELECT platform FROM devices WHERE id=? AND revoked_at IS NULL", deviceId);
-    const std::string platform = rows.empty() ? std::string("windows-x64") : dbField<std::string>(rows[0][0]);
-    const auto release = ((co_await context.run_blocking([root = context.template worker_state<ServerRuntime>().config.agentReleaseDir, platform] { return agentRelease(root, platform); })).take_value());
-    if (!release || release->update.SerializeAsString() != requested.SerializeAsString()) {
+    auto& runtime = context.template worker_state<ServerRuntime>();
+    const auto platform = co_await runtime.devices.platform(context.db(), deviceId);
+    if (!platform) {
         co_return;
     }
-    auto file = ((co_await context.run_blocking([path = release->file] { return std::make_shared<std::ifstream>(path, std::ios::binary); })).take_value());
+    auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform = *platform] { return agentRelease(root, platform); });
+    const auto release = releaseResult.completed() ? std::move(releaseResult).take_value() : std::nullopt;
+    if (!release || release->update.version() != requested.version() || release->update.sha256() != requested.sha256() || release->update.size() != requested.size()) {
+        co_return;
+    }
+    auto fileResult = co_await context.run_blocking([path = release->file] { return std::make_shared<std::ifstream>(path, std::ios::binary); });
+    if (!fileResult.completed()) {
+        co_return;
+    }
+    auto file = std::move(fileResult).take_value();
     std::uint64_t offset = 0;
     while (offset < requested.size()) {
-        auto data = ((co_await context.run_blocking([file, count = std::min<std::uint64_t>(protocol::kUpdateChunkBytes, requested.size() - offset)] {
-                         std::string bytes(static_cast<std::size_t>(count), '\0');
-                         file->read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-                         if (static_cast<std::size_t>(file->gcount()) != bytes.size()) {
-                             throw std::runtime_error("Update package truncated");
-                         }
-                         return bytes;
-                     })).take_value());
+        auto dataResult = co_await context.run_blocking([file, count = std::min<std::uint64_t>(protocol::kUpdateChunkBytes, requested.size() - offset)] {
+            std::string bytes(static_cast<std::size_t>(count), '\0');
+            file->read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (static_cast<std::size_t>(file->gcount()) != bytes.size()) {
+                throw std::runtime_error("Update package truncated");
+            }
+            return bytes;
+        });
+        if (!dataResult.completed()) {
+            co_return;
+        }
+        auto data = std::move(dataResult).take_value();
         wire::AgentUpdateChunk chunk;
         chunk.set_offset(offset);
         offset += data.size();

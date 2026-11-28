@@ -7,6 +7,7 @@
 #include <string>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -74,12 +75,21 @@ class LinuxSystemRestartPlatform final : public SystemRestartPlatform {
     }
 
     std::uint32_t initiatePlannedRestart() noexcept override {
+        const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
+        char* const argv[] = {const_cast<char*>(systemctl), const_cast<char*>("reboot"), const_cast<char*>("--no-block"), const_cast<char*>("--no-wall"), nullptr};
         const pid_t pid = ::fork();
         if (pid < 0) {
             return static_cast<std::uint32_t>(errno);
         }
         if (pid == 0) {
             ::setsid();
+            const pid_t grandchild = ::fork();
+            if (grandchild < 0) {
+                ::_exit(127);
+            }
+            if (grandchild > 0) {
+                ::_exit(0);
+            }
             const int nullFd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
             if (nullFd >= 0) {
                 ::dup2(nullFd, STDIN_FILENO);
@@ -91,12 +101,13 @@ class LinuxSystemRestartPlatform final : public SystemRestartPlatform {
             }
             // Brief pause lets the gateway receive the ACCEPTED acknowledgment before systemd shuts down.
             ::usleep(300000);
-            const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
-            char* const argv[] = {const_cast<char*>(systemctl), const_cast<char*>("reboot"), const_cast<char*>("--no-block"), const_cast<char*>("--no-wall"), nullptr};
             ::execv(systemctl, argv);
             ::sync();
             ::reboot(RB_AUTOBOOT);
             ::_exit(127);
+        }
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
         return 0;
     }

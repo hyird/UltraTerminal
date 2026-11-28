@@ -1,6 +1,7 @@
 #include "idd_capture.transport.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -135,35 +136,108 @@ bool IddSharedCapture::waitForDriverReady(std::chrono::milliseconds timeout,
             return false;
         }
         if (expectedWidth > 0 && expectedHeight > 0) {
-            const std::uint32_t slot = header.activeSlot.load(std::memory_order_acquire) & 1u;
-            const idd::SlotMetadata meta = header.slots[slot];
+            const std::uint32_t slotIndex = header.activeSlot.load(std::memory_order_acquire) % idd::kSlotCount;
+            const auto& slot = header.slots[slotIndex];
+            const std::uint64_t seq1 = slot.writeSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1u) != 0u || seq1 == 0u) {
+                return false;
+            }
+            const idd::SlotSnapshot meta = slot.snapshot();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+                return false;
+            }
             return meta.width == expectedWidth && meta.height == expectedHeight;
         }
         return true;
     };
-    if (hasFrame()) {
-        return true;
-    }
-    bool nudged = false;
-    const auto deadline = Clock::now() + timeout;
-    while (Clock::now() < deadline) {
-        if (hasFrame()) {
-            return true;
-        }
-        if (!nudged && isActiveInSystemMemory()) {
-            nudged = true;
-            // Nudge DWM to compose a frame if the desktop is completely static.
-            (void)InvalidateRect(nullptr, nullptr, FALSE);
-        }
+    auto waitSlice = [&](Clock::time_point deadline) noexcept {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
         if (remaining.count() <= 0) {
-            break;
+            return;
         }
         if (state_->event) {
             WaitForSingleObject(state_->event, static_cast<DWORD>(std::min<std::int64_t>(remaining.count(), 50)));
         } else {
             Sleep(10);
         }
+    };
+    if (!hasFrame()) {
+        bool nudged = false;
+        const auto deadline = Clock::now() + timeout;
+        while (Clock::now() < deadline) {
+            if (hasFrame()) {
+                break;
+            }
+            if (!nudged && isActiveInSystemMemory()) {
+                nudged = true;
+                // Nudge DWM to compose a frame if the desktop is completely static.
+                (void)InvalidateRect(nullptr, nullptr, FALSE);
+            }
+            waitSlice(deadline);
+        }
+    }
+    if (!hasFrame()) {
+        return false;
+    }
+    if (expectedWidth == 0 || expectedHeight == 0) {
+        return true;
+    }
+    enum class SettleState {
+        kSettled,
+        kUnpainted,
+        kContended,
+    };
+    auto checkSettled = [&]() noexcept -> SettleState {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (!isActiveInSystemMemory()) {
+                return SettleState::kContended;
+            }
+            const auto& header = state_->region->header;
+            if (header.frameSeq.load(std::memory_order_acquire) == 0) {
+                return SettleState::kContended;
+            }
+            const std::uint32_t slotIndex = header.activeSlot.load(std::memory_order_acquire) % idd::kSlotCount;
+            const auto& slot = header.slots[slotIndex];
+            const std::uint64_t seq1 = slot.writeSeq.load(std::memory_order_acquire);
+            if ((seq1 & 1u) != 0u || seq1 == 0u) {
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const idd::SlotSnapshot meta = slot.snapshot();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+                continue;
+            }
+            if (meta.width != expectedWidth || meta.height != expectedHeight ||
+                meta.format != idd::kFormatBgra8 || meta.pitch < meta.width * 4u) {
+                return SettleState::kContended;
+            }
+            const std::size_t frameBytes = static_cast<std::size_t>(meta.pitch) * meta.height;
+            if (frameBytes > idd::kMaxFrameBytes) {
+                return SettleState::kContended;
+            }
+            const bool unpainted = idd::isLikelyUnpaintedTransitionFrame(
+                std::span<const std::uint8_t>(state_->region->pixels[slotIndex], frameBytes),
+                meta.width, meta.height, meta.pitch);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+                continue;
+            }
+            return unpainted ? SettleState::kUnpainted : SettleState::kSettled;
+        }
+        return SettleState::kContended;
+    };
+    if (checkSettled() == SettleState::kSettled) {
+        return true;
+    }
+    (void)RedrawWindow(nullptr, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    const auto settleDeadline = Clock::now() + std::chrono::milliseconds(800);
+    while (Clock::now() < settleDeadline) {
+        if (checkSettled() == SettleState::kSettled) {
+            return true;
+        }
+        waitSlice(settleDeadline);
     }
     return hasFrame();
 }
@@ -222,78 +296,108 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
         return false;
     }
 
-    const std::uint32_t slotIndex = header.activeSlot.load(std::memory_order_acquire) & 1u;
-    const idd::SlotMetadata meta = header.slots[slotIndex];
-    if (meta.frameSeq == 0 || meta.width == 0 || meta.height == 0 ||
-        meta.width > idd::kMaxWidth || meta.height > idd::kMaxHeight ||
-        meta.format != idd::kFormatBgra8 || meta.pitch < meta.width * 4u) {
-        return false;
-    }
-    const std::size_t frameBytes = static_cast<std::size_t>(meta.pitch) * meta.height;
-    if (frameBytes > idd::kMaxFrameBytes) {
-        return false;
-    }
-
     if (sourceSerial == std::numeric_limits<std::uint64_t>::max()) {
         throw CaptureReset();
     }
     ++sourceSerial;
 
-    const bool sequential = (meta.frameSeq == state_->lastFrameSeq + 1u) && (meta.fullFrame == 0u);
-    const std::uint32_t rowBegin = sequential ? std::min(meta.dirtyRowBegin, meta.height) : 0u;
-    const std::uint32_t rowEnd = sequential ? std::min(meta.dirtyRowEnd, meta.height) : meta.height;
-    const bool incremental = sequential && rowBegin < rowEnd;
+    idd::SlotSnapshot meta{};
+    bool copiedCleanly = false;
+    bool usedDirect = false;
 
-    frame.width = meta.width;
-    frame.height = meta.height;
-    frame.rotation = 1; // DXGI_MODE_ROTATION_IDENTITY
-    frame.captureTicks = meta.qpcTicks;
-    frame.captureEpoch = captureEpoch;
-    frame.sourceSerial = sourceSerial;
-    frame.dirtyRowBegin = incremental ? rowBegin : 0u;
-    frame.dirtyRowEnd = incremental ? rowEnd : meta.height;
-    frame.changedPixels = incremental ? meta.changedPixels : static_cast<std::uint64_t>(meta.width) * meta.height;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const std::uint32_t slotIndex = header.activeSlot.load(std::memory_order_acquire) % idd::kSlotCount;
+        const auto& slot = header.slots[slotIndex];
+        const std::uint64_t seq1 = slot.writeSeq.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u || seq1 == 0u) {
+            continue;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        meta = slot.snapshot();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+            continue;
+        }
+        if (meta.frameSeq == 0 || meta.width == 0 || meta.height == 0 ||
+            meta.width > idd::kMaxWidth || meta.height > idd::kMaxHeight ||
+            meta.format != idd::kFormatBgra8 || meta.pitch < meta.width * 4u) {
+            return false;
+        }
+        const std::size_t frameBytes = static_cast<std::size_t>(meta.pitch) * meta.height;
+        if (frameBytes > idd::kMaxFrameBytes) {
+            return false;
+        }
 
-    const std::uint8_t* slotPixels = state_->region->pixels[slotIndex];
-    const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
-    bool consumedDirectly = false;
-    if (directConsumer && *directConsumer) {
-        const bool allowDirectInc = incremental && (state_->lastDirectSeq == state_->lastFrameSeq);
-        consumedDirectly = (*directConsumer)(
-            std::span<const std::uint8_t>(slotPixels, frameBytes),
-            static_cast<std::size_t>(meta.pitch),
-            meta.width, meta.height,
-            allowDirectInc ? rowBegin : 0u,
-            allowDirectInc ? rowEnd : meta.height,
-            captureEpoch, sourceSerial, allowDirectInc);
-        if (consumedDirectly) {
-            state_->lastDirectSeq = meta.frameSeq;
-            frame.bgra.clear();
-        }
-    }
-    if (!consumedDirectly) {
-        state_->lastDirectSeq = 0;
-        const std::size_t compactBytes = static_cast<std::size_t>(meta.width) * meta.height * 4u;
-        if (reusablePixels) {
-            frame.bgra.swap(*reusablePixels);
-        }
-        frame.bgra.resize(compactBytes);
-        const std::size_t rowBytes = static_cast<std::size_t>(meta.width) * 4u;
-        if (meta.pitch == rowBytes) {
-            std::memcpy(frame.bgra.data(), slotPixels, compactBytes);
-        } else {
-            for (std::uint32_t y = 0; y < meta.height; ++y) {
-                std::memcpy(frame.bgra.data() + static_cast<std::size_t>(y) * rowBytes,
-                            slotPixels + static_cast<std::size_t>(y) * meta.pitch, rowBytes);
+        const bool sequential = (attempt == 0) && (meta.frameSeq == state_->lastFrameSeq + 1u) && (meta.fullFrame == 0u);
+        const std::uint32_t rowBegin = sequential ? std::min(meta.dirtyRowBegin, meta.height) : 0u;
+        const std::uint32_t rowEnd = sequential ? std::min(meta.dirtyRowEnd, meta.height) : meta.height;
+        const bool incremental = sequential && rowBegin < rowEnd;
+
+        frame.width = meta.width;
+        frame.height = meta.height;
+        frame.rotation = 1; // DXGI_MODE_ROTATION_IDENTITY
+        frame.captureTicks = meta.qpcTicks;
+        frame.captureEpoch = captureEpoch;
+        frame.sourceSerial = sourceSerial;
+        frame.dirtyRowBegin = incremental ? rowBegin : 0u;
+        frame.dirtyRowEnd = incremental ? rowEnd : meta.height;
+        frame.changedPixels = incremental ? meta.changedPixels : static_cast<std::uint64_t>(meta.width) * meta.height;
+
+        const std::uint8_t* slotPixels = state_->region->pixels[slotIndex];
+        const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
+        bool consumedDirectly = false;
+        if (directConsumer && *directConsumer) {
+            const bool allowDirectInc = incremental && (state_->lastDirectSeq == state_->lastFrameSeq);
+            consumedDirectly = (*directConsumer)(
+                std::span<const std::uint8_t>(slotPixels, frameBytes),
+                static_cast<std::size_t>(meta.pitch),
+                meta.width, meta.height,
+                allowDirectInc ? rowBegin : 0u,
+                allowDirectInc ? rowEnd : meta.height,
+                captureEpoch, sourceSerial, allowDirectInc);
+            if (consumedDirectly) {
+                frame.bgra.clear();
             }
         }
+        if (!consumedDirectly) {
+            const std::size_t compactBytes = static_cast<std::size_t>(meta.width) * meta.height * 4u;
+            if (reusablePixels && frame.bgra.empty()) {
+                frame.bgra.swap(*reusablePixels);
+            }
+            frame.bgra.resize(compactBytes);
+            const std::size_t rowBytes = static_cast<std::size_t>(meta.width) * 4u;
+            if (meta.pitch == rowBytes) {
+                std::memcpy(frame.bgra.data(), slotPixels, compactBytes);
+            } else {
+                for (std::uint32_t y = 0; y < meta.height; ++y) {
+                    std::memcpy(frame.bgra.data() + static_cast<std::size_t>(y) * rowBytes,
+                                slotPixels + static_cast<std::size_t>(y) * meta.pitch, rowBytes);
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+            continue;
+        }
+        const auto copyEnded = timing ? Clock::now() : Clock::time_point{};
+        if (timing) {
+            timing->mapMilliseconds = 0;
+            timing->rowCopyMilliseconds = toMilliseconds(copyStarted, copyEnded);
+            timing->stages.mapMicroseconds = 0;
+            timing->stages.rowCopyMicroseconds = toMicroseconds(copyStarted, copyEnded);
+        }
+        usedDirect = consumedDirectly;
+        copiedCleanly = true;
+        break;
     }
-    const auto copyEnded = timing ? Clock::now() : Clock::time_point{};
-    if (timing) {
-        timing->mapMilliseconds = 0;
-        timing->rowCopyMilliseconds = toMilliseconds(copyStarted, copyEnded);
-        timing->stages.mapMicroseconds = 0;
-        timing->stages.rowCopyMicroseconds = toMicroseconds(copyStarted, copyEnded);
+
+    if (!copiedCleanly) {
+        return false;
+    }
+    if (usedDirect) {
+        state_->lastDirectSeq = meta.frameSeq;
+    } else {
+        state_->lastDirectSeq = 0;
     }
 
     state_->lastFrameSeq = meta.frameSeq;

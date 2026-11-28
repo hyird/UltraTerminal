@@ -17,9 +17,11 @@
 #include <chrono>
 #include <event_loop.h>
 #include <map>
+#include <mutex>
 #include <one_shot.h>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 
@@ -100,18 +102,55 @@ ruvia::task<void> serveAuthenticated(ruvia::web_worker_context& context, DeviceI
     }
     channel->abort();
 }
+struct HandshakeTracker {
+    static constexpr std::size_t kMaxTotalHandshakes = 64;
+    static constexpr std::size_t kMaxHandshakesPerIp = 8;
+    std::atomic<std::size_t> total{0};
+    std::mutex mutex;
+    std::unordered_map<std::string, std::size_t> byIp;
+
+    bool tryAcquire(const std::string& ip) {
+        std::lock_guard lock(mutex);
+        if (total.load(std::memory_order_relaxed) >= kMaxTotalHandshakes) {
+            return false;
+        }
+        if (!ip.empty() && byIp[ip] >= kMaxHandshakesPerIp) {
+            return false;
+        }
+        total.fetch_add(1, std::memory_order_relaxed);
+        if (!ip.empty()) {
+            ++byIp[ip];
+        }
+        return true;
+    }
+
+    void release(const std::string& ip) noexcept {
+        std::lock_guard lock(mutex);
+        if (total.load(std::memory_order_relaxed) > 0) {
+            total.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (!ip.empty()) {
+            if (const auto it = byIp.find(ip); it != byIp.end()) {
+                if (--(it->second) == 0) {
+                    byIp.erase(it);
+                }
+            }
+        }
+    }
+};
 struct NativePeer : std::enable_shared_from_this<NativePeer> {
     ruvia::event_loop loop;
     std::unique_ptr<NativeStream> stream;
     asio::steady_timer authDeadline, readDeadline, writeDeadline;
     std::shared_ptr<NativeChannel> channel;
     std::shared_ptr<std::atomic<std::size_t>> budget;
-    std::shared_ptr<std::atomic<std::size_t>> handshaking;
+    std::shared_ptr<HandshakeTracker> handshaking;
+    std::string peerAddress;
     std::size_t maximum = protocol::kMaximumNativeHandshakeBytes;
     bool handshakeAccounted = true;
     bool stopped = false;
 
-    NativePeer(ruvia::event_loop owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget, std::shared_ptr<std::atomic<std::size_t>> handshakeCounter)
+    NativePeer(ruvia::event_loop owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget, std::shared_ptr<HandshakeTracker> handshakeTracker, std::string peerIp)
         : loop(owner),
           stream(std::move(transport)),
           authDeadline(owner.executor()),
@@ -119,12 +158,13 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
           writeDeadline(owner.executor()),
           channel(std::make_shared<NativeChannel>(owner.worker())),
           budget(std::move(receiveBudget)),
-          handshaking(std::move(handshakeCounter)) {}
+          handshaking(std::move(handshakeTracker)),
+          peerAddress(std::move(peerIp)) {}
     ~NativePeer() { releaseHandshakeSlot(); }
     void releaseHandshakeSlot() noexcept {
         if (handshakeAccounted && handshaking) {
             handshakeAccounted = false;
-            handshaking->fetch_sub(1, std::memory_order_relaxed);
+            handshaking->release(peerAddress);
         }
     }
     void bind() {
@@ -176,8 +216,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             throw std::runtime_error("Native write exceeds limit");
         }
         arm(writeDeadline, NativeCloseCause::kWriteTimeout);
-        co_await stream->write(*header);
-        co_await stream->write(std::as_bytes(std::span(bytes)));
+        co_await stream->writeRecord(*header, std::as_bytes(std::span(bytes)));
         writeDeadline.cancel();
     }
     asio::awaitable<void> read() {
@@ -334,7 +373,7 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
     asio::ip::tcp::acceptor acceptor{acceptLoop.executor()};
     std::unique_ptr<QuicListener> quic;
     std::shared_ptr<std::atomic<std::size_t>> budget = std::make_shared<std::atomic<std::size_t>>(0);
-    std::shared_ptr<std::atomic<std::size_t>> handshaking = std::make_shared<std::atomic<std::size_t>>(0);
+    std::shared_ptr<HandshakeTracker> handshaking = std::make_shared<HandshakeTracker>();
     std::map<std::uint64_t, std::shared_ptr<NativePeer>> peers;
     ruvia::event_loop_stop_registration stopping;
     std::string alpn;
@@ -378,13 +417,15 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         }
     }
     void adopt(std::unique_ptr<NativeStream> stream, ruvia::event_loop targetLoop) {
-        if (draining || peers.size() >= 1024 || handshaking->load(std::memory_order_relaxed) >= 64) {
-            stream->cancel();
+        auto peerIp = stream ? stream->remoteAddress() : std::string{};
+        if (draining || peers.size() >= 1024 || !handshaking->tryAcquire(peerIp)) {
+            if (stream) {
+                stream->cancel();
+            }
             return;
         }
-        handshaking->fetch_add(1, std::memory_order_relaxed);
         const auto id = ++sequence;
-        auto peer = std::make_shared<NativePeer>(targetLoop, std::move(stream), budget, handshaking);
+        auto peer = std::make_shared<NativePeer>(targetLoop, std::move(stream), budget, handshaking, std::move(peerIp));
         peers.emplace(id, peer);
         asio::co_spawn(targetLoop.executor(), NativePeer::run(peer, id), [self = shared_from_this(), owner = acceptLoop, id](std::exception_ptr) {
             if (owner.worker().is_current()) {
@@ -419,11 +460,31 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         self->stop();
     }
     static asio::awaitable<void> accept(std::shared_ptr<State> self) {
+        auto lastWarn = std::chrono::steady_clock::time_point{};
         while (self->acceptor.is_open()) {
             auto targetLoop = self->pool.next_loop();
             asio::ip::tcp::socket socket(targetLoop.executor());
-            co_await self->acceptor.async_accept(socket, asio::use_awaitable);
-            self->adopt(makeTlsStream(std::move(socket), self->tls), std::move(targetLoop));
+            asio::error_code ec;
+            co_await self->acceptor.async_accept(socket, asio::redirect_error(asio::use_awaitable, ec));
+            if (ec) {
+                if (!self->acceptor.is_open() || ec == asio::error::operation_aborted) {
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastWarn >= std::chrono::seconds(5)) {
+                    lastWarn = now;
+                    spdlog::warn("Native TCP accept transient error: {}", ec.value());
+                }
+                asio::steady_timer backoff(self->acceptLoop.executor());
+                backoff.expires_after(std::chrono::milliseconds(50));
+                asio::error_code ignored;
+                co_await backoff.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
+                continue;
+            }
+            try {
+                self->adopt(makeTlsStream(std::move(socket), self->tls), std::move(targetLoop));
+            } catch (const std::exception&) {
+            }
         }
     }
 };

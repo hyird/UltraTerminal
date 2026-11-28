@@ -12,11 +12,11 @@ import {
 } from "../../components/form";
 import { Icon, type IconName } from "../../components/icon";
 import { useAuth } from "../../store/auth";
+import { useTelegram } from "../../store/devices";
 import {
   bindTelegram,
   changeSecurity,
   loadTelegram,
-  observeAccount,
   securityInfo,
   unbindTelegram,
 } from "./identity.service";
@@ -36,6 +36,7 @@ const titles: Record<Action, string> = {
 };
 export function SecurityPage() {
   const { user } = useAuth();
+  const liveTelegram = useTelegram();
   const [security, setSecurity] = useState<SecurityInfo | null>(null);
   const [telegram, setTelegram] = useState<TelegramInfo | null>(null);
   const [error, setError] = useState("");
@@ -58,17 +59,15 @@ export function SecurityPage() {
       .finally(() => {
         if (live) setLoading(false);
       });
-    const stop = observeAccount((state) => {
-      if (live) {
-        setTelegram(state);
-        if (state.telegramId) setBinding("");
-      }
-    }, setError);
     return () => {
       live = false;
-      stop();
     };
   }, []);
+  useEffect(() => {
+    if (!liveTelegram) return;
+    setTelegram(liveTelegram);
+    if (liveTelegram.telegramId) setBinding("");
+  }, [liveTelegram]);
   async function refreshed() {
     try {
       const [s, t] = await Promise.all([securityInfo(), loadTelegram()]);

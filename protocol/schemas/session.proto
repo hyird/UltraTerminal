@@ -18,15 +18,16 @@ message NativeAccepted {
   bytes credential = 4;
 }
 
-enum SessionKind { SESSION_UNSPECIFIED = 0; DESKTOP = 1; VNC = 2; SSH = 3; }
-enum ChannelPurpose { CHANNEL_UNSPECIFIED = 0; DEVICE_CONTROL = 1; DESKTOP_INPUT = 2; DESKTOP_VIDEO = 3; VNC_STREAM = 4; SSH_STREAM = 5; }
+enum SessionKind { SESSION_UNSPECIFIED = 0; DESKTOP = 1; reserved 2; reserved "VNC"; SSH = 3; }
+enum ChannelPurpose { CHANNEL_UNSPECIFIED = 0; DEVICE_CONTROL = 1; DESKTOP_INPUT = 2; DESKTOP_VIDEO = 3; reserved 4; reserved "VNC_STREAM"; SSH_STREAM = 5; }
 message Capabilities {
   bool conpty = 1;
   bool capture_available = 2;
   bool h264_software = 3;
   bool h264_hardware = 4;
   bool h265_hardware = 5;
-  bool vnc = 6;
+  reserved 6;
+  reserved "vnc";
   bool ssh = 7;
   uint32 display_count = 8;
   bool windows_login_settings = 9;
@@ -145,7 +146,6 @@ message ChannelReady { ChannelPurpose purpose = 1; uint32 desktop_optimization_c
 // Local service/desktop IPC only. No device credential or remote channel ticket.
 message DesktopStart { uint32 windows_session_id = 1; uint32 display_index = 2; bool write_control = 3; uint32 desktop_input_contract = 4; uint32 desktop_optimization_contract = 5; bool continuous_frames = 6; bool desktop_audio = 7; bool audio_enabled = 8; }
 message DesktopReady {}
-message ChannelData { bytes data = 1; }
 message SessionClose { string reason = 1; }
 message SessionError { string code = 1; string message = 2; }
 message DisplayMode { uint32 width = 1; uint32 height = 2; }
@@ -533,8 +533,8 @@ message WindowsLoginDelivery {
   WindowsLoginHello.Scenario scenario = 7;
 }
 message Envelope {
-  reserved 20, 21, 43, 44, 46;
-  reserved "full_frame", "diff_batch", "video_refinement", "desktop_region_update", "desktop_refinement_ack";
+  reserved 17, 20, 21, 43, 44, 46;
+  reserved "channel_data", "full_frame", "diff_batch", "video_refinement", "desktop_region_update", "desktop_refinement_ack";
   uint32 protocol_version = 1;
   string session_id = 2;
   string channel_id = 3;
@@ -550,7 +550,6 @@ message Envelope {
     SessionClose session_close = 14;
     SessionError session_error = 15;
     ChannelOpen channel_open = 16;
-    ChannelData channel_data = 17;
     VideoConfig video_config = 18;
     VideoFrame video_frame = 19;
     InputEvent input_event = 22;

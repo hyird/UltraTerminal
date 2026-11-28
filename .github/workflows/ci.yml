@@ -46,7 +46,7 @@ jobs:
           read -r sha256 _ <<< "$checksum"
           [[ "$sha256" =~ ^[[:xdigit:]]{64}$ ]]
           vcpkg_commit="$(gh api repos/microsoft/vcpkg/commits/master --jq '.sha')"
-          ruvia_commit="$(sed -nE 's/^    GIT_TAG ([0-9a-f]{40})\)/\1/p' CMakeLists.txt)"
+          ruvia_commit="$(sed -nE 's/\r$//; s/^[[:space:]]*GIT_TAG ([0-9a-f]{40})\)/\1/p' CMakeLists.txt)"
           [[ "$vcpkg_commit" =~ ^[0-9a-f]{40}$ ]]
           [[ "$ruvia_commit" =~ ^[0-9a-f]{40}$ ]]
           printf 'release=%s\nsha256=%s\nvcpkg_commit=%s\nruvia_commit=%s\n' \
@@ -105,6 +105,8 @@ jobs:
           toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
           toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
           vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+          cache-scope: agent
+          cache-scope: server
       - name: Check C++ formatting
         run: |
           set -euo pipefail
@@ -214,6 +216,7 @@ jobs:
           toolchain-release: ${{ needs.resolve_toolchain.outputs.release }}
           toolchain-sha256: ${{ needs.resolve_toolchain.outputs.sha256 }}
           vcpkg-commit: ${{ needs.resolve_toolchain.outputs.vcpkg_commit }}
+          cache-scope: agent
       - name: Configure Release
         id: configure
         run: |
@@ -362,7 +365,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt') }}
+          key: vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'cmake/**') }}
           restore-keys: |
             vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-${{ env.RUNNER_IMAGE }}-
             vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-msvc-x64-windows-static-${{ needs.resolve_toolchain.outputs.vcpkg_commit }}-

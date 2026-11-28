@@ -34,24 +34,31 @@ export class StatusSession {
     heartbeat();
     socket.onopen = heartbeat;
     socket.onmessage = (message: MessageEvent<unknown>) => {
+      let event: Record<string, unknown>;
       try {
         if (typeof message.data !== "string" || message.data.length > 1048576)
           throw new Error("状态消息格式错误");
-        const event = record(JSON.parse(message.data));
+        event = record(JSON.parse(message.data));
         if (event.type === "ping") {
           socket.send('{"type":"pong"}');
           heartbeat();
           return;
         }
-        this.update(event);
-        this.failures = 0;
-        heartbeat();
       } catch {
         this.failed("状态消息格式错误，请重新加载页面");
         this.close();
+        return;
+      }
+      this.failures = 0;
+      heartbeat();
+      try {
+        this.update(event);
+      } catch {
+        this.failed("状态数据处理异常，请刷新页面");
       }
     };
     socket.onclose = () => {
+      this.socket = undefined;
       clearTimeout(this.heartbeat);
       if (this.stopped) return;
       this.scheduleRetry();
@@ -77,6 +84,7 @@ export class StatusSession {
       this.socket.onmessage = null;
       this.socket.onclose = null;
       this.socket.close();
+      this.socket = undefined;
     }
   }
 }

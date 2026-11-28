@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Button, Chip, toast } from "@heroui/react";
 import { Empty } from "../../layout/page";
 import { Dialog, Notice, failureText } from "../../components/form";
-import { useDevices } from "../devices/device_state";
+import { useApprovals, useDevices } from "../../store/devices";
 import { useDesktops } from "../../store/desktops";
 import { cancelApproval } from "./identity.service";
 import type { Approval } from "./identity.types";
@@ -18,7 +18,8 @@ const labels: Record<string, string> = {
   expired: "已过期",
 };
 export function RequestsPanel() {
-  const { approvals, devices, loading, error: feedError } = useDevices();
+  const { devices, loading, error: feedError } = useDevices();
+  const approvals = useApprovals();
   const desktops = useDesktops();
   const requests = useConnectionRequests();
   const [busy, setBusy] = useState("");

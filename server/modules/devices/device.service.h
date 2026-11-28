@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <db_executor.h>
+#include <expected>
 #include <optional>
 #include <string>
 #include <task.h>
@@ -12,8 +13,8 @@
 namespace ultraterimal::server {
 class DeviceService {
   public:
-    ruvia::task<DeviceInfo> createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform = "windows-x64") const;
-    ruvia::task<std::optional<std::string>> createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const;
+    ruvia::task<std::expected<DeviceInfo, DeviceCreateError>> createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform = "windows-x64") const;
+    ruvia::task<std::expected<std::string, EnrollmentCreateError>> createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const;
     ruvia::task<std::optional<std::string>> enrollmentDevice(ruvia::db_executor db, std::string code) const;
     ruvia::task<std::optional<DeviceRegistration>> registerDevice(ruvia::db_executor db, std::string code, std::string name) const;
     ruvia::task<std::optional<DeviceIdentity>> authenticate(ruvia::db_executor db, std::string credential) const;
@@ -36,6 +37,7 @@ class DeviceService {
     ruvia::task<void> updateRestart(ruvia::db_executor db, std::string operationId, std::string status, std::optional<std::uint32_t> win32Error = std::nullopt) const;
     ruvia::task<void> confirmRestart(ruvia::db_executor db, std::string deviceId, std::uint64_t bootTimeUnixSeconds) const;
     ruvia::task<void> recoverRestarts(ruvia::db_executor db) const;
+    ruvia::task<std::optional<std::string>> platform(ruvia::db_executor db, std::string deviceId) const;
     ruvia::task<void> auditWindowsLogin(ruvia::db_executor db, std::string userId, std::string deviceId, std::string action, bool success) const;
 };
 } // namespace ultraterimal::server

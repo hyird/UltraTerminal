@@ -57,7 +57,7 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check(!(co_await identities.accounts(db, guest.user)) && !(co_await identities.createAccount(db, guest.user, "evil", password, "admin")), "Admin isolation");
     check(!(co_await identities.updateAccount(db, owner.user, owner.user.id, "user", false, {})), "Last admin protection");
     phase = "administrator device ownership transfer";
-    const auto transferredDevice = co_await devices.createDevice(db, owner.user.id, "transfer target");
+    const auto transferredDevice = (co_await devices.createDevice(db, owner.user.id, "transfer target")).value();
     const auto obsoleteEnrollment = (co_await devices.createEnrollment(db, owner.user.id, transferredDevice.id)).value();
     check(!(co_await devices.transferOwner(db, guest.user.id, transferredDevice.id, guest.user.id)), "Non-admin ownership transfer rejected");
     check(!(co_await devices.transferOwner(db, owner.user.id, transferredDevice.id, "missing-user")), "Unknown owner rejected");
@@ -69,7 +69,7 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check(co_await devices.transferOwner(db, owner.user.id, transferredDevice.id, owner.user.id), "Admin can transfer device back");
     check(!(co_await devices.find(db, guest.user.id, transferredDevice.id)), "Former target grant revoked");
     phase = "device grants and session binding";
-    const auto device = co_await devices.createDevice(db, owner.user.id, "test device");
+    const auto device = (co_await devices.createDevice(db, owner.user.id, "test device")).value();
     check((co_await devices.list(db, guest.user.id)).empty() && !(co_await devices.rename(db, guest.user.id, device.id, "stolen")) && !(co_await devices.createEnrollment(db, guest.user.id, device.id)), "Ownership isolation");
     const auto enrollment = (co_await devices.createEnrollment(db, owner.user.id, device.id)).value();
     check((co_await devices.enrollmentDevice(db, enrollment)) == device.id, "Enrollment target");
@@ -261,7 +261,7 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check(co_await identities.createAccount(db, owner.user, "recipient", password, "user"), "Create allocation recipient");
     const auto operatorLogin = (co_await identities.login(db, "operator", password)).value();
     const auto recipient = (co_await identities.login(db, "recipient", password)).value();
-    const auto privateDevice = co_await devices.createDevice(db, recipient.user.id, "recipient machine");
+    const auto privateDevice = (co_await devices.createDevice(db, recipient.user.id, "recipient machine")).value();
     check((co_await devices.list(db, operatorLogin.user.id)).empty(), "Administrator receives no implicit desktop access");
     check((co_await devices.find(db, operatorLogin.user.id, privateDevice.id, true)).has_value(), "Administrator can discover another owner's machine");
     check((co_await devices.list(db, recipient.user.id, true)).empty() && !(co_await devices.find(db, recipient.user.id, device.id, true)), "Ordinary user cannot request administrative scope");

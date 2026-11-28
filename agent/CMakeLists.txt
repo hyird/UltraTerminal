@@ -12,6 +12,7 @@ set(agent_common_sources
     features/enrollment/enrollment.runtime.cpp
     features/enrollment/enrollment.transport.cpp
     features/file/file.runtime.cpp
+    platform/zip.protocol.cpp
     features/terminal/terminal.runtime.cpp
     features/update/update.runtime.cpp
 )
@@ -22,15 +23,24 @@ if(WIN32)
     set(dav1d_root "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
     find_path(DAV1D_INCLUDE_DIR dav1d/dav1d.h PATHS "${dav1d_root}/include" NO_DEFAULT_PATH REQUIRED)
     find_library(DAV1D_RELEASE dav1d PATHS "${dav1d_root}/lib" NO_DEFAULT_PATH REQUIRED)
-    find_library(DAV1D_DEBUG dav1d PATHS "${dav1d_root}/debug/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(DAV1D_DEBUG dav1d PATHS "${dav1d_root}/debug/lib" NO_DEFAULT_PATH)
     add_library(dav1d::dav1d STATIC IMPORTED)
-    set_target_properties(dav1d::dav1d PROPERTIES
-        IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
-        IMPORTED_LOCATION_RELEASE "${DAV1D_RELEASE}"
-        IMPORTED_LOCATION_DEBUG "${DAV1D_DEBUG}"
-        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
-        MAP_IMPORTED_CONFIG_MINSIZEREL Release
-        INTERFACE_INCLUDE_DIRECTORIES "${DAV1D_INCLUDE_DIR}")
+    if(DAV1D_DEBUG)
+        set_target_properties(dav1d::dav1d PROPERTIES
+            IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
+            IMPORTED_LOCATION_RELEASE "${DAV1D_RELEASE}"
+            IMPORTED_LOCATION_DEBUG "${DAV1D_DEBUG}"
+            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+            MAP_IMPORTED_CONFIG_MINSIZEREL Release
+            INTERFACE_INCLUDE_DIRECTORIES "${DAV1D_INCLUDE_DIR}")
+    else()
+        set_target_properties(dav1d::dav1d PROPERTIES
+            IMPORTED_CONFIGURATIONS "RELEASE"
+            IMPORTED_LOCATION_RELEASE "${DAV1D_RELEASE}"
+            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+            MAP_IMPORTED_CONFIG_MINSIZEREL Release
+            INTERFACE_INCLUDE_DIRECTORIES "${DAV1D_INCLUDE_DIR}")
+    endif()
     add_library(ultraterimal-login-serialization STATIC
         platform/windows/login_serialization.transport.cpp
         platform/windows/login_provider.transport.cpp
@@ -54,15 +64,24 @@ if(WIN32)
     set(openh264_root "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
     find_path(OPENH264_INCLUDE_DIR wels/codec_api.h PATHS "${openh264_root}/include" NO_DEFAULT_PATH REQUIRED)
     find_library(OPENH264_RELEASE openh264 PATHS "${openh264_root}/lib" NO_DEFAULT_PATH REQUIRED)
-    find_library(OPENH264_DEBUG openh264 PATHS "${openh264_root}/debug/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(OPENH264_DEBUG openh264 PATHS "${openh264_root}/debug/lib" NO_DEFAULT_PATH)
     add_library(OpenH264::OpenH264 STATIC IMPORTED GLOBAL)
-    set_target_properties(OpenH264::OpenH264 PROPERTIES
-        IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
-        IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
-        IMPORTED_LOCATION_DEBUG "${OPENH264_DEBUG}"
-        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
-        MAP_IMPORTED_CONFIG_MINSIZEREL Release
-        INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
+    if(OPENH264_DEBUG)
+        set_target_properties(OpenH264::OpenH264 PROPERTIES
+            IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
+            IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
+            IMPORTED_LOCATION_DEBUG "${OPENH264_DEBUG}"
+            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+            MAP_IMPORTED_CONFIG_MINSIZEREL Release
+            INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
+    else()
+        set_target_properties(OpenH264::OpenH264 PROPERTIES
+            IMPORTED_CONFIGURATIONS "RELEASE"
+            IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
+            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+            MAP_IMPORTED_CONFIG_MINSIZEREL Release
+            INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
+    endif()
 
     add_library(ultraterimal-agent-core-objects OBJECT
         ${agent_common_sources}
@@ -154,7 +173,7 @@ else()
     )
     add_library(ultraterimal-agent-core STATIC
         platform/linux/service.runtime.cpp)
-    target_link_libraries(ultraterimal-agent-core PUBLIC ultraterimal-agent-core-objects)
+    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-agent-core-objects)
     set(agent_core_targets ultraterimal-agent-core-objects ultraterimal-agent-core)
 
     foreach(agent_core_target IN LISTS agent_core_targets)

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <future>
+#include <mutex>
 #include <pwd.h>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "platform/platform.transport.h"
+#include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -29,7 +31,10 @@ std::string resolveLoginShell() {
     if (const char* envShell = std::getenv("SHELL"); envShell && envShell[0] == '/' && ::access(envShell, X_OK) == 0) {
         return envShell;
     }
-    if (const auto* pw = ::getpwuid(::geteuid()); pw && pw->pw_shell && pw->pw_shell[0] == '/' && ::access(pw->pw_shell, X_OK) == 0) {
+    struct passwd pwd{};
+    struct passwd* pw = nullptr;
+    std::array<char, 4096> buf{};
+    if (::getpwuid_r(::geteuid(), &pwd, buf.data(), buf.size(), &pw) == 0 && pw && pw->pw_shell && pw->pw_shell[0] == '/' && ::access(pw->pw_shell, X_OK) == 0) {
         return pw->pw_shell;
     }
     for (const char* candidate : {"/bin/bash", "/usr/bin/bash", "/bin/sh"}) {
@@ -174,73 +179,103 @@ class LinuxTerminal final : public PlatformTerminal {
     }
 
     void resize(std::uint32_t columns, std::uint32_t rows) override {
+        std::lock_guard lock(mutex_);
         if (masterFd_ >= 0 && !closed_) {
             struct winsize ws{};
-            ws.ws_col = static_cast<unsigned short>(std::clamp<std::uint32_t>(columns, 1, 1000));
-            ws.ws_row = static_cast<unsigned short>(std::clamp<std::uint32_t>(rows, 1, 1000));
+            ws.ws_col = static_cast<unsigned short>(std::clamp<std::uint32_t>(columns, 1, protocol::kMaximumTerminalColumns));
+            ws.ws_row = static_cast<unsigned short>(std::clamp<std::uint32_t>(rows, 1, protocol::kMaximumTerminalRows));
             (void)::ioctl(masterFd_, TIOCSWINSZ, &ws);
         }
     }
 
     std::uint32_t waitExit() override {
-        if (pid_ <= 0) {
-            return exitCode_;
+        pid_t target = -1;
+        {
+            std::lock_guard lock(mutex_);
+            target = pid_;
+            if (target <= 0) {
+                return exitCode_;
+            }
         }
         int status = 0;
         for (int attempt = 0; attempt < 20; ++attempt) {
-            const pid_t res = ::waitpid(pid_, &status, WNOHANG);
-            if (res == pid_) {
-                pid_ = -1;
-                exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
-                                              : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
+            const pid_t res = ::waitpid(target, &status, WNOHANG);
+            if (res == target) {
+                std::lock_guard lock(mutex_);
+                if (pid_ == target) {
+                    pid_ = -1;
+                    exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
+                                                  : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
+                }
                 return exitCode_;
             }
             if (res < 0 && errno != EINTR) {
-                pid_ = -1;
+                std::lock_guard lock(mutex_);
+                if (pid_ == target) {
+                    pid_ = -1;
+                }
                 return exitCode_;
             }
             ::usleep(25000);
         }
-        (void)::kill(-pid_, SIGKILL);
-        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+        {
+            std::lock_guard lock(mutex_);
+            if (pid_ != target) {
+                return exitCode_;
+            }
+            (void)::kill(-target, SIGKILL);
         }
-        pid_ = -1;
-        exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
-                                      : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
+        while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
+        }
+        std::lock_guard lock(mutex_);
+        if (pid_ == target) {
+            pid_ = -1;
+            exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
+                                          : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
+        }
         return exitCode_;
     }
 
     void close() noexcept override {
-        if (closed_) {
-            return;
+        pid_t target = -1;
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_) {
+                return;
+            }
+            closed_ = true;
+            asio::error_code ignored;
+            pty_.cancel(ignored);
+            pty_.close(ignored);
+            masterFd_ = -1;
+            target = pid_;
         }
-        closed_ = true;
-        asio::error_code ignored;
-        pty_.cancel(ignored);
-        pty_.close(ignored);
-        masterFd_ = -1;
-        if (pid_ > 0) {
-            (void)::kill(-pid_, SIGHUP);
+        if (target > 0) {
+            (void)::kill(-target, SIGHUP);
             int status = 0;
             bool reaped = false;
             for (int attempt = 0; attempt < 10; ++attempt) {
-                const pid_t res = ::waitpid(pid_, &status, WNOHANG);
-                if (res == pid_ || (res < 0 && errno == ECHILD)) {
+                const pid_t res = ::waitpid(target, &status, WNOHANG);
+                if (res == target || (res < 0 && errno == ECHILD)) {
                     reaped = true;
                     break;
                 }
                 ::usleep(10000);
             }
             if (!reaped) {
-                (void)::kill(-pid_, SIGKILL);
-                while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+                (void)::kill(-target, SIGKILL);
+                while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
                 }
             }
-            pid_ = -1;
+            std::lock_guard lock(mutex_);
+            if (pid_ == target) {
+                pid_ = -1;
+            }
         }
     }
 
   private:
+    std::mutex mutex_;
     asio::posix::stream_descriptor pty_;
     int masterFd_ = -1;
     pid_t pid_ = -1;

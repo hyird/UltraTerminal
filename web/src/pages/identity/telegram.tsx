@@ -1,5 +1,5 @@
 import { LoadingSkeleton } from "../../components/loading";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Chip, toast } from "@heroui/react";
 import { Page } from "../../layout/page";
 import {
@@ -16,18 +16,24 @@ export function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [action, setAction] = useState<"configure" | "disable" | null>(null);
-  async function refresh() {
+  const mounted = useRef(true);
+  const refresh = useCallback(async () => {
     try {
-      setBot((await loadTelegram()).botUsername);
+      const next = (await loadTelegram()).botUsername;
+      if (mounted.current) setBot(next);
     } catch (error) {
-      setError(failureText(error));
+      if (mounted.current) setError(failureText(error));
     } finally {
-      setLoading(false);
+      if (mounted.current) setLoading(false);
     }
-  }
-  useEffect(() => {
-    void refresh();
   }, []);
+  useEffect(() => {
+    mounted.current = true;
+    void refresh();
+    return () => {
+      mounted.current = false;
+    };
+  }, [refresh]);
   return (
     <Page
       title="平台设置"
@@ -47,7 +53,7 @@ export function SettingsPage() {
               </p>
             </div>
             <Chip color={bot ? "success" : "default"} variant="soft">
-              {loading ? "加载中" : bot ? "已配置" : "未配置"}
+              {bot ? "已配置" : "未配置"}
             </Chip>
           </div>
           <dl className="my-3 grid gap-4 @min-[30rem]:grid-cols-2">
@@ -63,7 +69,7 @@ export function SettingsPage() {
             </div>
           </dl>
           <div className="flex flex-wrap gap-3">
-            <Button onPress={() => setAction("configure")} isDisabled={loading}>
+            <Button onPress={() => setAction("configure")}>
               {bot ? "更换 Bot" : "配置 Bot"}
             </Button>
             {bot && (

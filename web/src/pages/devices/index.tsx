@@ -10,25 +10,21 @@ import {
   Chip,
   Dropdown,
   Label,
-  toast,
 } from "@heroui/react";
 import { Page, Empty } from "../../layout/page";
-import {
-  Choice,
-  Dialog,
-  Field,
-  FormActions,
-  Notice,
-  failureText,
-} from "../../components/form";
+import { Choice, Notice, failureText } from "../../components/form";
 import { Icon } from "../../components/icon";
-import { ApiError } from "../../lib/http";
+import { ApiError, formatLocalTime } from "../../lib/http";
 import { useAuth } from "../../store/auth";
 import { useDesktops } from "../../store/desktops";
-import { requestApproval } from "../identity/identity.service";
 import { DeviceActionDialog, type DeviceAction } from "./actions";
+import {
+  ApprovalDialog,
+  TakeoverDialog,
+  VerificationDialog,
+} from "./connect_dialogs";
 import { GrantsDialog } from "./grants";
-import { useDevices } from "./device_state";
+import { useDevices } from "../../store/devices";
 import type { Device } from "./device.types";
 export function DevicesPage() {
   return <DeviceList feed={useDevices()} mode="personal" />;
@@ -60,12 +56,11 @@ function DeviceList({
     preempt: boolean;
     target: "desktop" | "terminal";
   } | null>(null);
-  const [verificationCode, setVerificationCode] = useState("");
+  const [verificationError, setVerificationError] = useState("");
   const [takeover, setTakeover] = useState<Device | null>(null);
   const [targets, setTargets] = useState<
     Record<string, "desktop" | "terminal">
   >({});
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const personal = mode === "personal";
   const query = search.trim().toLowerCase();
@@ -97,7 +92,7 @@ function DeviceList({
         await desktops.connect(device, undefined, preempt, code);
       }
       setVerification(null);
-      setVerificationCode("");
+      setVerificationError("");
       setTakeover(null);
     } catch (error) {
       if (
@@ -107,8 +102,11 @@ function DeviceList({
       ) {
         setTakeover(null);
         setVerification({ device, preempt, target });
-        if (error.code === "connection_verification_failed")
-          setError("动态码不正确、已使用，或账号尚未绑定验证器，请重试。");
+        setVerificationError(
+          error.code === "connection_verification_failed"
+            ? "动态码不正确、已使用，或账号尚未绑定验证器，请重试。"
+            : "",
+        );
       } else if (
         error instanceof ApiError &&
         error.code === "session_rejected" &&
@@ -118,23 +116,8 @@ function DeviceList({
         setTakeover(device);
       else if (error instanceof ApiError && error.code === "approval_required")
         setApproval(device);
+      else if (code) throw error;
       else setError(failureText(error));
-    }
-  }
-  async function submitApproval(event: React.FormEvent) {
-    event.preventDefault();
-    if (!approval || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await requestApproval(approval.id, approval.writeControl);
-      setApproval(null);
-      toast.success("连接验证已发送到你绑定的 Telegram");
-      requests.setOpen(true);
-    } catch (error) {
-      setError(failureText(error));
-    } finally {
-      setBusy(false);
     }
   }
   const title = personal ? "我的设备" : "设备授权";
@@ -233,7 +216,7 @@ function DeviceList({
               : device.online
                 ? "当前在线"
                 : device.lastSeen
-                  ? localTime(device.lastSeen)
+                  ? formatLocalTime(device.lastSeen)
                   : "尚未接入"}
           </span>
         );
@@ -545,104 +528,26 @@ function DeviceList({
         />
       )}
       {grant && <GrantsDialog device={grant} onClose={() => setGrant(null)} />}
-      {approval && (
-        <Dialog
-          title={`申请连接 · ${approval.name}`}
-          onClose={() => setApproval(null)}
-          busy={busy}
-        >
-          <form className="flex flex-col gap-3" onSubmit={submitApproval}>
-            <Notice>{error}</Notice>
-            <p className="text-sm leading-7">
-              验证消息将发送到你在个人安全中绑定的
-              Telegram。请确认这是本人发起的连接，完成后从右上角连接申请通知中进入桌面。
-            </p>
-            <FormActions
-              busy={busy}
-              onCancel={() => setApproval(null)}
-              label="发送验证"
-            />
-          </form>
-        </Dialog>
-      )}
-      {verification && (
-        <Dialog
-          title="连接验证"
-          onClose={() => {
-            setVerification(null);
-            setVerificationCode("");
-          }}
-          busy={busy}
-        >
-          <form
-            className="flex flex-col gap-3"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (busy) return;
-              setBusy(true);
-              void connect(
-                verification.device,
-                verification.preempt,
-                verificationCode,
-                verification.target,
-              ).finally(() => setBusy(false));
-            }}
-          >
-            <Notice>{error}</Notice>
-            <p className="text-muted text-sm">
-              输入您当前账号 Google 验证器中的动态码。
-            </p>
-            <Field
-              label="动态验证码"
-              value={verificationCode}
-              onChange={setVerificationCode}
-              required
-              minLength={6}
-              maxLength={6}
-              pattern="[0-9]{6}"
-              autoComplete="one-time-code"
-              inputMode="numeric"
-              name="verification_code"
-            />
-            <FormActions
-              busy={busy}
-              onCancel={() => setVerification(null)}
-              label="验证并连接"
-            />
-          </form>
-        </Dialog>
-      )}
-      {takeover && (
-        <Dialog
-          title="设备已有活动会话"
-          onClose={() => setTakeover(null)}
-          busy={!!desktops.connecting}
-        >
-          <div className="flex flex-col gap-3">
-            <Notice>{error}</Notice>
-            <p className="text-sm leading-7">
-              继续连接 {takeover.name} 将接管设备并结束原有会话。
-            </p>
-            <div className="flex justify-end gap-2">
-              <Button variant="tertiary" onPress={() => setTakeover(null)}>
-                取消
-              </Button>
-              <Button
-                isPending={!!desktops.connecting}
-                onPress={() => void connect(takeover, true)}
-              >
-                接管并连接
-              </Button>
-            </div>
-          </div>
-        </Dialog>
-      )}
+      <ApprovalDialog
+        device={approval}
+        onClose={() => setApproval(null)}
+        onSent={() => requests.setOpen(true)}
+      />
+      <VerificationDialog
+        state={verification}
+        initialError={verificationError}
+        onClose={() => {
+          setVerification(null);
+          setVerificationError("");
+        }}
+        onSubmit={connect}
+      />
+      <TakeoverDialog
+        device={takeover}
+        connecting={!!desktops.connecting}
+        onClose={() => setTakeover(null)}
+        onTakeover={(device) => connect(device, true)}
+      />
     </Page>
   );
-}
-function localTime(value: string) {
-  const date = new Date(
-    value.includes("T") ? value : value.replace(" ", "T") + "Z",
-  );
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
 }

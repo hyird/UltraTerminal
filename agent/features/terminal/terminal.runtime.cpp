@@ -29,9 +29,10 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     std::string channelId;
     std::string ticket;
     std::unique_ptr<DeviceTransport> transport;
-    std::unique_ptr<PlatformTerminal> terminal;
+    std::shared_ptr<PlatformTerminal> terminal;
     std::uint64_t outgoingSequence = 1;
     std::uint64_t incomingSequence = 1;
+    std::uint64_t connectDeadlineGeneration = 0;
     std::uint32_t exitCode = 0;
     bool stopped = false;
     bool eofSent = false;
@@ -80,7 +81,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             while (!stopped) {
                 auto data = co_await terminal->read();
                 if (data.empty()) {
-                    exitCode = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [term = terminal.get()] {
+                    exitCode = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [term = terminal] {
                                     return term ? term->waitExit() : 0u;
                                 }))).take_value());
                     wire::Envelope exitMessage;
@@ -104,7 +105,9 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 throw;
             }
         }
-        stop();
+        if (!eofSent) {
+            stop();
+        }
     }
 
     asio::awaitable<void> readLoop() {
@@ -133,7 +136,9 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 throw;
             }
         }
-        stop();
+        if (!eofSent) {
+            stop();
+        }
     }
 
     static asio::awaitable<TerminalSessionResult> run(std::shared_ptr<State> self, std::string credential) {
@@ -142,9 +147,10 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
         try {
             self->transport = std::make_unique<DeviceTransport>(self->loop, self->config, protocol::kMaximumMessageBytes, wire::NativeConnect::TERMINAL_CHANNEL);
             asio::steady_timer connectDeadline(self->loop.executor());
+            const auto connectGen = ++self->connectDeadlineGeneration;
             connectDeadline.expires_after(std::chrono::seconds(15));
-            connectDeadline.async_wait([self](const std::error_code& error) {
-                if (!error) {
+            connectDeadline.async_wait([self, connectGen](const std::error_code& error) {
+                if (!error && self->connectDeadlineGeneration == connectGen) {
                     self->stop();
                 }
             });
@@ -168,16 +174,28 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 ready->channel_id() != self->channelId || ready->channel_ready().purpose() != wire::SSH_STREAM) {
                 throw std::runtime_error("Terminal channel readiness rejected");
             }
+            ++self->connectDeadlineGeneration;
             connectDeadline.cancel();
             if (self->stopped) {
                 result.terminal.mutable_session_close()->set_reason("cancelled");
                 co_return result;
             }
-            self->terminal = PlatformTerminal::spawn(self->loop);
+            self->terminal = std::shared_ptr<PlatformTerminal>(PlatformTerminal::spawn(self->loop));
             using namespace asio::experimental::awaitable_operators;
-            co_await (self->writeLoop() && self->readLoop());
+            co_await (self->writeLoop() || self->readLoop());
             result.exitCode = self->exitCode;
             result.terminal.mutable_session_close()->set_reason(self->eofSent ? "terminal_exited" : "closed");
+            if (self->eofSent && !self->stopped && self->transport) {
+                if (self->terminal) {
+                    self->terminal->close();
+                    self->terminal.reset();
+                }
+                try {
+                    co_await self->transport->close();
+                } catch (...) {
+                    // Best-effort orderly close after sending terminal_exit.
+                }
+            }
         } catch (const std::exception&) {
             self->stop();
             result.terminal.Clear();

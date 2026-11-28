@@ -114,7 +114,7 @@ class DesktopSession {
     // Authorization is obtained from SessionService before attaching; no ticket is stored here.
     std::shared_ptr<DesktopEndpoint> attach(const ChannelAuthorization& authorization, protocol::ChannelSource source, ruvia::worker_ref ioWorker = {});
     // One reader per endpoint awaits admission before reading its next message.
-    ruvia::task<bool> forward(std::shared_ptr<DesktopEndpoint> sender, const wire::Envelope& message, ruvia::stop_token stop = {});
+    ruvia::task<bool> forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop = {}, std::string rawBytes = {});
     bool ready() const { return ready_.load(std::memory_order_acquire) && !closed_.load(std::memory_order_acquire); }
     bool closed() const { return closed_.load(std::memory_order_acquire); }
     void close(DesktopCloseReason reason = DesktopCloseReason::kServerStopped, DesktopCloseOrigin origin = DesktopCloseOrigin::kServer);

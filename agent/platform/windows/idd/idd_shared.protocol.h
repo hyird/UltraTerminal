@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +15,8 @@ inline constexpr wchar_t kHardwareId[] = L"Root\\UltraterimalIdd";
 inline constexpr wchar_t kAdapterFriendlyName[] = L"Ultraterimal Virtual Display";
 
 inline constexpr std::uint32_t kShmMagic = 0x55544944u; // "UTID"
-inline constexpr std::uint32_t kShmVersion = 2u;
+inline constexpr std::uint32_t kShmVersion = 3u;
+inline constexpr std::uint32_t kSlotCount = 3u;
 inline constexpr std::uint32_t kMinCustomWidth = 640u;
 inline constexpr std::uint32_t kMinCustomHeight = 480u;
 inline constexpr std::uint32_t kMaxWidth = 3840u;
@@ -69,7 +71,76 @@ inline DirtyBand computeDirtyBand(std::uint32_t width, std::uint32_t height, std
     return {rowBegin, rowEnd, std::min(area, totalPixels), false};
 }
 
-struct SlotMetadata {
+inline bool isLikelyUnpaintedTransitionFrame(std::span<const std::uint8_t> bgra,
+                                             std::uint32_t width,
+                                             std::uint32_t height,
+                                             std::size_t pitch) noexcept {
+    if (width < 64u || height < 64u || pitch < static_cast<std::size_t>(width) * 4u) {
+        return false;
+    }
+    const std::size_t requiredBytes =
+        pitch * static_cast<std::size_t>(height - 1u) + static_cast<std::size_t>(width) * 4u;
+    if (bgra.size() < requiredBytes) {
+        return false;
+    }
+    auto isBlackPixel = [&](std::uint32_t x, std::uint32_t y) noexcept -> bool {
+        const std::size_t offset =
+            static_cast<std::size_t>(y) * pitch + static_cast<std::size_t>(x) * 4u;
+        return bgra[offset] == 0u && bgra[offset + 1u] == 0u && bgra[offset + 2u] == 0u;
+    };
+
+    constexpr std::array<std::uint32_t, 4> kInteriorPercents{15u, 35u, 55u, 75u};
+    bool interiorAllBlack = true;
+    bool interiorHasColor = false;
+    for (const auto py : kInteriorPercents) {
+        const std::uint32_t y = (height * py) / 100u;
+        for (const auto px : kInteriorPercents) {
+            if (!isBlackPixel((width * px) / 100u, y)) {
+                interiorAllBlack = false;
+                interiorHasColor = true;
+            }
+        }
+    }
+
+    constexpr std::array<std::uint32_t, 6> kStripPercents{15u, 30u, 45u, 60u, 75u, 85u};
+    bool rightAllBlack = true;
+    const std::uint32_t rightX = width - 4u;
+    for (const auto py : kStripPercents) {
+        if (!isBlackPixel(rightX, (height * py) / 100u)) {
+            rightAllBlack = false;
+            break;
+        }
+    }
+    bool bottomEdgeAllBlack = true;
+    const std::uint32_t bottomY = height - 4u;
+    for (const auto px : kStripPercents) {
+        if (!isBlackPixel((width * px) / 100u, bottomY)) {
+            bottomEdgeAllBlack = false;
+            break;
+        }
+    }
+    bool taskbarAllBlack = true;
+    const std::uint32_t taskbarY = height - 12u;
+    for (const auto px : kStripPercents) {
+        if (!isBlackPixel((width * px) / 100u, taskbarY)) {
+            taskbarAllBlack = false;
+            break;
+        }
+    }
+
+    if (interiorAllBlack && rightAllBlack && bottomEdgeAllBlack && taskbarAllBlack) {
+        return true;
+    }
+    if (interiorAllBlack && (!bottomEdgeAllBlack || !taskbarAllBlack)) {
+        return true;
+    }
+    if (interiorHasColor && rightAllBlack && bottomEdgeAllBlack) {
+        return true;
+    }
+    return false;
+}
+
+struct SlotSnapshot {
     std::uint64_t frameSeq = 0;
     std::uint64_t qpcTicks = 0;
     std::uint32_t width = 0;
@@ -83,6 +154,30 @@ struct SlotMetadata {
     std::uint32_t inSystemMemory = 0;
     std::uint32_t acquireMicroseconds = 0;
     std::uint32_t copyMicroseconds = 0;
+};
+
+struct SlotMetadata {
+    std::atomic<std::uint64_t> writeSeq{0};
+    std::uint64_t frameSeq = 0;
+    std::uint64_t qpcTicks = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t pitch = 0;
+    std::uint32_t format = 0;
+    std::uint32_t dirtyRowBegin = 0;
+    std::uint32_t dirtyRowEnd = 0;
+    std::uint64_t changedPixels = 0;
+    std::uint32_t fullFrame = 1;
+    std::uint32_t inSystemMemory = 0;
+    std::uint32_t acquireMicroseconds = 0;
+    std::uint32_t copyMicroseconds = 0;
+
+    SlotSnapshot snapshot() const noexcept {
+        return SlotSnapshot{
+            frameSeq, qpcTicks, width, height, pitch, format,
+            dirtyRowBegin, dirtyRowEnd, changedPixels, fullFrame,
+            inSystemMemory, acquireMicroseconds, copyMicroseconds};
+    }
 };
 
 struct SharedHeader {
@@ -100,12 +195,12 @@ struct SharedHeader {
     std::atomic<std::uint32_t> requestedHeight{0};
     std::atomic<std::uint32_t> requestedModeSeq{0};
     std::atomic<std::uint32_t> appliedModeSeq{0};
-    SlotMetadata slots[2]{};
+    SlotMetadata slots[kSlotCount]{};
 };
 
 struct SharedRegion {
     SharedHeader header{};
-    std::uint8_t pixels[2][kMaxFrameBytes];
+    std::uint8_t pixels[kSlotCount][kMaxFrameBytes];
 };
 
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);

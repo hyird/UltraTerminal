@@ -4,6 +4,7 @@ import type { ultraterimal } from "../../generated/session";
 // rAF runs before compositor presentation; these are not physical display times.
 export class DesktopVisibleFrameGaps {
   private readonly gaps = new Float32Array(120);
+  private readonly sortedScratch = new Float32Array(120);
   private count = 0;
   private next = 0;
   private previous: number | null = null;
@@ -30,9 +31,10 @@ export class DesktopVisibleFrameGaps {
     p99Milliseconds: number | null;
     gapsAtLeast100Milliseconds: number;
   } {
-    const longGaps = Array.from(this.gaps.subarray(0, this.count)).filter(
-      (gap) => gap >= 100,
-    ).length;
+    let longGaps = 0;
+    for (let i = 0; i < this.count; i++) {
+      if (this.gaps[i] >= 100) longGaps++;
+    }
     if (this.count < 20)
       return {
         samples: this.count,
@@ -40,13 +42,13 @@ export class DesktopVisibleFrameGaps {
         p99Milliseconds: null,
         gapsAtLeast100Milliseconds: longGaps,
       };
-    const sorted = Array.from(this.gaps.subarray(0, this.count)).sort(
-      (left, right) => left - right,
-    );
+    const view = this.sortedScratch.subarray(0, this.count);
+    view.set(this.gaps.subarray(0, this.count));
+    view.sort();
     return {
       samples: this.count,
-      p95Milliseconds: sorted[Math.ceil(this.count * 0.95) - 1],
-      p99Milliseconds: sorted[Math.ceil(this.count * 0.99) - 1],
+      p95Milliseconds: view[Math.ceil(this.count * 0.95) - 1],
+      p99Milliseconds: view[Math.ceil(this.count * 0.99) - 1],
       gapsAtLeast100Milliseconds: longGaps,
     };
   }

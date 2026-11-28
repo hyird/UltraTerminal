@@ -1,11 +1,8 @@
 import { Button } from "@heroui/react";
-import { identityApi } from "./identity.api";
-import { record, text } from "../../lib/http";
-import { loadTelegram } from "./identity.service";
-import { useEffect, useState } from "react";
+import { loadTelegram, securityInfo, verifyTelegram } from "./identity.service";
+import { useEffect, useRef, useState } from "react";
 import { LoadingSkeleton } from "../../components/loading";
 import { Choice, Field, Notice, failureText } from "../../components/form";
-import { securityInfo } from "./identity.service";
 export function ProofFields({
   password,
   code,
@@ -28,6 +25,13 @@ export function ProofFields({
   const [totp, setTotp] = useState<boolean | null>(requireCode ?? null);
   const [telegram, setTelegram] = useState(false);
   const [sending, setSending] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   useEffect(() => {
     let live = true;
     loadTelegram()
@@ -43,11 +47,12 @@ export function ProofFields({
     setSending(true);
     setError("");
     try {
-      onTelegramProof(text(record(await identityApi.verifyTelegram()).id));
+      const id = await verifyTelegram();
+      if (mounted.current) onTelegramProof(id);
     } catch (error) {
-      setError(failureText(error));
+      if (mounted.current) setError(failureText(error));
     } finally {
-      setSending(false);
+      if (mounted.current) setSending(false);
     }
   }
   const [method, setMethod] = useState("password");

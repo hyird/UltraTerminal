@@ -3,7 +3,6 @@
 #include <array>
 #include <asio/co_spawn.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
-#include <asio/steady_timer.hpp>
 #include <asio_bridge.h>
 #include <atomic>
 #include <chrono>
@@ -16,6 +15,7 @@
 #include <utility>
 
 #include "features/connection/connection.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "optimization.runtime.h"
 #include "ultraterimal/protocol/desktop.protocol.h"
 
@@ -100,7 +100,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     ruvia::event_loop inputLoop;
     ruvia::event_loop videoLoop;
     std::array<std::unique_ptr<DeviceTransport>, 2> sockets;
-    std::array<std::unique_ptr<asio::steady_timer>, 2> writeDeadlines;
+    std::array<std::unique_ptr<ScopedDeadline>, 2> writeDeadlines;
     std::array<std::string, 2> channelIds;
     std::array<std::string, 2> tickets;
     std::array<std::unique_ptr<protocol::DesktopChannelValidator>, 2> outgoing;
@@ -110,7 +110,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     std::array<bool, 2> serverContinuous{false, false};
     bool serverAudio = false;
     std::string sessionId;
-    asio::steady_timer deadline;
+    ScopedDeadline deadline;
     bool started = false;
     std::atomic_bool ready{false};
     std::atomic_bool cancelled{false};
@@ -129,7 +129,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             channelIds[slot] = grant.channel_id();
             tickets[slot] = grant.ticket();
             sockets[slot] = std::make_unique<DeviceTransport>(slotLoop, config, protocol::kMaximumMessageBytes, wire::NativeConnect::DESKTOP_CHANNEL);
-            writeDeadlines[slot] = std::make_unique<asio::steady_timer>(slotLoop.executor());
+            writeDeadlines[slot] = std::make_unique<ScopedDeadline>(slotLoop.executor());
             outgoing[slot] = std::make_unique<protocol::DesktopChannelValidator>(protocol::DesktopChannelBinding{sessionId, grant.channel_id(), grant.purpose(), protocol::ChannelSource::kAgent, open.session_open().write_control()});
         }
         incoming = std::make_unique<protocol::DesktopChannelValidator>(protocol::DesktopChannelBinding{sessionId, channelIds[0], wire::DESKTOP_INPUT, protocol::ChannelSource::kBrowser, open.session_open().write_control()});
@@ -148,7 +148,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             sockets[slot]->cancel();
         }
         if (writeDeadlines[slot]) {
-            writeDeadlines[slot]->cancel();
+            writeDeadlines[slot]->disarm();
         }
         tickets[slot].clear();
     }
@@ -156,9 +156,9 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
         cancelled.store(true, std::memory_order_release);
         ready.store(false, std::memory_order_release);
         if (ownerLoop.valid() && ownerLoop.worker().is_current()) {
-            deadline.cancel();
+            deadline.disarm();
         } else if (ownerLoop.valid()) {
-            (void)ownerLoop.defer_cleanup([self = shared_from_this()] { self->deadline.cancel(); });
+            (void)ownerLoop.defer_cleanup([self = shared_from_this()] { self->deadline.disarm(); });
         }
         const auto dispatchCancel = [this](const ruvia::event_loop& target, std::size_t slot) {
             if (!target.valid() || target.worker().is_current()) {
@@ -213,9 +213,8 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             throw std::logic_error("Desktop transport can only connect once");
         }
         self->started = true;
-        self->deadline.expires_after(std::chrono::seconds(60));
-        self->deadline.async_wait([weak = self->weak_from_this()](std::error_code error) {
-            if (auto state = weak.lock(); state && !error && !state->ready.load(std::memory_order_acquire)) {
+        self->deadline.arm(std::chrono::seconds(60), [weak = self->weak_from_this()] {
+            if (auto state = weak.lock(); state && !state->ready.load(std::memory_order_acquire)) {
                 state->cancel();
             }
         });
@@ -239,7 +238,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             self->outgoing[1]->setOptimizationContract(0);
             self->incoming->setOptimizationContract(contract);
             self->ready.store(true, std::memory_order_release);
-            self->deadline.cancel();
+            self->deadline.disarm();
         } catch (...) {
             self->cancel();
             throw;
@@ -270,16 +269,15 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (!encoded) {
                 throw std::runtime_error("Cannot encode desktop message");
             }
-            self->writeDeadlines[slot]->expires_after(std::chrono::seconds(10));
-            self->writeDeadlines[slot]->async_wait([weak = self->weak_from_this(), slot, sequence = self->sequences[slot]](std::error_code error) {
-                if (auto state = weak.lock(); state && !error && state->ready.load(std::memory_order_acquire) && state->sequences[slot] == sequence) {
+            self->writeDeadlines[slot]->arm(std::chrono::seconds(60), [weak = self->weak_from_this()] {
+                if (auto state = weak.lock(); state && state->ready.load(std::memory_order_acquire)) {
                     state->cancel();
                 }
             });
             const auto started = std::chrono::steady_clock::now();
             co_await self->sockets[slot]->send(std::move(*encoded));
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
-            self->writeDeadlines[slot]->cancel();
+            self->writeDeadlines[slot]->disarm();
             co_return elapsed;
         } catch (...) {
             self->cancel();

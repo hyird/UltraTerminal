@@ -174,7 +174,7 @@ std::shared_ptr<DesktopEndpoint> DesktopSession::attach(const ChannelAuthorizati
     }
     return endpoint;
 }
-ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sender, const wire::Envelope& message, ruvia::stop_token stop) {
+ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sender, wire::Envelope message, ruvia::stop_token stop, std::string rawBytes) {
     if (!worker_.is_current()) {
         throw std::logic_error("Desktop session accessed outside its Worker");
     }
@@ -189,7 +189,8 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
         close(DesktopCloseReason::kInvalidFrameState, origin);
         co_return false;
     }
-    if (const auto valid = sender->validator_.accept(message); !valid) {
+    const auto valid = rawBytes.empty() ? sender->validator_.accept(message) : sender->validator_.acceptValidated(message);
+    if (!valid) {
         close(validationReason(valid.error()), origin);
         co_return false;
     }
@@ -248,12 +249,18 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
         }
         forwarded->mutable_quality_feedback()->clear_visible_frame_timing();
     }
-    auto bytes = protocol::encodeMessage(forwarded ? *forwarded : message);
-    if (!bytes) {
-        close(DesktopCloseReason::kMalformedMessage, origin);
-        co_return false;
+    std::string encodedBytes;
+    if (!forwarded && !rawBytes.empty()) {
+        encodedBytes = std::move(rawBytes);
+    } else {
+        auto bytes = forwarded ? protocol::encodeMessage(*forwarded) : protocol::encodeMessageValidated(message);
+        if (!bytes) {
+            close(DesktopCloseReason::kMalformedMessage, origin);
+            co_return false;
+        }
+        encodedBytes = std::move(*bytes);
     }
-    const auto payloadBytes = bytes->size();
+    const auto payloadBytes = encodedBytes.size();
     if (!local_->tryReserve(payloadBytes)) {
         close(DesktopCloseReason::kSessionBudgetExceeded, origin);
         co_return false;
@@ -264,9 +271,13 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
         co_return false;
     }
     auto delivery = std::unique_ptr<DesktopDelivery>(new DesktopDelivery());
-    delivery->bytes_ = std::move(*bytes);
+    delivery->bytes_ = std::move(encodedBytes);
     delivery->browserVideo_ = slot == 3;
     delivery->primaryVideo_ = message.has_video_frame();
+    const std::size_t videoDataSize = message.has_video_frame() ? message.video_frame().data().size() : 0;
+    if (message.has_video_frame()) {
+        message.mutable_video_frame()->clear_data();
+    }
     delivery->local_ = local_;
     delivery->global_ = global_;
     diagnostics_.peakPendingBytes = std::max(diagnostics_.peakPendingBytes, local_->used.load(std::memory_order_relaxed));
@@ -322,8 +333,8 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
                 const auto& video = message.video_frame();
                 cadence_.frame(video.stage_timing(), admittedAt);
                 cadence_.keyFrames += video.key_frame();
-                cadence_.keyBytes += video.key_frame() ? video.data().size() : 0;
-                cadence_.videoBytes += video.data().size();
+                cadence_.keyBytes += video.key_frame() ? videoDataSize : 0;
+                cadence_.videoBytes += videoDataSize;
                 cadence_.repeatedFrames += video.repeated();
                 if (optimizationActive_ && video.has_stage_timing()) {
                     diagnostics_.pipeline.observe(video.stage_timing());

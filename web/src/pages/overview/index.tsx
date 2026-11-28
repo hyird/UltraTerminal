@@ -3,13 +3,14 @@ import { Button, Chip } from "@heroui/react";
 import { DataGrid, type DataGridColumn } from "@heroui-pro/react";
 import { KPI } from "@heroui-pro/react/kpi";
 import { useNavigate } from "react-router";
-import { useDevices } from "../devices/device_state";
+import { useApprovals, useDevices } from "../../store/devices";
 import type { Device } from "../devices/device.types";
 import { useDesktops } from "../../store/desktops";
 import { Notice } from "../../components/form";
 import { Empty, pageLayout } from "../../layout/page";
 export function OverviewPage() {
-  const { devices, approvals, loading, error } = useDevices();
+  const { devices, loading, error } = useDevices();
+  const approvals = useApprovals();
   const { entries } = useDesktops();
   const navigate = useNavigate();
   const now = Date.now();

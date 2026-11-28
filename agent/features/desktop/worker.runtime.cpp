@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "audio.runtime.h"
+#include "features/connection/deadline.runtime.h"
 #include "input_freshness.runtime.h"
 #include "optimization.runtime.h"
 #include "pipeline.runtime.h"
@@ -587,13 +588,12 @@ class DesktopWorker {
 };
 } // namespace
 asio::awaitable<std::uint32_t> runDesktopWorker(ruvia::event_loop loop, ruvia::blocking_pool& pool, NamedPipeTransport& pipe, std::uint32_t windowsSession) {
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::seconds(10));
-    deadline.async_wait([&pipe](std::error_code error) { if (!error) { pipe.cancel(); } });
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(std::chrono::seconds(10), [&pipe] { pipe.cancel(); });
     bool running = false;
     try {
         auto first = co_await pipe.receive();
-        deadline.cancel();
+        deadline.disarm();
         auto start = protocol::decodeMessage(first);
         if (!start || !start->has_desktop_start()) {
             throw DesktopFailure(wire::DesktopFault::PROTOCOL_REJECTED, "Desktop IPC requires a startup message");
@@ -603,7 +603,7 @@ asio::awaitable<std::uint32_t> runDesktopWorker(ruvia::event_loop loop, ruvia::b
         running = true;
         co_return co_await worker.run();
     } catch (const std::exception& error) {
-        deadline.cancel();
+        deadline.disarm();
         if (!running) {
             reportDesktopFailure("startup", error.what());
         }

@@ -1,9 +1,9 @@
 #include "connection.transport.h"
 
-#include <asio/steady_timer.hpp>
 #include <stdexcept>
 #include <utility>
 
+#include "deadline.runtime.h"
 #include "native.transport.h"
 
 namespace ultraterimal::agent {
@@ -11,7 +11,7 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
     std::unique_ptr<NativeTransport> native;
     ConnectionConfig config;
     wire::NativeConnect::Purpose purpose;
-    asio::steady_timer deadline;
+    ScopedDeadline deadline;
     bool started = false, connected = false, cancelled = false;
     State(ruvia::event_loop loop, const ConnectionConfig& settings, std::size_t maximum, wire::NativeConnect::Purpose use)
         : config(settings), purpose(use), deadline(loop.executor()) {
@@ -20,7 +20,7 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
     void cancel() {
         cancelled = true;
         connected = false;
-        deadline.cancel();
+        deadline.disarm();
         if (native) {
             native->cancel();
         }
@@ -31,10 +31,9 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
         }
         self->started = true;
         try {
-            self->deadline.expires_after(self->config.connectTimeout);
-            self->deadline.async_wait([self](const asio::error_code& error) {
-                if (!error) {
-                    self->cancel();
+            self->deadline.arm(self->config.connectTimeout, [weak = self->weak_from_this()] {
+                if (const auto s = weak.lock()) {
+                    s->cancel();
                 }
             });
             wire::NativeConnect request;
@@ -52,7 +51,7 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
             if (!response || !response->accepted() || response->device_id() != self->config.deviceId) {
                 throw std::runtime_error("Native device authentication rejected");
             }
-            self->deadline.cancel();
+            self->deadline.disarm();
             if (self->cancelled) {
                 throw std::runtime_error("Device connection cancelled");
             }

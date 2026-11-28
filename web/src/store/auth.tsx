@@ -1,7 +1,9 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState,
   type ReactNode,
 } from "react";
@@ -21,7 +23,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -31,7 +33,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
   useEffect(() => {
     let live = true;
     currentUser()
@@ -51,17 +53,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authEvents.removeEventListener("expired", expired);
     };
   }, []);
-  async function signOut() {
+  const signOut = useCallback(async () => {
     await logout();
     setUser(null);
-  }
-  return (
-    <Context.Provider
-      value={{ user, loading, error, accept: setUser, signOut, refresh }}
-    >
-      {children}
-    </Context.Provider>
+  }, []);
+  const value = useMemo(
+    () => ({ user, loading, error, accept: setUser, signOut, refresh }),
+    [user, loading, error, signOut, refresh],
   );
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useAuth() {
   const context = useContext(Context);

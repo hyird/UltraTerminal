@@ -16,6 +16,9 @@ std::expected<void, DesktopMessageError> DesktopChannelValidator::accept(const w
     if (!validateMessage(message)) {
         return std::unexpected(DesktopMessageError::kMalformed);
     }
+    return acceptValidated(message);
+}
+std::expected<void, DesktopMessageError> DesktopChannelValidator::acceptValidated(const wire::Envelope& message) {
     if (message.session_id() != binding_.sessionId || message.channel_id() != binding_.channelId) {
         return std::unexpected(DesktopMessageError::kBinding);
     }

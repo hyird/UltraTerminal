@@ -348,7 +348,7 @@ void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdat
         createdNewDevice = true;
     }
 
-    ModuleGuard newdev{LoadLibraryW(L"newdev.dll")};
+    ModuleGuard newdev{LoadLibraryExW(L"newdev.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     if (!newdev.value) {
         const int err = static_cast<int>(GetLastError());
         if (createdNewDevice) {

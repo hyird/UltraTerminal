@@ -12,7 +12,7 @@ namespace ultraterimal::server {
 namespace {
 bool validRequest(const SessionRequest& request) {
     if (request.userId.empty() || request.userId.size() > 128 || request.deviceId.empty() || request.deviceId.size() > 128 ||
-        request.kind < wire::DESKTOP || request.kind > wire::SSH || !request.writeControl || request.reconnectSessionId.size() > 128 ||
+        (request.kind != wire::DESKTOP && request.kind != wire::SSH) || !request.writeControl || request.reconnectSessionId.size() > 128 ||
         (!request.reconnectSessionId.empty() && (request.preempt || request.kind != wire::DESKTOP))) {
         return false;
     }
@@ -38,12 +38,13 @@ ruvia::task<bool> permission(ruvia::db_transaction& tx, const SessionRequest& re
     if (userRows.empty()) {
         co_return false;
     }
-    const auto grants = co_await tx.query("SELECT desktop,vnc,ssh,write_control,revision FROM device_grants WHERE device_id=? AND user_id=? LOCK IN SHARE MODE", request.deviceId, request.userId);
+    const auto grants = co_await tx.query("SELECT desktop,ssh,write_control,revision FROM device_grants WHERE device_id=? AND user_id=? LOCK IN SHARE MODE", request.deviceId, request.userId);
     if (grants.empty()) {
         co_return false;
     }
     const auto loginRows = co_await tx.query("SELECT 1 FROM login_sessions WHERE token_hash=? AND user_id=? AND expires_at>UTC_TIMESTAMP(6)", request.loginHash, request.userId);
-    co_return !loginRows.empty() && (!request.grantRevision || request.grantRevision == dbField<std::int64_t>(grants[0][4])) && dbField<bool>(grants[0][static_cast<int>(request.kind) - 1]) && (!request.writeControl || dbField<bool>(grants[0][3]));
+    const bool kindAllowed = request.kind == wire::DESKTOP ? dbField<bool>(grants[0][0]) : (request.kind == wire::SSH ? dbField<bool>(grants[0][1]) : false);
+    co_return !loginRows.empty() && (!request.grantRevision || request.grantRevision == dbField<std::int64_t>(grants[0][3])) && kindAllowed && (!request.writeControl || dbField<bool>(grants[0][2]));
 }
 struct EndedSessionRow {
     std::string id;
@@ -106,6 +107,10 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
         co_await auditDenied(tx, request, "permission_denied");
         co_return std::unexpected(SessionFailure::kDenied);
     }
+    if (!request.agentRequestedSupported) {
+        co_await auditDenied(tx, request, "capability_unavailable");
+        co_return std::unexpected(SessionFailure::kUnavailable);
+    }
     if (request.kind == wire::DESKTOP && request.writeControl && !request.agentInputContractSupported) {
         co_await auditDenied(tx, request, "desktop_input_upgrade_required");
         co_return std::unexpected(SessionFailure::kIncompatible);
@@ -148,6 +153,7 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
     }
     if (!resumed && method == "totp") {
         if (request.verificationCode.empty()) {
+            co_await tx.rollback();
             co_return std::unexpected(SessionFailure::kVerificationRequired);
         }
         if (!(co_await IdentityService(key_).verifyConnectionFactor(tx, UserIdentity{request.userId, {}, "user", request.loginHash}, request.verificationCode))) {
@@ -170,7 +176,7 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
         co_await tx.execute("UPDATE remote_sessions SET reconnected_as=? WHERE id=?", result.id, request.reconnectSessionId);
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success,reason) VALUES(?,?,?,'session.reconnect',true,?)", request.userId, request.deviceId, result.id, request.reconnectSessionId);
     }
-    const std::array purposes{wire::DESKTOP_INPUT, wire::DESKTOP_VIDEO, wire::VNC_STREAM, wire::SSH_STREAM};
+    const std::array purposes{wire::DESKTOP_INPUT, wire::DESKTOP_VIDEO, wire::SSH_STREAM};
     for (auto purpose : purposes) {
         if (!protocol::purposeMatches(request.kind, purpose)) {
             continue;
@@ -199,24 +205,29 @@ ruvia::task<std::optional<ChannelAuthorization>> SessionService::consume(ruvia::
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query(kSessionFields, sessionId);
     if (rows.empty()) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto request = requestFrom(rows[0]);
     if ((device ? device->id != request.deviceId : (!user || user->id != request.userId || user->loginHash != request.loginHash)) || !protocol::purposeMatches(request.kind, purpose) || !(co_await permission(tx, request))) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     if (device) {
         if (!(co_await tx.repository<DeviceEntity>().exists({.where_ = DeviceEntity::column<"id">() == device->id && DeviceEntity::column<"credential_hash">() == device->credentialHash}))) {
+            co_await tx.rollback();
             co_return std::nullopt;
         }
     }
     const auto session = co_await tx.query("SELECT id FROM remote_sessions WHERE id=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6))) FOR UPDATE", sessionId);
     if (session.empty()) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto query = device ? "UPDATE session_channels SET agent_consumed_at=UTC_TIMESTAMP(6) WHERE id=? AND session_id=? AND purpose=? AND agent_ticket_hash=? AND agent_consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)" : "UPDATE session_channels SET browser_consumed_at=UTC_TIMESTAMP(6) WHERE id=? AND session_id=? AND purpose=? AND browser_ticket_hash=? AND browser_consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)";
     const auto consumed = co_await tx.execute(query, channelId, sessionId, static_cast<int>(purpose), tokenHash(ticket));
     if (consumed.affected_rows() == 0) {
+        co_await tx.rollback();
         co_return std::nullopt;
     }
     const auto activated = co_await tx.execute("UPDATE remote_sessions SET state='active',reconnect_until=NULL WHERE id=? AND state='pending' AND NOT EXISTS (SELECT 1 FROM session_channels WHERE session_id=? AND (browser_consumed_at IS NULL OR agent_consumed_at IS NULL))", sessionId, sessionId);
@@ -230,6 +241,7 @@ ruvia::task<bool> SessionService::close(ruvia::db_executor db, std::string userI
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query(kSessionFields, sessionId);
     if (rows.empty() || dbField<std::string>(rows[0][0]) != userId) {
+        co_await tx.rollback();
         co_return false;
     }
     (void)co_await tx.query("SELECT id FROM devices WHERE id=? FOR UPDATE", dbField<std::string>(rows[0][1]));
@@ -243,14 +255,18 @@ ruvia::task<bool> SessionService::close(ruvia::db_executor db, std::string userI
     co_return true;
 }
 ruvia::task<bool> SessionService::authorized(ruvia::db_executor db, std::string sessionId) const {
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto rows = co_await tx.query(kSessionFields, sessionId);
-    if (rows.empty() || !(co_await permission(tx, requestFrom(rows[0])))) {
-        co_return false;
-    }
-    const auto active = co_await tx.query("SELECT id FROM remote_sessions WHERE id=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", sessionId);
-    co_await tx.commit();
-    co_return !active.empty();
+    const auto rows = co_await db.query(
+        "SELECT 1 FROM remote_sessions s "
+        "JOIN devices d ON d.id=s.device_id AND d.revoked_at IS NULL "
+        "JOIN users u ON u.id=s.user_id AND NOT u.disabled "
+        "JOIN device_grants g ON g.device_id=s.device_id AND g.user_id=s.user_id AND g.revision=s.grant_revision "
+        "JOIN login_sessions l ON l.token_hash=s.login_token_hash AND l.user_id=s.user_id AND l.expires_at>UTC_TIMESTAMP(6) "
+        "WHERE s.id=? "
+        "AND ((s.kind=? AND g.desktop=true) OR (s.kind=? AND g.ssh=true)) "
+        "AND (NOT s.write_control OR g.write_control=true) "
+        "AND (s.state='active' OR (s.state='pending' AND s.setup_expires_at>UTC_TIMESTAMP(6)))",
+        sessionId, static_cast<int>(wire::DESKTOP), static_cast<int>(wire::SSH));
+    co_return !rows.empty();
 }
 ruvia::task<bool> SessionService::authorizeDesktopFileTransfer(ruvia::db_executor db, UserIdentity user, std::string deviceId, std::string sessionId, bool requireWrite) const {
     if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !validToken(user.loginHash)) {
@@ -296,9 +312,11 @@ ruvia::task<bool> SessionService::closeForDevice(ruvia::db_executor db, DeviceId
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto devRows = co_await tx.query("SELECT id FROM devices WHERE id=? AND credential_hash=? FOR UPDATE", device.id, device.credentialHash);
     if (devRows.empty()) {
+        co_await tx.rollback();
         co_return false;
     }
     if (!(co_await tx.repository<RemoteSessionEntity>().exists({.where_ = RemoteSessionEntity::column<"id">() == sessionId && RemoteSessionEntity::column<"device_id">() == device.id}))) {
+        co_await tx.rollback();
         co_return false;
     }
     auto toClose = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE id=? AND device_id=? AND state<>'closed' FOR UPDATE", sessionId, device.id);
@@ -322,6 +340,7 @@ ruvia::task<void> SessionService::disconnectDevice(ruvia::db_executor db, Device
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto devRows = co_await tx.query("SELECT id FROM devices WHERE id=? AND credential_hash=? FOR UPDATE", device.id, device.credentialHash);
     if (devRows.empty()) {
+        co_await tx.rollback();
         co_return;
     }
     auto toClose = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE device_id=? AND state<>'closed' FOR UPDATE", device.id);
@@ -329,24 +348,31 @@ ruvia::task<void> SessionService::disconnectDevice(ruvia::db_executor db, Device
     co_await tx.commit();
 }
 ruvia::task<std::vector<SessionInfo>> SessionService::revalidate(ruvia::db_executor db, std::string userId) const {
-    struct Candidate {
-        std::string id, userId, deviceId;
-    };
-    std::vector<Candidate> candidates;
-    std::vector<SessionInfo> result;
-    ruvia::db_find_options options;
-    options.where_ = RemoteSessionEntity::column<"state">() != "closed";
+    auto tx = co_await db.begin_transaction(kReadCommitted);
+    std::string sql =
+        "SELECT s.id,s.user_id,s.device_id FROM remote_sessions s "
+        "WHERE s.state<>'closed' ";
     if (!userId.empty()) {
-        options.where_ = std::move(options.where_) && RemoteSessionEntity::column<"user_id">() == userId;
+        sql += "AND s.user_id=? ";
     }
-    const auto rows = co_await db.repository<RemoteSessionEntity>().find(options);
-    for (const auto& row : rows) {
-        candidates.push_back({row.get<"id">(), row.get<"user_id">(), row.get<"device_id">()});
-    }
-    for (auto& item : candidates) {
-        if (!(co_await authorized(db, item.id)) && co_await close(db, item.userId, item.id, SessionEnd::kPermissionRevoked)) {
-            result.push_back({item.id, item.deviceId, "closed", "permission_revoked"});
-        }
+    sql +=
+        "AND ("
+        "NOT EXISTS (SELECT 1 FROM devices d WHERE d.id=s.device_id AND d.revoked_at IS NULL) "
+        "OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id=s.user_id AND NOT u.disabled) "
+        "OR NOT EXISTS (SELECT 1 FROM device_grants g WHERE g.device_id=s.device_id AND g.user_id=s.user_id AND g.revision=s.grant_revision "
+        "AND ((s.kind=? AND g.desktop=true) OR (s.kind=? AND g.ssh=true)) AND (NOT s.write_control OR g.write_control=true)) "
+        "OR NOT EXISTS (SELECT 1 FROM login_sessions l WHERE l.token_hash=s.login_token_hash AND l.user_id=s.user_id AND l.expires_at>UTC_TIMESTAMP(6)) "
+        "OR (s.state='pending' AND s.setup_expires_at<=UTC_TIMESTAMP(6))"
+        ") FOR UPDATE";
+    auto invalid = userId.empty()
+                       ? co_await tx.query(sql, static_cast<int>(wire::DESKTOP), static_cast<int>(wire::SSH))
+                       : co_await tx.query(sql, userId, static_cast<int>(wire::DESKTOP), static_cast<int>(wire::SSH));
+    const auto ended = co_await endSessions(tx, std::move(invalid), "permission_revoked");
+    co_await tx.commit();
+    std::vector<SessionInfo> result;
+    result.reserve(ended.size());
+    for (const auto& item : ended) {
+        result.push_back(SessionInfo{item.id, item.deviceId, "closed", "permission_revoked"});
     }
     co_return result;
 }

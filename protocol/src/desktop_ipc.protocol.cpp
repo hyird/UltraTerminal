@@ -51,11 +51,11 @@ std::expected<void, DesktopMessageError> DesktopPipeValidator::accept(const wire
                 sequence_ = message.sequence();
                 return {};
             }
-            if (auto result = input_.accept(message); !result) {
+            if (auto result = input_.acceptValidated(message); !result) {
                 return result;
             }
         } else if (message.channel_id() == "video" && binding_.source == DesktopPipeSource::kDesktop) {
-            if (auto result = video_.accept(message); !result) {
+            if (auto result = video_.acceptValidated(message); !result) {
                 return result;
             }
         } else {

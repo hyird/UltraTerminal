@@ -13,7 +13,7 @@
 #include "modules/identity/identity.service.h"
 
 namespace ultraterimal::server {
-namespace {
+namespace detail {
 using Clock = std::chrono::steady_clock;
 struct ChannelState {
     Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
@@ -77,15 +77,15 @@ inline void logSessionHealth(ChannelState& state) {
         co_return;
     });
 }
-inline ruvia::task<bool> forwardToSession(const ruvia::worker_ref& caller, ChannelState& state, wire::Envelope message, ruvia::stop_token stop) {
+inline ruvia::task<bool> forwardToSession(const ruvia::worker_ref& caller, ChannelState& state, wire::Envelope message, std::string rawBytes, ruvia::stop_token stop) {
     if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-        co_return co_await state.session->forward(state.endpoint, message, std::move(stop));
+        co_return co_await state.session->forward(state.endpoint, std::move(message), std::move(stop), std::move(rawBytes));
     }
     auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<bool>>(caller);
-    const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<bool>(std::move(completion)), session = state.session, endpoint = state.endpoint, message = std::move(message), stop](ruvia::web_worker_context&) mutable -> ruvia::task<void> {
+    const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<bool>(std::move(completion)), session = state.session, endpoint = state.endpoint, message = std::move(message), rawBytes = std::move(rawBytes), stop](ruvia::web_worker_context&) mutable -> ruvia::task<void> {
         WorkerRpcOutcome<bool> out;
         try {
-            out.value.emplace(co_await session->forward(std::move(endpoint), message, std::move(stop)));
+            out.value.emplace(co_await session->forward(std::move(endpoint), std::move(message), std::move(stop), std::move(rawBytes)));
         } catch (...) {
             out.failure = std::current_exception();
         }
@@ -239,20 +239,28 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
     } else {
         using Attached = std::tuple<std::shared_ptr<DesktopSession>, std::shared_ptr<DesktopEndpoint>, bool>;
         auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<Attached>>(context.worker());
-        const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attachLocal](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+        const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attachLocal, sessionId = state.authorization->sessionId](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
             WorkerRpcOutcome<Attached> out;
+            std::shared_ptr<DesktopSession> createdSession;
+            bool createdOwner = false;
             try {
-                out.value.emplace(attachLocal(ctx.worker_state<ServerRuntime>(), ctx.worker()));
+                auto attached = attachLocal(ctx.worker_state<ServerRuntime>(), ctx.worker());
+                createdSession = std::get<0>(attached);
+                createdOwner = std::get<2>(attached);
+                out.value.emplace(std::move(attached));
             } catch (...) {
                 out.failure = std::current_exception();
             }
-            guard.answer(std::move(out));
+            if (!guard.answer(std::move(out)) && createdOwner && createdSession) {
+                createdSession->close(DesktopCloseReason::kQueueClosed, DesktopCloseOrigin::kServer);
+                ctx.worker_state<ServerRuntime>().desktopSessions.erase(sessionId);
+            }
             co_return;
         });
         if (!posted.accepted()) {
             co_return;
         }
-        auto waited = co_await receiver.wait();
+        auto waited = co_await receiver.wait({.stop_token_ = scope.token()});
         if (!waited.has_value()) {
             co_return;
         }
@@ -289,7 +297,9 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
             closeChannelSession(state, DesktopCloseReason::kMalformedMessage);
             break;
         }
-        if (!(co_await forwardToSession(context.worker(), state, std::move(*message), scope.token()))) {
+        std::string rawBytes(incoming->payload());
+        incoming.reset();
+        if (!(co_await forwardToSession(context.worker(), state, std::move(*message), std::move(rawBytes), scope.token()))) {
             break;
         }
     }
@@ -320,26 +330,6 @@ ruvia::task<void> channel(Context& context, Connection& socket, protocol::Channe
             scope.request_stop();
             scopeJoined = true;
             co_await scope.join();
-            if (state.authorization) {
-                auto& runtime = context.template worker_state<ServerRuntime>();
-                try {
-                    (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
-                } catch (const std::exception&) {
-                    // A later permission check, reconnect or gateway recovery closes the persisted session.
-                }
-                if (state.owner) {
-                    if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-                        runtime.desktopSessions.erase(state.authorization->sessionId);
-                    } else {
-                        (void)state.sessionWorker.post([sessionId = state.authorization->sessionId](ruvia::web_worker_context& ctx) -> ruvia::task<void> {
-                            ctx.worker_state<ServerRuntime>().desktopSessions.erase(sessionId);
-                            co_return;
-                        });
-                    }
-                    sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
-                }
-            }
-
         } catch (...) {
             scopeFailure = std::current_exception();
             if (state.session) {
@@ -357,14 +347,30 @@ ruvia::task<void> channel(Context& context, Connection& socket, protocol::Channe
                 }
             }
         }
+        if (state.authorization) {
+            auto& runtime = context.template worker_state<ServerRuntime>();
+            if (state.owner || !state.endpoint) {
+                try {
+                    (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
+                } catch (const std::exception&) {
+                    // A later permission check, reconnect or gateway recovery closes the persisted session.
+                }
+            }
+            if (state.owner) {
+                postToWebWorker(state.sessionWorker, runtime, [sessionId = state.authorization->sessionId](ServerRuntime& targetRuntime) {
+                    targetRuntime.desktopSessions.erase(sessionId);
+                });
+                sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
+            }
+        }
         if (scopeFailure) {
             std::rethrow_exception(scopeFailure);
         }
     }
 }
-} // namespace
+} // namespace detail
 template <typename Context, typename Connection>
 ruvia::task<void> runDesktopChannel(Context& context, Connection& socket, protocol::ChannelSource source, std::optional<wire::ChannelPurpose> expectedPurpose = std::nullopt) {
-    co_await channel(context, socket, source, expectedPurpose);
+    co_await detail::channel(context, socket, source, expectedPurpose);
 }
 } // namespace ultraterimal::server

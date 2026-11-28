@@ -141,10 +141,12 @@ ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::crea
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto userRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", userId);
     if (userRows.empty()) {
+        co_await tx.rollback();
         co_return std::unexpected(TokenCreateError::kUserUnavailable);
     }
     const auto countRows = co_await tx.query("SELECT count(*) FROM api_tokens WHERE user_id=? AND revoked_at IS NULL", userId);
     if (dbField<int>(countRows[0][0]) >= 50) {
+        co_await tx.rollback();
         co_return std::unexpected(TokenCreateError::kLimitReached);
     }
 
@@ -238,7 +240,7 @@ ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia:
     co_return auth;
 }
 
-ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, const AuthenticatedToken& token, std::string_view deviceId,
+ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
                                                 std::string_view requiredScope, bool requireWrite) const {
     if (!validIdentifier(deviceId) || !token.hasScope(requiredScope) || !token.allowsDevice(deviceId)) {
         co_return false;
@@ -253,27 +255,25 @@ ruvia::task<bool> TokenService::authorizeDevice(ruvia::db_executor db, const Aut
         "AND (d.owner_id=u.id OR g.verification_method='direct') "
         "AND ((? AND g.desktop) OR (? AND g.ssh) OR (NOT ? AND NOT ? AND (g.desktop OR g.ssh))) "
         "AND (NOT ? OR g.write_control = TRUE)",
-        token.user.id, std::string(deviceId), needDesktop, needSsh, needDesktop, needSsh, requireWrite);
+        token.user.id, deviceId, needDesktop, needSsh, needDesktop, needSsh, requireWrite);
     co_return !rows.empty();
 }
 
-ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, const AuthenticatedToken& token, std::string deviceId,
+ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
                                               std::string toolName, bool success, std::string reason) const {
     try {
         const std::string event = ("mcp." + toolName).substr(0, 128);
         const std::string boundedReason = reason.substr(0, 128);
+        const auto reasonVal = boundedReason.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(boundedReason));
         if (!deviceId.empty() && validIdentifier(deviceId)) {
-            const auto devRows = co_await db.query("SELECT id FROM devices WHERE id=?", deviceId);
-            if (!devRows.empty()) {
-                co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,?,?,?)",
-                                    token.user.id, deviceId, event, success,
-                                    boundedReason.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(boundedReason)));
-                co_return;
-            }
+            co_await db.execute(
+                "INSERT INTO audit_events(user_id,device_id,event_type,success,reason) "
+                "SELECT ?,d.id,?,?,? FROM (SELECT 1) _ LEFT JOIN devices d ON d.id=?",
+                token.user.id, event, success, reasonVal, deviceId);
+            co_return;
         }
         co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,NULL,?,?,?)",
-                            token.user.id, event, success,
-                            boundedReason.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(boundedReason)));
+                            token.user.id, event, success, reasonVal);
     } catch (...) {
     }
 }

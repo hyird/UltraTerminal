@@ -4,10 +4,9 @@ set(ULTRATERIMAL_IDD_SIGN_SHA1 "" CACHE STRING "Optional certificate SHA1 thumbp
 set(_wdk_candidates)
 if(ULTRATERIMAL_WDK_ROOT)
     list(APPEND _wdk_candidates "${ULTRATERIMAL_WDK_ROOT}")
+else()
+    list(APPEND _wdk_candidates "C:/Program Files (x86)/Windows Kits/10")
 endif()
-list(APPEND _wdk_candidates
-    "${CMAKE_SOURCE_DIR}/build/idd-proto/wdk/c"
-    "C:/Program Files (x86)/Windows Kits/10")
 
 set(_wdk_root "")
 set(_wdk_um_ver "")
@@ -29,6 +28,9 @@ foreach(_cand IN LISTS _wdk_candidates)
 endforeach()
 
 if(NOT _wdk_root)
+    if(ULTRATERIMAL_WDK_ROOT)
+        message(FATAL_ERROR "Explicit ULTRATERIMAL_WDK_ROOT='${ULTRATERIMAL_WDK_ROOT}' is missing UMDF 2.31 or IddCx 1.6 headers")
+    endif()
     message(STATUS "WDK (UMDF 2.31 + IddCx 1.6) not found; skipping ultraterimal-idd-driver target (set -DULTRATERIMAL_WDK_ROOT=... to enable)")
     return()
 endif()

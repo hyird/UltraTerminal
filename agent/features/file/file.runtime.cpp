@@ -1,6 +1,5 @@
 #include "features/file/file.runtime.h"
 
-#include <asio/steady_timer.hpp>
 #include <asio_bridge.h>
 #include <blocking_pool.h>
 #include <chrono>
@@ -8,6 +7,7 @@
 #include <string>
 
 #include "features/connection/connection.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -32,14 +32,22 @@ struct OpenUploadResult {
 };
 } // namespace
 
-asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig config, wire::FileTransferStart request) {
+asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig config, wire::FileTransferStart request, ruvia::stop_token cancelToken) {
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumFileTransferFrameBytes, wire::NativeConnect::FILE_TRANSFER);
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::hours(2));
-    deadline.async_wait([transport](std::error_code error) {
-        if (!error) {
+    auto cancelRegistration = cancelToken.register_callback([transport, worker = loop.worker()] {
+        if (worker.is_current()) {
             transport->cancel();
+        } else {
+            (void)worker.post([transport] { transport->cancel(); });
         }
+    });
+    if (cancelToken.stop_requested()) {
+        transport->cancel();
+        co_return;
+    }
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(std::chrono::hours(2), [transport] {
+        transport->cancel();
     });
     try {
         const auto credential = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
@@ -64,7 +72,7 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
                 fail.mutable_finish()->set_success(false);
                 fail.mutable_finish()->set_error(opened.error);
                 co_await transport->send(serializeFrame(fail));
-                deadline.cancel();
+                deadline.disarm();
                 co_await transport->close();
                 co_return;
             }
@@ -116,7 +124,7 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
                 fail.mutable_finish()->set_success(false);
                 fail.mutable_finish()->set_error(opened.error);
                 co_await transport->send(serializeFrame(fail));
-                deadline.cancel();
+                deadline.disarm();
                 co_await transport->close();
                 co_return;
             }
@@ -125,27 +133,15 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
             ready.mutable_meta()->set_filename(sink->filename());
             co_await transport->send(serializeFrame(ready));
 
-            asio::steady_timer idleDeadline(loop.executor());
-            auto idleAlive = std::make_shared<bool>(true);
-            struct IdleGuard {
-                asio::steady_timer& timer;
-                std::shared_ptr<bool> alive;
-                ~IdleGuard() {
-                    *alive = false;
-                    timer.cancel();
-                }
-            } idleGuard{idleDeadline, idleAlive};
+            ScopedDeadline idleDeadline(loop.executor());
 
             while (true) {
-                idleDeadline.expires_after(std::chrono::seconds(60));
-                idleDeadline.async_wait([transport, idleAlive](std::error_code error) {
-                    if (!error && *idleAlive) {
-                        transport->cancel();
-                    }
+                idleDeadline.arm(std::chrono::seconds(60), [transport] {
+                    transport->cancel();
                 });
                 const auto raw = co_await transport->receive();
-                idleDeadline.cancel();
-                const auto parsed = protocol::decodeFileTransferFrame(raw);
+                idleDeadline.disarm();
+                auto parsed = protocol::decodeFileTransferFrame(raw);
                 if (!parsed) {
                     wire::FileTransferFrame fail;
                     fail.mutable_finish()->set_success(false);
@@ -154,7 +150,7 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
                     break;
                 }
                 if (parsed->has_chunk()) {
-                    const auto writeError = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [sink, data = parsed->chunk().data()] {
+                    const auto writeError = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [sink, data = std::move(*parsed->mutable_chunk()->mutable_data())] {
                                                  return sink->writeChunk(data);
                                              }))).take_value());
                     if (writeError != wire::FILE_ERROR_NONE) {
@@ -183,10 +179,10 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
                 }
             }
         }
-        deadline.cancel();
+        deadline.disarm();
         co_await transport->close();
     } catch (...) {
-        deadline.cancel();
+        deadline.disarm();
         transport->cancel();
     }
 }

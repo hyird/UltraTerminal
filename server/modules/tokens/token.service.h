@@ -29,9 +29,9 @@ class TokenService {
                                                                          std::optional<std::int64_t> expiresInDays) const;
     ruvia::task<bool> revoke(ruvia::db_executor db, std::string userId, std::string tokenId) const;
     ruvia::task<std::optional<AuthenticatedToken>> authenticate(ruvia::db_executor db, std::string bearerToken) const;
-    ruvia::task<bool> authorizeDevice(ruvia::db_executor db, const AuthenticatedToken& token, std::string_view deviceId,
+    ruvia::task<bool> authorizeDevice(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
                                       std::string_view requiredScope, bool requireWrite) const;
-    ruvia::task<void> auditToolCall(ruvia::db_executor db, const AuthenticatedToken& token, std::string deviceId,
+    ruvia::task<void> auditToolCall(ruvia::db_executor db, AuthenticatedToken token, std::string deviceId,
                                     std::string toolName, bool success, std::string reason = {}) const;
 };
 } // namespace ultraterimal::server

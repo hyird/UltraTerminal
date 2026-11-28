@@ -27,8 +27,7 @@ inline std::optional<std::array<unsigned, 3>> updateVersion(std::string_view tex
     return result;
 }
 inline bool validUpdate(const wire::AgentUpdate& update) {
-    return updateVersion(update.version()).has_value() && update.sha256().size() == 64 &&
-           update.sha256().find_first_not_of("0123456789abcdef") == std::string::npos &&
+    return updateVersion(update.version()).has_value() && validHexToken64(update.sha256()) &&
            update.size() > 0 && update.size() <= kMaximumUpdateBytes;
 }
 inline bool newerUpdate(const wire::AgentUpdate& update, std::string_view current) {

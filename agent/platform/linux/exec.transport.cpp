@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
@@ -27,9 +29,28 @@ std::string resolveExecShell() {
 }
 
 void closeExtraFds(int keepA, int keepB) noexcept {
+    if (DIR* fds = ::opendir("/proc/self/fd")) {
+        const int dirFd = ::dirfd(fds);
+        while (const dirent* ent = ::readdir(fds)) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+                continue;
+            }
+            char* end = nullptr;
+            const long fdVal = std::strtol(ent->d_name, &end, 10);
+            if (!end || *end != '\0' || fdVal < 3) {
+                continue;
+            }
+            const int fd = static_cast<int>(fdVal);
+            if (fd != dirFd && fd != keepA && fd != keepB) {
+                ::close(fd);
+            }
+        }
+        ::closedir(fds);
+        return;
+    }
     long maxFd = ::sysconf(_SC_OPEN_MAX);
-    if (maxFd <= 0 || maxFd > 4096) {
-        maxFd = 4096;
+    if (maxFd <= 0 || maxFd > 65536) {
+        maxFd = 65536;
     }
     for (int fd = 3; fd < static_cast<int>(maxFd); ++fd) {
         if (fd != keepA && fd != keepB) {
@@ -75,23 +96,19 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
 
     int stdoutPipe[2]{-1, -1};
     int stderrPipe[2]{-1, -1};
-    if (::pipe(stdoutPipe) != 0) {
+    if (::pipe2(stdoutPipe, O_CLOEXEC) != 0) {
         result.set_success(false);
         result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
         result.set_exit_code(-1);
         return result;
     }
-    if (::pipe(stderrPipe) != 0) {
+    if (::pipe2(stderrPipe, O_CLOEXEC) != 0) {
         closeFd(stdoutPipe[0]);
         closeFd(stdoutPipe[1]);
         result.set_success(false);
         result.set_error(wire::EXEC_ERROR_SPAWN_FAILED);
         result.set_exit_code(-1);
         return result;
-    }
-
-    for (int fd : {stdoutPipe[0], stdoutPipe[1], stderrPipe[0], stderrPipe[1]}) {
-        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
 
     const std::string shell = resolveExecShell();
@@ -233,7 +250,23 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
 
     int status = 0;
     bool reaped = false;
-    if (timedOut) {
+    closeFd(stdoutPipe[0]);
+    closeFd(stderrPipe[0]);
+
+    while (!timedOut && !reaped) {
+        const pid_t w = ::waitpid(child, &status, WNOHANG);
+        if (w == child || (w < 0 && errno != EINTR)) {
+            reaped = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timedOut = true;
+            break;
+        }
+        ::usleep(10000);
+    }
+
+    if (timedOut && !reaped) {
         (void)::kill(-child, SIGTERM);
         for (int attempt = 0; attempt < 10; ++attempt) {
             const pid_t w = ::waitpid(child, &status, WNOHANG);
@@ -248,9 +281,6 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
         }
     }
 
-    closeFd(stdoutPipe[0]);
-    closeFd(stderrPipe[0]);
-
     while (!reaped) {
         const pid_t w = ::waitpid(child, &status, 0);
         if (w == child || (w < 0 && errno != EINTR)) {
@@ -259,10 +289,12 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     }
 
     int exitCode = -1;
-    if (WIFEXITED(status)) {
-        exitCode = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        exitCode = 128 + WTERMSIG(status);
+    if (!timedOut) {
+        if (WIFEXITED(status)) {
+            exitCode = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            exitCode = 128 + WTERMSIG(status);
+        }
     }
 
     result.set_success(!timedOut);

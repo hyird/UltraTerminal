@@ -146,13 +146,17 @@ ruvia::task<ruvia::http_response> TelegramController::verify(ruvia::context& con
     co_return jsonResponse(context, response);
 }
 ruvia::task<ruvia::http_response> TelegramController::webhook(ruvia::context& context) {
-    const auto bytes = co_await context.request().body_text();
+    const auto providedSecret = context.request().header("X-Telegram-Bot-Api-Secret-Token").value_or("");
+    if (providedSecret.empty() || providedSecret.size() > 128) {
+        co_return rejected(context);
+    }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto db = context.db();
     const auto config = co_await runtime.telegram.configuration(db);
-    if (!config || !constantEqual(context.request().header("X-Telegram-Bot-Api-Secret-Token").value_or(""), config->webhookSecret)) {
+    if (!config || !constantEqual(providedSecret, config->webhookSecret)) {
         co_return rejected(context);
     }
+    const auto bytes = co_await context.request().body_text();
     auto parsedUpdate = ruvia::parse_json<TelegramWebhookUpdate>(bytes);
     if (!parsedUpdate.has_value()) {
         // Ignore unsupported or malformed events without retrying a poison update.

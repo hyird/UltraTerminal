@@ -745,3 +745,77 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
     await capable.dispose();
   }
 });
+
+test("DesktopSession preserves displayed canvas size across second VideoConfig after publishBitrate", async () => {
+  const h = harness();
+  try {
+    h.control.push({
+      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+    });
+    h.video.push({
+      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+    });
+    h.config(1, 2, "avc1.42E033", 256, 128);
+    await until(() => h.decoders.length === 1);
+    h.frame(1, 1);
+    await until(() => h.decoders[0].chunks.length === 1);
+    h.decoders[0].output(0, 256, 128);
+    expect(h.canvas.width).toBe(256);
+    expect(h.canvas.height).toBe(128);
+
+    // Wait >1s so publishBitrate resets displayedCount to 0.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+
+    h.config(2, 2, "avc1.42E033", 512, 256);
+    await until(() => h.decoders.length === 2);
+    expect(h.canvas.width).toBe(256);
+    expect(h.canvas.height).toBe(128);
+    expect(h.overlay.width).toBe(512);
+    expect(h.overlay.height).toBe(256);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("DesktopSession reports zero dimensions until first frame draws and preserves old dimensions across resize config", async () => {
+  const h = harness({ manualPerformance: true });
+  try {
+    h.control.push({
+      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+    });
+    h.video.push({
+      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+    });
+    h.config(1, 2, "avc1.42E033", 256, 128);
+    await until(() => h.decoders.length === 1);
+    h.frame(1, 1);
+    await until(() => h.decoders[0].chunks.length === 1);
+
+    h.advanceClock(1000);
+    h.publishPerformance();
+    expect(h.samples.at(-1)?.width).toBe(0);
+    expect(h.samples.at(-1)?.height).toBe(0);
+
+    h.decoders[0].output(0, 256, 128);
+    expect(h.samples.at(-1)?.width).toBe(256);
+    expect(h.samples.at(-1)?.height).toBe(128);
+
+    h.advanceClock(1000);
+    h.publishPerformance();
+    h.config(2, 2, "avc1.42E033", 512, 256);
+    await until(() => h.decoders.length === 2);
+    h.frame(2, 1);
+    await until(() => h.decoders[1].chunks.length === 1);
+
+    h.advanceClock(1000);
+    h.publishPerformance();
+    expect(h.samples.at(-1)?.width).toBe(256);
+    expect(h.samples.at(-1)?.height).toBe(128);
+
+    h.decoders[1].output(0, 512, 256);
+    expect(h.samples.at(-1)?.width).toBe(512);
+    expect(h.samples.at(-1)?.height).toBe(256);
+  } finally {
+    await h.dispose();
+  }
+});

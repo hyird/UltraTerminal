@@ -1,10 +1,10 @@
 #include "enrollment.transport.h"
 
-#include <asio/steady_timer.hpp>
 #include <memory>
 #include <stdexcept>
 #include <utility>
 
+#include "features/connection/deadline.runtime.h"
 #include "features/connection/native.transport.h"
 #include "ultraterimal/protocol/native.protocol.h"
 
@@ -20,12 +20,9 @@ asio::awaitable<EnrollmentIdentity> exchangeEnrollment(ruvia::event_loop loop, C
         throw std::runtime_error("Invalid native enrollment input");
     }
     auto transport = std::make_shared<NativeTransport>(loop, config, protocol::kMaximumNativeHandshakeBytes);
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(config.connectTimeout);
-    deadline.async_wait([transport](const asio::error_code& error) {
-        if (!error) {
-            transport->cancel();
-        }
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(config.connectTimeout, [transport] {
+        transport->cancel();
     });
     try {
         co_await transport->connect();
@@ -35,11 +32,11 @@ asio::awaitable<EnrollmentIdentity> exchangeEnrollment(ruvia::event_loop loop, C
         if (!response || !response->accepted()) {
             throw std::runtime_error("Native enrollment rejected");
         }
-        deadline.cancel();
+        deadline.disarm();
         transport->cancel();
         co_return EnrollmentIdentity{response->device_id(), response->credential()};
     } catch (...) {
-        deadline.cancel();
+        deadline.disarm();
         transport->cancel();
         throw;
     }

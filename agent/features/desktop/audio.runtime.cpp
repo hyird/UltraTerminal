@@ -73,8 +73,8 @@ struct DesktopAudioRuntime::State {
     std::deque<wire::AudioFrame> frames;
     std::atomic_bool stopThread{false};
     std::atomic_bool captureEnabled{false};
+    std::atomic_bool threadRunning{false};
     bool stopped = false;
-    bool threadStarted = false;
     std::thread thread;
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
     std::uint64_t lastTimestampUs = 0;
@@ -135,12 +135,12 @@ struct DesktopAudioRuntime::State {
         return ts;
     }
 
-    void waitInterruptible(void* deviceChangeHandle, DWORD timeoutMs) noexcept {
+    void waitInterruptible(void* deviceChangeHandle, DWORD timeoutMs, void* extraHandle = nullptr) noexcept {
         if (!stopEvent) {
             Sleep(timeoutMs);
             return;
         }
-        HANDLE handles[3]{};
+        HANDLE handles[4]{};
         DWORD count = 0;
         handles[count++] = stopEvent;
         if (controlEvent) {
@@ -149,10 +149,17 @@ struct DesktopAudioRuntime::State {
         if (deviceChangeHandle) {
             handles[count++] = static_cast<HANDLE>(deviceChangeHandle);
         }
+        if (extraHandle) {
+            handles[count++] = static_cast<HANDLE>(extraHandle);
+        }
         (void)WaitForMultipleObjects(count, handles, FALSE, timeoutMs);
     }
 
     void runCapture() noexcept {
+        struct RunningGuard {
+            std::atomic_bool& running;
+            ~RunningGuard() { running.store(false, std::memory_order_release); }
+        } runningGuard{threadRunning};
         try {
             ComApartmentGuard com;
             WindowsAudioCapture capture;
@@ -291,7 +298,7 @@ struct DesktopAudioRuntime::State {
                 if (inSilence && !pcm.empty() && now - lastPacketAt >= std::chrono::milliseconds(40)) {
                     pcm.clear();
                 }
-                waitInterruptible(capture.deviceChangeHandle(), 10);
+                waitInterruptible(capture.deviceChangeHandle(), capture.sampleReadyHandle() ? 40 : 10, capture.sampleReadyHandle());
             }
             capture.closeEndpoint();
         } catch (...) {
@@ -299,7 +306,13 @@ struct DesktopAudioRuntime::State {
         }
     }
 
-    void joinThread() {
+    void stopAll() {
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+            pendingConfig.reset();
+            frames.clear();
+        }
         captureEnabled.store(false, std::memory_order_release);
         stopThread.store(true, std::memory_order_release);
         if (stopEvent) {
@@ -309,20 +322,14 @@ struct DesktopAudioRuntime::State {
             SetEvent(controlEvent);
         }
         if (thread.joinable()) {
-            thread.join();
+            // Avoid blocking the event-loop worker if COM/WASAPI teardown takes a moment;
+            // the thread holds its own shared_ptr<State> and cleans up on exit.
+            if (loop.worker().is_current() && threadRunning.load(std::memory_order_acquire)) {
+                thread.detach();
+            } else {
+                thread.join();
+            }
         }
-        threadStarted = false;
-        std::lock_guard lock(mutex);
-        pendingConfig.reset();
-        frames.clear();
-    }
-
-    void stopAll() {
-        {
-            std::lock_guard lock(mutex);
-            stopped = true;
-        }
-        joinThread();
         wake.first.close();
     }
 };
@@ -346,13 +353,16 @@ void DesktopAudioRuntime::setEnabled(bool enabled) {
         }
         return;
     }
-    if (!state_->threadStarted) {
+    if (!state_->threadRunning.load(std::memory_order_acquire)) {
+        if (state_->thread.joinable()) {
+            state_->thread.join();
+        }
         state_->stopThread.store(false, std::memory_order_release);
         if (state_->stopEvent) {
             ResetEvent(state_->stopEvent);
         }
+        state_->threadRunning.store(true, std::memory_order_release);
         state_->thread = std::thread([state = state_] { state->runCapture(); });
-        state_->threadStarted = true;
     } else if (state_->controlEvent) {
         SetEvent(state_->controlEvent);
     }

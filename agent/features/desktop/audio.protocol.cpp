@@ -28,9 +28,7 @@ float readPcmSample(std::span<const std::uint8_t> input, std::size_t frameIndex,
     return static_cast<float>(sample) / 32768.0f;
 }
 
-} // namespace
-
-bool AudioResampler::process(std::span<const std::uint8_t> input, const AudioPcmFormat& format, std::vector<float>& output) {
+bool validatePcmFormat(std::span<const std::uint8_t> input, const AudioPcmFormat& format, std::size_t& frameStride) noexcept {
     if (format.sampleRate == 0 || format.sampleRate > 384000 || format.channels == 0 || format.channels > 16) {
         return false;
     }
@@ -38,8 +36,34 @@ bool AudioResampler::process(std::span<const std::uint8_t> input, const AudioPcm
         return false;
     }
     const std::size_t bytesPerSample = format.bitsPerSample / 8;
-    const std::size_t frameStride = static_cast<std::size_t>(format.channels) * bytesPerSample;
-    if (input.size() % frameStride != 0) {
+    frameStride = static_cast<std::size_t>(format.channels) * bytesPerSample;
+    return input.size() % frameStride == 0;
+}
+
+void append48kPcm(std::span<const std::uint8_t> input, const AudioPcmFormat& format, std::size_t frameStride, std::size_t inputFrames, std::vector<float>& output) {
+    if (format.channels == 2 && format.isFloat) {
+        const std::size_t base = output.size();
+        output.resize(base + inputFrames * 2);
+        std::memcpy(output.data() + base, input.data(), input.size());
+        for (std::size_t i = base; i < output.size(); ++i) {
+            output[i] = sanitizeSample(output[i]);
+        }
+        return;
+    }
+    const std::size_t rightChannel = format.channels >= 2 ? 1 : 0;
+    const std::size_t base = output.size();
+    output.resize(base + inputFrames * 2);
+    for (std::size_t i = 0; i < inputFrames; ++i) {
+        output[base + i * 2] = readPcmSample(input, i, 0, format, frameStride);
+        output[base + i * 2 + 1] = readPcmSample(input, i, rightChannel, format, frameStride);
+    }
+}
+
+} // namespace
+
+bool AudioResampler::process(std::span<const std::uint8_t> input, const AudioPcmFormat& format, std::vector<float>& output) {
+    std::size_t frameStride = 0;
+    if (!validatePcmFormat(input, format, frameStride)) {
         return false;
     }
     if (sampleRate_ != format.sampleRate) {
@@ -50,13 +74,8 @@ bool AudioResampler::process(std::span<const std::uint8_t> input, const AudioPcm
         return true;
     }
     const std::size_t inputFrames = input.size() / frameStride;
-    if (format.sampleRate == kAudioSampleRate && format.channels == 2 && format.isFloat) {
-        const std::size_t base = output.size();
-        output.resize(base + inputFrames * 2);
-        std::memcpy(output.data() + base, input.data(), input.size());
-        for (std::size_t i = base; i < output.size(); ++i) {
-            output[i] = sanitizeSample(output[i]);
-        }
+    if (format.sampleRate == kAudioSampleRate) {
+        append48kPcm(input, format, frameStride, inputFrames, output);
         prevLeft_ = output[output.size() - 2];
         prevRight_ = output[output.size() - 1];
         hasHistory_ = true;
@@ -64,18 +83,6 @@ bool AudioResampler::process(std::span<const std::uint8_t> input, const AudioPcm
     }
 
     const std::size_t rightChannel = format.channels >= 2 ? 1 : 0;
-    if (format.sampleRate == kAudioSampleRate) {
-        const std::size_t base = output.size();
-        output.resize(base + inputFrames * 2);
-        for (std::size_t i = 0; i < inputFrames; ++i) {
-            output[base + i * 2] = readPcmSample(input, i, 0, format, frameStride);
-            output[base + i * 2 + 1] = readPcmSample(input, i, rightChannel, format, frameStride);
-        }
-        prevLeft_ = output[output.size() - 2];
-        prevRight_ = output[output.size() - 1];
-        hasHistory_ = true;
-        return true;
-    }
 
     const double step = static_cast<double>(format.sampleRate) / static_cast<double>(kAudioSampleRate);
     output.reserve(output.size() + static_cast<std::size_t>((static_cast<std::uint64_t>(inputFrames) * kAudioSampleRate) / format.sampleRate + 2) * 2);
@@ -145,41 +152,19 @@ void AudioResampler::processSilence(std::uint32_t inputFrames, std::uint32_t sam
 }
 
 bool convertPcmToStereo48kFloat(std::span<const std::uint8_t> input, const AudioPcmFormat& format, std::vector<float>& output) {
-    if (format.sampleRate == 0 || format.sampleRate > 384000 || format.channels == 0 || format.channels > 16) {
-        return false;
-    }
-    if (format.isFloat ? format.bitsPerSample != 32 : format.bitsPerSample != 16) {
-        return false;
-    }
-    const std::size_t bytesPerSample = format.bitsPerSample / 8;
-    const std::size_t frameStride = static_cast<std::size_t>(format.channels) * bytesPerSample;
-    if (input.size() % frameStride != 0) {
+    std::size_t frameStride = 0;
+    if (!validatePcmFormat(input, format, frameStride)) {
         return false;
     }
     if (input.empty()) {
         return true;
     }
     const std::size_t inputFrames = input.size() / frameStride;
-    if (format.sampleRate == kAudioSampleRate && format.channels == 2 && format.isFloat) {
-        const std::size_t base = output.size();
-        output.resize(base + inputFrames * 2);
-        std::memcpy(output.data() + base, input.data(), input.size());
-        for (std::size_t i = base; i < output.size(); ++i) {
-            output[i] = sanitizeSample(output[i]);
-        }
-        return true;
-    }
-
-    const std::size_t rightChannel = format.channels >= 2 ? 1 : 0;
     if (format.sampleRate == kAudioSampleRate) {
-        const std::size_t base = output.size();
-        output.resize(base + inputFrames * 2);
-        for (std::size_t i = 0; i < inputFrames; ++i) {
-            output[base + i * 2] = readPcmSample(input, i, 0, format, frameStride);
-            output[base + i * 2 + 1] = readPcmSample(input, i, rightChannel, format, frameStride);
-        }
+        append48kPcm(input, format, frameStride, inputFrames, output);
         return true;
     }
+    const std::size_t rightChannel = format.channels >= 2 ? 1 : 0;
 
     const std::size_t outputFrames = static_cast<std::size_t>(
         (static_cast<std::uint64_t>(inputFrames) * kAudioSampleRate + format.sampleRate - 1) / format.sampleRate);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Card, Chip, toast } from "@heroui/react";
 import {
   Choice,
@@ -10,7 +10,8 @@ import {
   failureText,
 } from "../../components/form";
 import { Icon } from "../../components/icon";
-import { useDevices } from "../devices/device_state";
+import { formatLocalTime } from "../../lib/http";
+import { useDevices } from "../../store/devices";
 import {
   buildMcpClientConfig,
   createToken,
@@ -64,13 +65,6 @@ const EXPIRY_OPTIONS = [
   { id: "never", label: "永不过期" },
 ];
 
-function formatDate(iso: string | null): string {
-  if (!iso) return "永不过期";
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString("zh-CN", { hour12: false });
-}
-
 export function ApiTokensSection() {
   const { devices } = useDevices();
   const [tokens, setTokens] = useState<ApiToken[]>([]);
@@ -81,6 +75,7 @@ export function ApiTokensSection() {
     null,
   );
   const [revokingId, setRevokingId] = useState("");
+  const mounted = useRef(true);
 
   const mcpEndpoint = useMemo(() => `${window.location.origin}/api/mcp`, []);
   const deviceNames = useMemo(
@@ -88,32 +83,39 @@ export function ApiTokensSection() {
     [devices],
   );
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setError("");
     try {
-      setTokens(await listTokens());
+      const next = await listTokens();
+      if (mounted.current) setTokens(next);
     } catch (err) {
-      setError(failureText(err));
+      if (mounted.current) setError(failureText(err));
     } finally {
-      setLoading(false);
+      if (mounted.current) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
+    mounted.current = true;
     void refresh();
-  }, []);
+    return () => {
+      mounted.current = false;
+    };
+  }, [refresh]);
 
   async function handleRevoke(id: string) {
     setRevokingId(id);
     setError("");
     try {
       await revokeToken(id);
-      setTokens((current) => current.filter((item) => item.id !== id));
-      toast.success("API 令牌已吊销");
+      if (mounted.current) {
+        setTokens((current) => current.filter((item) => item.id !== id));
+        toast.success("API 令牌已吊销");
+      }
     } catch (err) {
-      setError(failureText(err));
+      if (mounted.current) setError(failureText(err));
     } finally {
-      setRevokingId("");
+      if (mounted.current) setRevokingId("");
     }
   }
 
@@ -185,11 +187,18 @@ export function ApiTokensSection() {
                             .map((id) => deviceNames.get(id) ?? id)
                             .join("、")}
                     </span>
-                    <span>有效期至：{formatDate(item.expiresAt)}</span>
+                    <span>
+                      有效期至：
+                      {formatLocalTime(item.expiresAt, "永不过期", {
+                        hour12: false,
+                      })}
+                    </span>
                     <span>
                       最近使用：
                       {item.lastUsedAt
-                        ? formatDate(item.lastUsedAt)
+                        ? formatLocalTime(item.lastUsedAt, "尚未使用", {
+                            hour12: false,
+                          })
                         : "尚未使用"}
                     </span>
                   </div>

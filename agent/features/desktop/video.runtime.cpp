@@ -151,24 +151,27 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         // join ensures no encoding worker survives the runtime.
         std::promise<void> released;
         auto completion = released.get_future();
-        if (!pool.post([owned = std::move(worker), released = std::move(released)]() mutable { owned.reset(); released.set_value(); }).accepted()) {
-            std::terminate();
+        if (pool.post([owned = worker, released = std::move(released)]() mutable {
+                    owned.reset();
+                    released.set_value();
+                })
+                .accepted()) {
+            worker.reset();
+            // join() stops the pool and can discard queued jobs, so the final
+            // resource-release job must finish first.
+            completion.get();
+        } else {
+            worker.reset();
         }
-        // join() stops the pool and can discard queued jobs, so the final
-        // resource-release job must finish first.
-        completion.get();
     }
-    void releaseCapture() {
+    void releaseCapture() noexcept {
         if (pendingRelease) {
             return;
         }
-        auto waitSlices = std::exchange(pendingSlicesDone, {});
-        auto waitPrefetch = std::exchange(pendingPrefetchDone, {});
-        pendingPrefetch.reset();
         std::promise<void> doneSignal;
         pendingReleaseDone = doneSignal.get_future().share();
         try {
-            pendingRelease.emplace(startOnPool(loop.worker(), pool, [owned = worker, waitSlices = std::move(waitSlices), waitPrefetch = std::move(waitPrefetch), doneSignal = std::move(doneSignal)]() mutable {
+            pendingRelease.emplace(startOnPool(loop.worker(), pool, [owned = worker, waitSlices = pendingSlicesDone, waitPrefetch = pendingPrefetchDone, doneSignal = std::move(doneSignal)]() mutable {
                 struct SignalGuard {
                     std::promise<void>& signal;
                     ~SignalGuard() { signal.set_value(); }
@@ -182,9 +185,11 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
                 owned->discard();
                 return std::pair{owned->diagnostics, !owned->encoder};
             }));
+            pendingSlicesDone = {};
+            pendingPrefetchDone = {};
+            pendingPrefetch.reset();
         } catch (...) {
             pendingReleaseDone = {};
-            throw std::logic_error("Desktop timer release could not be queued");
         }
     }
     static asio::awaitable<std::optional<PrefetchedCapture>> takePrefetch(std::shared_ptr<State> self) {
@@ -520,7 +525,7 @@ void DesktopVideoRuntime::capabilities(const wire::DesktopVideoCapabilities& cap
         }
         return mask;
     };
-    const bool sessionChanged = protocol::negotiateDesktopSession(state_->capabilities.session_capabilities()) != protocol::negotiateDesktopSession(capabilities.session_capabilities());
+    const bool sessionChanged = protocol::negotiateDesktopSession(state_->capabilities.session_capabilities(), state_->worker->serverDesktopAudio) != protocol::negotiateDesktopSession(capabilities.session_capabilities(), state_->worker->serverDesktopAudio);
     const bool gateChanged = (state_->capabilities.desktop_optimization_contract() == 2) != (capabilities.desktop_optimization_contract() == 2) && state_->serverOptimizationContract == 2;
     const bool continuousChanged = state_->capabilities.continuous_frames() != capabilities.continuous_frames();
     if (sessionChanged || gateChanged || continuousChanged || signature(state_->capabilities) != signature(capabilities)) {

@@ -18,10 +18,18 @@ namespace {
 struct ConnectionLease {
     std::unordered_map<std::string, std::shared_ptr<ControlConnection>>& connections;
     std::string id;
-    ~ConnectionLease() {
-        connections.at(id)->close();
-        connections.erase(id);
+    bool active = true;
+    void detach() {
+        if (!active) {
+            return;
+        }
+        active = false;
+        if (const auto it = connections.find(id); it != connections.end()) {
+            it->second->close();
+            connections.erase(it);
+        }
     }
+    ~ConnectionLease() { detach(); }
 };
 std::string_view agentErrorName(std::string_view code) {
     if (code == "desktop_failed" || code == "desktop_exit_timeout" || code == "desktop_unavailable" || code == "capability_unavailable") {
@@ -101,7 +109,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
         co_await runtime.devices.confirmRestart(context.db(), device.id, connection.capabilities.boot_time_unix_seconds());
     }
     connection.ready = true;
-    publishClusterStatus(runtime, "d:" + device.id);
+    publishClusterStatus(runtime, "o:" + device.id);
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     auto logWindow = std::chrono::steady_clock::now();
     unsigned logBatches = 0;
@@ -245,7 +253,7 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
                 }
             }
             const auto dispatchedRestarts = connection->restartOperations();
-            connection->close();
+            lease.detach();
             for (const auto& operationId : dispatchedRestarts) {
                 wire::WindowsRestartResult unknown;
                 unknown.set_operation_id(operationId);
@@ -255,7 +263,7 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
                 } catch (const std::exception&) { /* Pending operations expire conservatively if storage is unavailable. */
                 }
             }
-            publishClusterStatus(runtime, "d:" + device.id);
+            publishClusterStatus(runtime, "o:" + device.id);
             scope.request_stop();
             scopeJoined = true;
             co_await scope.join();

@@ -35,6 +35,7 @@ struct ServerSharedState {
     std::shared_ptr<std::atomic_bool> telegramConfiguring = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<FileTransferHub> fileTransfers = std::make_shared<FileTransferHub>();
     std::shared_ptr<DesktopSnapshotHub> desktopSnapshots = std::make_shared<DesktopSnapshotHub>();
+    std::shared_ptr<std::atomic<std::size_t>> statusSubscribers = std::make_shared<std::atomic<std::size_t>>(0);
 };
 struct ServerRuntime {
     ServerConfig config;
@@ -111,9 +112,9 @@ class WorkerRpcGuard {
             (void)completion_.complete(std::move(aborted));
         }
     }
-    void answer(WorkerRpcOutcome<T> outcome) {
-        const auto target = std::move(completion_);
-        (void)target.complete(std::move(outcome));
+    bool answer(WorkerRpcOutcome<T> outcome) {
+        auto target = std::move(completion_);
+        return target.complete(std::move(outcome)).accepted();
     }
 
   private:
@@ -186,6 +187,18 @@ ruvia::task<std::optional<T>> callAsyncOnWebWorker(const ruvia::worker_ref& call
         co_return std::nullopt;
     }
     co_return std::move(*outcome.value);
+}
+
+template <typename Fn>
+void postToWebWorker(const ruvia::web_worker_ref& target, ServerRuntime& local, Fn&& fn) {
+    if (!target.valid() || target.is_current()) {
+        fn(local);
+        return;
+    }
+    (void)target.post([call = std::forward<Fn>(fn)](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+        call(ctx.worker_state<ServerRuntime>());
+        co_return;
+    });
 }
 
 void publishClusterStatus(ServerRuntime& local, const std::string& event);

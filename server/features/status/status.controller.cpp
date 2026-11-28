@@ -127,6 +127,7 @@ ruvia::task<void> writeStatus(ruvia::context& context, StatusSubscription& subsc
         auto& list = snapshot.ensure<"devices">();
         for (const auto& device : devices) {
             visible.insert(device.id);
+            subscription.setVisibleDevice(device.id, true);
             const auto foundState = onlineStates.find(device.id);
             list.push_back(deviceModel(device, foundState != onlineStates.end() ? foundState->second : DeviceOnlineState{}));
         }
@@ -168,11 +169,13 @@ ruvia::task<void> writeStatus(ruvia::context& context, StatusSubscription& subsc
                         break;
                     }
                     visible.insert(id);
+                    subscription.setVisibleDevice(id, true);
                     const auto state = co_await queryDeviceOnlineState(context.worker(), runtime, id);
                     UpsertEvent upsert;
                     upsert.set<"type">("upsert").set<"device">(deviceModel(*device, state));
                     co_await send(context, upsert);
                 } else if (visible.erase(id)) {
+                    subscription.setVisibleDevice(id, false);
                     RemoveEvent remove;
                     remove.set<"type">("remove").set<"id">(id);
                     co_await send(context, remove);
@@ -195,7 +198,8 @@ ruvia::task<void> watchStatus(ruvia::context& context, StatusSubscription& subsc
 }
 } // namespace
 ruvia::task<void> StatusController::events(ruvia::context& context) {
-    auto subscription = context.worker_state<ServerRuntime>().status.subscribe(context.worker(), context.request_state<UserIdentity>().id);
+    auto& runtime = context.worker_state<ServerRuntime>();
+    auto subscription = runtime.status.subscribe(context.worker(), context.request_state<UserIdentity>().id, runtime.shared->statusSubscribers);
     if (!subscription) {
         co_await context.websocket().close({.code_ = ruvia::websocket_close_code(1008), .reason_ = "Status subscription limit"});
         co_return;

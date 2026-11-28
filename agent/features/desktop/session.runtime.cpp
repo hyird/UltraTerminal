@@ -15,6 +15,7 @@
 
 #include "bridge.runtime.h"
 #include "desktop.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "handoff.runtime.h"
 #include "platform/windows/console_session.transport.h"
 #include "platform/windows/desktop_failure.error.h"
@@ -36,7 +37,8 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
     ruvia::event_loop loop;
     DesktopTransport remote;
     DesktopRelay relay;
-    asio::steady_timer grace, transition;
+    ScopedDeadline grace;
+    asio::steady_timer transition;
     std::unique_ptr<ConsoleSessionSubscription> console;
     std::filesystem::path executable, loginCredential;
     std::unique_ptr<WindowsLoginBroker> login;
@@ -201,9 +203,8 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
             co_return 0;
         }
         joined = false;
-        grace.expires_after(std::chrono::seconds(5));
-        grace.async_wait([weak = weak_from_this()](std::error_code error) {
-            if (auto state = weak.lock(); state && !error && !state->joined) {
+        grace.arm(std::chrono::seconds(5), [weak = weak_from_this()] {
+            if (auto state = weak.lock(); state && !state->joined) {
                 state->result.forcedExit = true;
                 try {
                     state->resources.child->terminate();
@@ -214,7 +215,7 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
         });
         const auto code = co_await resources.child->wait();
         joined = true;
-        grace.cancel();
+        grace.disarm();
         co_return code;
     }
     asio::awaitable<void> workers() {

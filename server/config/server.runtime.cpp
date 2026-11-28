@@ -76,22 +76,51 @@ ruvia::task<std::unordered_map<std::string, DeviceOnlineState>> queryDeviceOnlin
         bucket.first = std::move(worker);
         bucket.second.push_back(id);
     }
-    for (const auto& [workerId, bucket] : buckets) {
-        auto partial = co_await callOnWebWorker<std::vector<std::pair<std::string, DeviceOnlineState>>>(
-            caller, local, bucket.first, [ids = bucket.second](ServerRuntime& rt) {
-                std::vector<std::pair<std::string, DeviceOnlineState>> out;
-                out.reserve(ids.size());
-                for (const auto& id : ids) {
-                    const auto it = rt.controlConnections.find(id);
-                    if (it != rt.controlConnections.end() && it->second->ready) {
-                        out.emplace_back(id, makeOnlineState(*it->second));
-                    }
+    using BucketResult = std::vector<std::pair<std::string, DeviceOnlineState>>;
+    std::vector<ruvia::one_shot_receiver<WorkerRpcOutcome<BucketResult>>> pending;
+    pending.reserve(buckets.size());
+    for (auto& [workerId, bucket] : buckets) {
+        if (!bucket.first.valid() || bucket.first.is_current()) {
+            for (const auto& id : bucket.second) {
+                const auto it = local.controlConnections.find(id);
+                if (it != local.controlConnections.end() && it->second->ready) {
+                    states.emplace(id, makeOnlineState(*it->second));
                 }
-                return out;
-            });
-        if (partial) {
-            for (auto& [id, st] : *partial) {
-                states.emplace(std::move(id), std::move(st));
+            }
+            continue;
+        }
+        auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<BucketResult>>(caller);
+        if (bucket.first.post([ids = std::move(bucket.second), guard = WorkerRpcGuard<BucketResult>(std::move(completion))](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+                            WorkerRpcOutcome<BucketResult> outcome;
+                            try {
+                                auto& rt = ctx.worker_state<ServerRuntime>();
+                                BucketResult out;
+                                out.reserve(ids.size());
+                                for (const auto& id : ids) {
+                                    const auto it = rt.controlConnections.find(id);
+                                    if (it != rt.controlConnections.end() && it->second->ready) {
+                                        out.emplace_back(id, makeOnlineState(*it->second));
+                                    }
+                                }
+                                outcome.value.emplace(std::move(out));
+                            } catch (...) {
+                                outcome.failure = std::current_exception();
+                            }
+                            guard.answer(std::move(outcome));
+                            co_return;
+                        })
+                .accepted()) {
+            pending.push_back(std::move(receiver));
+        }
+    }
+    for (auto& receiver : pending) {
+        auto result = co_await receiver.wait();
+        if (result.has_value()) {
+            auto outcome = std::move(result).take_value();
+            if (!outcome.aborted && !outcome.failure && outcome.value) {
+                for (auto& [id, st] : *outcome.value) {
+                    states.emplace(std::move(id), std::move(st));
+                }
             }
         }
     }
@@ -164,37 +193,37 @@ ruvia::task<DeviceUpdateResult> dispatchDeviceUpdate(const ruvia::worker_ref& ca
     co_return result.value_or(DeviceUpdateResult{DeviceUpdateDispatch::kOffline, {}});
 }
 
-ruvia::task<std::optional<wire::WindowsLoginResult>> requestDeviceWindowsLogin(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::WindowsLoginRequest request) {
+namespace {
+template <typename Response, typename CapabilityCheck, typename Fn>
+ruvia::task<std::optional<Response>> callControlAsync(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, CapabilityCheck&& checkCapability, Fn&& fn) {
     const auto target = resolveWebWorker(deviceId);
-    co_return co_await callAsyncOnWebWorker<wire::WindowsLoginResult>(caller, local, target, [deviceId, request = std::move(request)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<wire::WindowsLoginResult>> {
+    co_return co_await callAsyncOnWebWorker<Response>(caller, local, target, [deviceId, checkCapability = std::forward<CapabilityCheck>(checkCapability), fn = std::forward<Fn>(fn)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<Response>> {
         const auto found = rt.controlConnections.find(deviceId);
-        if (found == rt.controlConnections.end() || !found->second->ready || !found->second->capabilities.windows_login_settings()) {
+        if (found == rt.controlConnections.end() || !found->second->ready || !checkCapability(found->second->capabilities)) {
             co_return std::nullopt;
         }
-        co_return co_await found->second->windowsLogin(std::move(request));
+        const auto connection = found->second;
+        co_return co_await fn(*connection);
     });
+}
+} // namespace
+
+ruvia::task<std::optional<wire::WindowsLoginResult>> requestDeviceWindowsLogin(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::WindowsLoginRequest request) {
+    co_return co_await callControlAsync<wire::WindowsLoginResult>(
+        caller, local, deviceId, [](const wire::Capabilities& caps) { return caps.windows_login_settings(); },
+        [request = std::move(request)](ControlConnection& conn) mutable { return conn.windowsLogin(std::move(request)); });
 }
 
 ruvia::task<std::optional<wire::FileListResult>> requestDeviceFileList(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileListRequest request) {
-    const auto target = resolveWebWorker(deviceId);
-    co_return co_await callAsyncOnWebWorker<wire::FileListResult>(caller, local, target, [deviceId, request = std::move(request)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<wire::FileListResult>> {
-        const auto found = rt.controlConnections.find(deviceId);
-        if (found == rt.controlConnections.end() || !found->second->ready || !found->second->capabilities.file_transfer()) {
-            co_return std::nullopt;
-        }
-        co_return co_await found->second->fileList(std::move(request));
-    });
+    co_return co_await callControlAsync<wire::FileListResult>(
+        caller, local, deviceId, [](const wire::Capabilities& caps) { return caps.file_transfer(); },
+        [request = std::move(request)](ControlConnection& conn) mutable { return conn.fileList(std::move(request)); });
 }
 
 ruvia::task<std::optional<wire::FileStatResult>> requestDeviceFileStat(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileStatRequest request) {
-    const auto target = resolveWebWorker(deviceId);
-    co_return co_await callAsyncOnWebWorker<wire::FileStatResult>(caller, local, target, [deviceId, request = std::move(request)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<wire::FileStatResult>> {
-        const auto found = rt.controlConnections.find(deviceId);
-        if (found == rt.controlConnections.end() || !found->second->ready || !found->second->capabilities.file_transfer()) {
-            co_return std::nullopt;
-        }
-        co_return co_await found->second->fileStat(std::move(request));
-    });
+    co_return co_await callControlAsync<wire::FileStatResult>(
+        caller, local, deviceId, [](const wire::Capabilities& caps) { return caps.file_transfer(); },
+        [request = std::move(request)](ControlConnection& conn) mutable { return conn.fileStat(std::move(request)); });
 }
 
 ruvia::task<bool> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileTransferStart request) {
@@ -210,25 +239,15 @@ ruvia::task<bool> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, Se
 }
 
 ruvia::task<std::optional<wire::ExecCommandResult>> requestDeviceExecCommand(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::ExecCommandRequest request) {
-    const auto target = resolveWebWorker(deviceId);
-    co_return co_await callAsyncOnWebWorker<wire::ExecCommandResult>(caller, local, target, [deviceId, request = std::move(request)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<wire::ExecCommandResult>> {
-        const auto found = rt.controlConnections.find(deviceId);
-        if (found == rt.controlConnections.end() || !found->second->ready || !found->second->capabilities.exec_command()) {
-            co_return std::nullopt;
-        }
-        co_return co_await found->second->execCommand(std::move(request));
-    });
+    co_return co_await callControlAsync<wire::ExecCommandResult>(
+        caller, local, deviceId, [](const wire::Capabilities& caps) { return caps.exec_command(); },
+        [request = std::move(request)](ControlConnection& conn) mutable { return conn.execCommand(std::move(request)); });
 }
 
 ruvia::task<std::optional<wire::DesktopActionResult>> requestDeviceDesktopAction(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::DesktopActionRequest request) {
-    const auto target = resolveWebWorker(deviceId);
-    co_return co_await callAsyncOnWebWorker<wire::DesktopActionResult>(caller, local, target, [deviceId, request = std::move(request)](ServerRuntime& rt) mutable -> ruvia::task<std::optional<wire::DesktopActionResult>> {
-        const auto found = rt.controlConnections.find(deviceId);
-        if (found == rt.controlConnections.end() || !found->second->ready || !found->second->capabilities.desktop_automation()) {
-            co_return std::nullopt;
-        }
-        co_return co_await found->second->desktopAction(std::move(request));
-    });
+    co_return co_await callControlAsync<wire::DesktopActionResult>(
+        caller, local, deviceId, [](const wire::Capabilities& caps) { return caps.desktop_automation(); },
+        [request = std::move(request)](ControlConnection& conn) mutable { return conn.desktopAction(std::move(request)); });
 }
 
 ruvia::task<bool> dispatchDeviceDesktopSnapshot(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::DesktopSnapshotStart request) {
@@ -274,7 +293,8 @@ ruvia::task<DeviceSessionCapabilities> queryDeviceSessionCapabilities(const ruvi
         const auto& caps = found->second->capabilities;
         const bool inputSupported = caps.capture_available() && caps.desktop_input_contract() == 2;
         const bool terminalSupported = caps.terminal() || (caps.ssh() && caps.conpty());
-        const bool requestedSupported = kind == wire::DESKTOP ? caps.capture_available() && (!writeControl || caps.desktop_input_contract() == inputContract) : (kind == wire::VNC ? caps.vnc() : terminalSupported);
+        const bool requestedSupported = kind == wire::DESKTOP ? (caps.capture_available() && (!writeControl || caps.desktop_input_contract() == inputContract))
+                                                              : (kind == wire::SSH ? terminalSupported : false);
         return DeviceSessionCapabilities{true, inputSupported, requestedSupported};
     });
     co_return result.value_or(DeviceSessionCapabilities{});

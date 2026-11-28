@@ -68,6 +68,7 @@ add_executable(ultraterimal-server main.cpp
     features/file/file.runtime.cpp
     features/file/file.controller.cpp
     features/mcp/snapshot.runtime.cpp
+    features/mcp/mcp.runtime.cpp
     features/mcp/mcp.controller.cpp)
 target_compile_features(ultraterimal-server PRIVATE cxx_std_23)
 target_include_directories(ultraterimal-server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -76,8 +77,13 @@ target_compile_options(ultraterimal-server PRIVATE
     "$<$<CXX_COMPILER_ID:MSVC>:/W4;/WX;/permissive-;/utf-8;/EHsc;/bigobj>"
     "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic;-Werror>"
     "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-ffunction-sections;-fdata-sections>")
+if(NOT MSVC)
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-Wl,--icf=safe" ULTRATERIMAL_LINKER_SUPPORTS_ICF)
+endif()
 target_link_options(ultraterimal-server PRIVATE
-    "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-Wl,--gc-sections,--icf=safe,-s>")
+    "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-Wl,--gc-sections,-s>"
+    "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>,$<BOOL:${ULTRATERIMAL_LINKER_SUPPORTS_ICF}>>:-Wl,--icf=safe>")
 target_link_libraries(ultraterimal-server PRIVATE ultraterimal-server-core ultraterimal-control-runtime ultraterimal-desktop-runtime ultraterimal-terminal-runtime ruvia::web spdlog::spdlog)
 
 install(TARGETS ultraterimal-server RUNTIME DESTINATION bin)

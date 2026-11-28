@@ -78,75 +78,94 @@ bool sameLuid(const LUID& a, const LUID& b) noexcept {
     return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
 }
 
+class ScopedSharedTopologyTable {
+  public:
+    explicit ScopedSharedTopologyTable(DWORD timeoutMs = 1000) noexcept {
+        lock_ = createNamedMutexWithFallback(L"Global\\UltraterimalDesktopTopologyLock", L"Local\\UltraterimalDesktopTopologyLock");
+        mapping_ = createNamedMappingWithFallback(L"Global\\UltraterimalDesktopTopologyState", L"Local\\UltraterimalDesktopTopologyState", static_cast<DWORD>(sizeof(SharedLeaseTable)));
+        if (!lock_ || !mapping_) {
+            return;
+        }
+        const DWORD wait = WaitForSingleObject(lock_, timeoutMs);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+            return;
+        }
+        locked_ = true;
+        table_ = static_cast<SharedLeaseTable*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)));
+        if (table_ && table_->magic != kLeaseMagic) {
+            table_->magic = kLeaseMagic;
+            table_->pids.fill(0);
+            table_->savedValid = 0;
+            table_->savedPathCount = 0;
+            table_->savedModeCount = 0;
+        }
+    }
+    ~ScopedSharedTopologyTable() {
+        if (table_) {
+            UnmapViewOfFile(table_);
+        }
+        if (locked_) {
+            ReleaseMutex(lock_);
+        }
+        if (mapping_) {
+            CloseHandle(mapping_);
+        }
+        if (lock_) {
+            CloseHandle(lock_);
+        }
+    }
+    ScopedSharedTopologyTable(const ScopedSharedTopologyTable&) = delete;
+    ScopedSharedTopologyTable& operator=(const ScopedSharedTopologyTable&) = delete;
+
+    bool locked() const noexcept { return locked_ && table_ != nullptr; }
+    SharedLeaseTable* table() const noexcept { return table_; }
+
+  private:
+    HANDLE lock_ = nullptr;
+    HANDLE mapping_ = nullptr;
+    bool locked_ = false;
+    SharedLeaseTable* table_ = nullptr;
+};
+
 void saveSharedTopologySnapshot(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                                 const std::vector<DISPLAYCONFIG_MODE_INFO>& modes) noexcept {
     if (paths.empty() || paths.size() > kMaxSavedPaths || modes.size() > kMaxSavedModes) {
         return;
     }
-    HANDLE lock = createNamedMutexWithFallback(L"Global\\UltraterimalDesktopTopologyLock", L"Local\\UltraterimalDesktopTopologyLock");
-    HANDLE mapping = createNamedMappingWithFallback(L"Global\\UltraterimalDesktopTopologyState", L"Local\\UltraterimalDesktopTopologyState", static_cast<DWORD>(sizeof(SharedLeaseTable)));
-    if (lock && mapping) {
-        const DWORD wait = WaitForSingleObject(lock, 1000);
-        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
-            if (auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)))) {
-                if (table->magic != kLeaseMagic) {
-                    table->magic = kLeaseMagic;
-                    table->pids.fill(0);
-                    table->savedValid = 0;
-                }
-                if (!table->savedValid) {
-                    table->savedPathCount = static_cast<std::uint32_t>(paths.size());
-                    table->savedModeCount = static_cast<std::uint32_t>(modes.size());
-                    std::copy(paths.begin(), paths.end(), table->savedPaths.begin());
-                    std::copy(modes.begin(), modes.end(), table->savedModes.begin());
-                    table->savedValid = 1;
-                }
-                UnmapViewOfFile(table);
-            }
-            ReleaseMutex(lock);
-        }
+    ScopedSharedTopologyTable shared(1000);
+    if (!shared.locked()) {
+        return;
     }
-    if (mapping) {
-        CloseHandle(mapping);
-    }
-    if (lock) {
-        CloseHandle(lock);
+    auto* table = shared.table();
+    if (!table->savedValid) {
+        table->savedPathCount = static_cast<std::uint32_t>(paths.size());
+        table->savedModeCount = static_cast<std::uint32_t>(modes.size());
+        std::copy(paths.begin(), paths.end(), table->savedPaths.begin());
+        std::copy(modes.begin(), modes.end(), table->savedModes.begin());
+        table->savedValid = 1;
     }
 }
 
 bool takeSharedTopologySnapshot(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                                 std::vector<DISPLAYCONFIG_MODE_INFO>& modes) noexcept {
+    ScopedSharedTopologyTable shared(1000);
+    if (!shared.locked()) {
+        return false;
+    }
+    auto* table = shared.table();
     bool found = false;
-    HANDLE lock = createNamedMutexWithFallback(L"Global\\UltraterimalDesktopTopologyLock", L"Local\\UltraterimalDesktopTopologyLock");
-    HANDLE mapping = createNamedMappingWithFallback(L"Global\\UltraterimalDesktopTopologyState", L"Local\\UltraterimalDesktopTopologyState", static_cast<DWORD>(sizeof(SharedLeaseTable)));
-    if (lock && mapping) {
-        const DWORD wait = WaitForSingleObject(lock, 1000);
-        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
-            if (auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)))) {
-                if (table->magic == kLeaseMagic && table->savedValid &&
-                    table->savedPathCount > 0 && table->savedPathCount <= kMaxSavedPaths &&
-                    table->savedModeCount <= kMaxSavedModes) {
-                    try {
-                        paths.assign(table->savedPaths.begin(), table->savedPaths.begin() + table->savedPathCount);
-                        modes.assign(table->savedModes.begin(), table->savedModes.begin() + table->savedModeCount);
-                        found = true;
-                    } catch (...) {
-                        found = false;
-                    }
-                    table->savedValid = 0;
-                    table->savedPathCount = 0;
-                    table->savedModeCount = 0;
-                }
-                UnmapViewOfFile(table);
-            }
-            ReleaseMutex(lock);
+    if (table->savedValid && table->savedPathCount > 0 && table->savedPathCount <= kMaxSavedPaths &&
+        table->savedModeCount <= kMaxSavedModes) {
+        try {
+            paths.assign(table->savedPaths.begin(), table->savedPaths.begin() + table->savedPathCount);
+            modes.assign(table->savedModes.begin(), table->savedModes.begin() + table->savedModeCount);
+            found = true;
+        } catch (...) {
+            found = false;
         }
-    }
-    if (mapping) {
-        CloseHandle(mapping);
-    }
-    if (lock) {
-        CloseHandle(lock);
+        table->savedValid = 0;
+        table->savedPathCount = 0;
+        table->savedModeCount = 0;
     }
     return found;
 }
@@ -238,9 +257,22 @@ std::wstring queryDisplayDeviceString(std::wstring_view gdiDeviceName) {
     return {};
 }
 
-bool adapterIsHardwareGpu(const LUID& adapterId, std::wstring_view gdiDeviceName) {
+ComPtr<IDXGIFactory1> createDxgiFactory() noexcept {
     ComPtr<IDXGIFactory1> factory;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        return nullptr;
+    }
+    return factory;
+}
+
+bool adapterIsHardwareGpu(const LUID& adapterId, std::wstring_view gdiDeviceName, IDXGIFactory1* cachedFactory = nullptr) {
+    ComPtr<IDXGIFactory1> ownedFactory;
+    IDXGIFactory1* factory = cachedFactory;
+    if (!factory) {
+        ownedFactory = createDxgiFactory();
+        factory = ownedFactory.Get();
+    }
+    if (factory) {
         for (UINT i = 0;; ++i) {
             ComPtr<IDXGIAdapter1> adapter;
             if (factory->EnumAdapters1(i, &adapter) != S_OK) {
@@ -325,7 +357,7 @@ bool isDisplayUltraterimalIdd(std::wstring_view displayDeviceName) noexcept {
     return isUltraterimalIddAdapter(deviceString);
 }
 
-bool ensureIddPrimaryIfSoftwareDisplay() noexcept {
+bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth, std::uint32_t requestedHeight) noexcept {
     try {
         UINT32 pathCount = 0;
         UINT32 modeCount = 0;
@@ -341,6 +373,7 @@ bool ensureIddPrimaryIfSoftwareDisplay() noexcept {
         modes.resize(modeCount);
 
         bool hasHardwareActive = false;
+        const auto dxgiFactory = createDxgiFactory();
         std::size_t activePathCount = 0;
         const DISPLAYCONFIG_PATH_INFO* iddCandidate = nullptr;
         bool iddAlreadyActive = false;
@@ -374,7 +407,7 @@ bool ensureIddPrimaryIfSoftwareDisplay() noexcept {
                 ++activePathCount;
                 if (!isIdd) {
                     const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-                    if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
+                    if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
                         hasHardwareActive = true;
                     }
                     if (path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
@@ -393,7 +426,9 @@ bool ensureIddPrimaryIfSoftwareDisplay() noexcept {
         if (!iddCandidate || hasHardwareActive) {
             return false;
         }
-        if (iddAlreadyActive && activePathCount == 1) {
+        const bool hasRequestedMode = idd::isValidCustomMode(requestedWidth, requestedHeight);
+        if (iddAlreadyActive && activePathCount == 1 &&
+            (!hasRequestedMode || (iddActiveWidth == requestedWidth && iddActiveHeight == requestedHeight))) {
             return true;
         }
 
@@ -402,47 +437,58 @@ bool ensureIddPrimaryIfSoftwareDisplay() noexcept {
             snapshotCurrentActiveTopologyIfNeeded();
         }
 
-        const UINT32 targetWidth = iddActiveWidth ? iddActiveWidth : preferredWidth;
-        const UINT32 targetHeight = iddActiveHeight ? iddActiveHeight : preferredHeight;
+        const UINT32 fallbackWidth = iddActiveWidth ? iddActiveWidth : preferredWidth;
+        const UINT32 fallbackHeight = iddActiveHeight ? iddActiveHeight : preferredHeight;
+        const UINT32 targetWidth = hasRequestedMode ? requestedWidth : fallbackWidth;
+        const UINT32 targetHeight = hasRequestedMode ? requestedHeight : fallbackHeight;
 
-        DISPLAYCONFIG_PATH_INFO newPath{};
-        newPath.sourceInfo.adapterId = iddCandidate->sourceInfo.adapterId;
-        newPath.sourceInfo.id = iddCandidate->sourceInfo.id;
-        newPath.sourceInfo.modeInfoIdx = 0;
-        newPath.targetInfo.adapterId = iddCandidate->targetInfo.adapterId;
-        newPath.targetInfo.id = iddCandidate->targetInfo.id;
-        newPath.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        newPath.targetInfo.outputTechnology = iddCandidate->targetInfo.outputTechnology;
-        newPath.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-        newPath.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-        newPath.targetInfo.refreshRate.Numerator = 60;
-        newPath.targetInfo.refreshRate.Denominator = 1;
-        newPath.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
-        newPath.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        auto applyIddMode = [&](UINT32 w, UINT32 h) -> LONG {
+            DISPLAYCONFIG_PATH_INFO newPath{};
+            newPath.sourceInfo.adapterId = iddCandidate->sourceInfo.adapterId;
+            newPath.sourceInfo.id = iddCandidate->sourceInfo.id;
+            newPath.sourceInfo.modeInfoIdx = 0;
+            newPath.targetInfo.adapterId = iddCandidate->targetInfo.adapterId;
+            newPath.targetInfo.id = iddCandidate->targetInfo.id;
+            newPath.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            newPath.targetInfo.outputTechnology = iddCandidate->targetInfo.outputTechnology;
+            newPath.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            newPath.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+            newPath.targetInfo.refreshRate.Numerator = 60;
+            newPath.targetInfo.refreshRate.Denominator = 1;
+            newPath.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+            newPath.flags = DISPLAYCONFIG_PATH_ACTIVE;
 
-        DISPLAYCONFIG_MODE_INFO newSourceMode{};
-        newSourceMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-        newSourceMode.id = newPath.sourceInfo.id;
-        newSourceMode.adapterId = newPath.sourceInfo.adapterId;
-        newSourceMode.sourceMode.width = targetWidth;
-        newSourceMode.sourceMode.height = targetHeight;
-        newSourceMode.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
-        newSourceMode.sourceMode.position.x = 0;
-        newSourceMode.sourceMode.position.y = 0;
+            DISPLAYCONFIG_MODE_INFO newSourceMode{};
+            newSourceMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            newSourceMode.id = newPath.sourceInfo.id;
+            newSourceMode.adapterId = newPath.sourceInfo.adapterId;
+            newSourceMode.sourceMode.width = w;
+            newSourceMode.sourceMode.height = h;
+            newSourceMode.sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_32BPP;
+            newSourceMode.sourceMode.position.x = 0;
+            newSourceMode.sourceMode.position.y = 0;
 
-        // Intentionally omit SDC_SAVE_TO_DATABASE so temporary IDD hijacking is
-        // not persisted as the permanent OS display topology.
-        LONG status = SetDisplayConfig(
-            1, &newPath, 1, &newSourceMode,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-        if (status != ERROR_SUCCESS) {
-            newPath.targetInfo.scaling = DISPLAYCONFIG_SCALING{};
-            newPath.targetInfo.refreshRate.Numerator = 0;
-            newPath.targetInfo.refreshRate.Denominator = 0;
-            newPath.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
-            status = SetDisplayConfig(
+            // Intentionally omit SDC_SAVE_TO_DATABASE so temporary IDD hijacking is
+            // not persisted as the permanent OS display topology.
+            LONG status = SetDisplayConfig(
                 1, &newPath, 1, &newSourceMode,
                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            if (status != ERROR_SUCCESS) {
+                newPath.targetInfo.scaling = DISPLAYCONFIG_SCALING{};
+                newPath.targetInfo.refreshRate.Numerator = 0;
+                newPath.targetInfo.refreshRate.Denominator = 0;
+                newPath.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+                status = SetDisplayConfig(
+                    1, &newPath, 1, &newSourceMode,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            }
+            return status;
+        };
+
+        LONG status = applyIddMode(targetWidth, targetHeight);
+        if (status != ERROR_SUCCESS && hasRequestedMode &&
+            (fallbackWidth != targetWidth || fallbackHeight != targetHeight)) {
+            status = applyIddMode(fallbackWidth, fallbackHeight);
         }
         if (status == ERROR_SUCCESS) {
             Sleep(120);
@@ -471,6 +517,7 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
 
         bool iddActive = false;
         bool hasHardwareActive = false;
+        const auto dxgiFactory = createDxgiFactory();
         for (const auto& path : allPaths) {
             if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) {
                 continue;
@@ -480,7 +527,7 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
                 continue;
             }
             const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
+            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
                 hasHardwareActive = true;
             }
         }
@@ -558,7 +605,7 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
                 continue;
             }
             const auto gdiName = queryDisplaySourceGdiName(path.sourceInfo.adapterId, path.sourceInfo.id);
-            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName)) {
+            if (adapterIsHardwareGpu(path.sourceInfo.adapterId, gdiName, dxgiFactory.Get())) {
                 addUnique(hardwareCandidates, path);
             } else {
                 addUnique(fallbackCandidates, path);
@@ -595,96 +642,59 @@ bool restoreDisplayTopologyAfterIdd() noexcept {
 }
 
 struct DesktopDisplayTopologyLease::State {
-    HANDLE lock = nullptr;
-    HANDLE mapping = nullptr;
     DWORD pid = 0;
     bool acquired = false;
 };
 
 DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : state_(std::make_unique<State>()) {
     state_->pid = GetCurrentProcessId();
-    state_->lock = createNamedMutexWithFallback(
-        L"Global\\UltraterimalDesktopTopologyLock",
-        L"Local\\UltraterimalDesktopTopologyLock");
-    state_->mapping = createNamedMappingWithFallback(
-        L"Global\\UltraterimalDesktopTopologyState",
-        L"Local\\UltraterimalDesktopTopologyState",
-        static_cast<DWORD>(sizeof(SharedLeaseTable)));
-    if (!state_->lock || !state_->mapping) {
+    ScopedSharedTopologyTable shared(2000);
+    if (!shared.locked()) {
         return;
     }
-    const DWORD wait = WaitForSingleObject(state_->lock, 2000);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
-        return;
-    }
-    auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(state_->mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)));
-    if (table) {
-        // Initialize exclusively inside the mutex so concurrent starters never
-        // overwrite an already populated lease table.
-        if (table->magic != kLeaseMagic) {
-            table->magic = kLeaseMagic;
-            table->pids.fill(0);
-            table->savedValid = 0;
-            table->savedPathCount = 0;
-            table->savedModeCount = 0;
+    auto* table = shared.table();
+    bool present = false;
+    for (auto& slot : table->pids) {
+        if (slot == state_->pid) {
+            present = true;
+        } else if (slot != 0 && !isProcessAlive(slot)) {
+            slot = 0;
         }
-        bool present = false;
+    }
+    if (!present) {
         for (auto& slot : table->pids) {
-            if (slot == state_->pid) {
+            if (slot == 0) {
+                slot = state_->pid;
                 present = true;
-            } else if (slot != 0 && !isProcessAlive(slot)) {
-                slot = 0;
+                break;
             }
         }
-        if (!present) {
-            for (auto& slot : table->pids) {
-                if (slot == 0) {
-                    slot = state_->pid;
-                    present = true;
-                    break;
-                }
-            }
-        }
-        state_->acquired = present;
-        UnmapViewOfFile(table);
     }
-    ReleaseMutex(state_->lock);
+    state_->acquired = present;
 }
 
 DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
-    if (!state_) {
+    if (!state_ || !state_->acquired) {
         return;
     }
-    if (state_->acquired && state_->lock && state_->mapping) {
-        const DWORD wait = WaitForSingleObject(state_->lock, 2000);
-        const bool locked = (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);
-        bool shouldRestore = false;
-        if (auto* table = static_cast<SharedLeaseTable*>(MapViewOfFile(state_->mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedLeaseTable)))) {
-            if (table->magic == kLeaseMagic) {
-                std::size_t liveCount = 0;
-                for (auto& slot : table->pids) {
-                    if (slot == state_->pid || (slot != 0 && !isProcessAlive(slot))) {
-                        slot = 0;
-                    } else if (slot != 0) {
-                        ++liveCount;
-                    }
+    bool shouldRestore = false;
+    {
+        ScopedSharedTopologyTable shared(2000);
+        if (shared.locked()) {
+            auto* table = shared.table();
+            std::size_t liveCount = 0;
+            for (auto& slot : table->pids) {
+                if (slot == state_->pid || (slot != 0 && !isProcessAlive(slot))) {
+                    slot = 0;
+                } else if (slot != 0) {
+                    ++liveCount;
                 }
-                shouldRestore = (liveCount == 0);
             }
-            UnmapViewOfFile(table);
-        }
-        if (locked) {
-            ReleaseMutex(state_->lock);
-        }
-        if (shouldRestore) {
-            (void)restoreDisplayTopologyAfterIdd();
+            shouldRestore = (liveCount == 0);
         }
     }
-    if (state_->mapping) {
-        CloseHandle(state_->mapping);
-    }
-    if (state_->lock) {
-        CloseHandle(state_->lock);
+    if (shouldRestore) {
+        (void)restoreDisplayTopologyAfterIdd();
     }
 }
 

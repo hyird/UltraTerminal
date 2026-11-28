@@ -1,4 +1,10 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 const Context = createContext<{
   open: boolean;
   setOpen: (value: boolean) => void;
@@ -9,9 +15,8 @@ export function ConnectionRequestsProvider({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  return (
-    <Context.Provider value={{ open, setOpen }}>{children}</Context.Provider>
-  );
+  const value = useMemo(() => ({ open, setOpen }), [open]);
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useConnectionRequests() {
   const context = useContext(Context);

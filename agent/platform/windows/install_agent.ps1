@@ -45,29 +45,31 @@ if (-not $MsiInstalled) {
     foreach ($file in @('agent.exe', 'ultraterimal_login.dll', 'ca.pem')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $installDirectory $file) }
 }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$bootstrapSettings = @{ host = $GatewayHost; port = [string]$GatewayPort; ca_file = 'ca.pem'; credential_file = 'agent.credential' }
-if ($GatewayAddress) { $bootstrapSettings.address = $GatewayAddress }
-$bootstrap = $bootstrapSettings | ConvertTo-Json -Compress
-[IO.File]::WriteAllText((Join-Path $installDirectory 'bootstrap.json'), $bootstrap, $utf8)
-$secureCode = if ($EnrollmentFromStdin) {
-    $inputCode = [Console]::In.ReadLine()
-    if ($inputCode -cnotmatch '^[0-9a-f]{64}$') { throw 'No valid enrollment code. Copy a new installation command from the pending device.' }
-    ConvertTo-SecureString -String $inputCode -AsPlainText -Force
-} else { Read-Host 'One-time enrollment code from the web console (hidden)' -AsSecureString }
-$inputCode = $null
-$codePointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureCode)
+$taskName = 'UltraterimalEnroll-' + [Guid]::NewGuid().ToString('N')
 try {
-    $code = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($codePointer)
-    if ($code -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid enrollment code' }
-    $request = @{ code = $code; name = $env:COMPUTERNAME } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText((Join-Path $installDirectory 'enroll.request'), $request, $utf8)
-} finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($codePointer)
-    $code = $null
-    $request = $null
-    $secureCode.Dispose()
-}
-$runner = @'
+    $bootstrapSettings = @{ host = $GatewayHost; port = [string]$GatewayPort; ca_file = 'ca.pem'; credential_file = 'agent.credential' }
+    if ($GatewayAddress) { $bootstrapSettings.address = $GatewayAddress }
+    $bootstrap = $bootstrapSettings | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText((Join-Path $installDirectory 'bootstrap.json'), $bootstrap, $utf8)
+    $secureCode = if ($EnrollmentFromStdin) {
+        $inputCode = [Console]::In.ReadLine()
+        if ($inputCode -cnotmatch '^[0-9a-f]{64}$') { throw 'No valid enrollment code. Copy a new installation command from the pending device.' }
+        ConvertTo-SecureString -String $inputCode -AsPlainText -Force
+    } else { Read-Host 'One-time enrollment code from the web console (hidden)' -AsSecureString }
+    $inputCode = $null
+    $codePointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureCode)
+    try {
+        $code = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($codePointer)
+        if ($code -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid enrollment code' }
+        $request = @{ code = $code; name = $env:COMPUTERNAME } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText((Join-Path $installDirectory 'enroll.request'), $request, $utf8)
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($codePointer)
+        $code = $null
+        $request = $null
+        $secureCode.Dispose()
+    }
+    $runner = @'
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $result = 'failed'
@@ -83,13 +85,13 @@ try {
 } finally {
     $request = $null
     Remove-Item -LiteralPath (Join-Path $root 'enroll.request') -Force -ErrorAction SilentlyContinue
-    [IO.File]::WriteAllText((Join-Path $root 'enroll.result'), $result)
+    $tmpResult = Join-Path $root 'enroll.result.tmp'
+    [IO.File]::WriteAllText($tmpResult, $result)
+    Move-Item -LiteralPath $tmpResult -Destination (Join-Path $root 'enroll.result') -Force
 }
 '@
-$runnerPath = Join-Path $installDirectory 'enroll_system.ps1'
-[IO.File]::WriteAllText($runnerPath, $runner, $utf8)
-$taskName = 'UltraterimalEnroll-' + [Guid]::NewGuid().ToString('N')
-try {
+    $runnerPath = Join-Path $installDirectory 'enroll_system.ps1'
+    [IO.File]::WriteAllText($runnerPath, $runner, $utf8)
     $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $runnerPath + '"') -WorkingDirectory $installDirectory
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
@@ -97,11 +99,20 @@ try {
     Start-ScheduledTask -TaskName $taskName
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     $resultPath = Join-Path $installDirectory 'enroll.result'
-    while (-not (Test-Path -LiteralPath $resultPath)) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'Enrollment task timed out.' }
+    $enrollStatus = $null
+    while ([DateTime]::UtcNow -le $deadline) {
+        if (Test-Path -LiteralPath $resultPath) {
+            try {
+                $enrollStatus = ([IO.File]::ReadAllText($resultPath)).Trim()
+                if ($enrollStatus) { break }
+            } catch {
+                # Retry if writer is still finalizing replacement.
+            }
+        }
         Start-Sleep -Milliseconds 500
     }
-    if ([IO.File]::ReadAllText($resultPath) -ne 'ok') { throw 'Enrollment failed; inspect the protected enroll.error file.' }
+    if (-not $enrollStatus) { throw 'Enrollment task timed out.' }
+    if ($enrollStatus -ne 'ok') { throw 'Enrollment failed; inspect the protected enroll.error file.' }
     $registered = Get-Content -LiteralPath (Join-Path $installDirectory 'agent.json') -Raw | ConvertFrom-Json
     if ($ExpectedDeviceId -and $registered.device_id -cne $ExpectedDeviceId) { throw 'Enrollment returned an unexpected device identity' }
     if (-not $MsiInstalled) {
@@ -118,7 +129,7 @@ try {
         Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
-    foreach ($file in @('enroll.request', 'enroll_system.ps1', 'bootstrap.json', 'enroll.result')) {
+    foreach ($file in @('enroll.request', 'enroll_system.ps1', 'bootstrap.json', 'enroll.result', 'enroll.result.tmp')) {
         Remove-Item -LiteralPath (Join-Path $installDirectory $file) -Force -ErrorAction SilentlyContinue
     }
 }

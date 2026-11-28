@@ -89,17 +89,12 @@ bool DesktopVideoWorker::convertRowSlice(std::size_t yuvSlot, std::uint32_t rowB
     }
     return convertVideoPixelRows(retained->bgra, static_cast<std::size_t>(width) * 4, width, height, rowBegin, rowEnd, format, buffer.bytes);
 }
-PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch) {
-    PrefetchedCapture result;
-    result.yuvSlot = targetYuvSlot;
-    if (!capture) {
-        return result;
-    }
-    auto& buffer = yuvBuffers[targetYuvSlot];
-    DesktopCapture::DirectPixelConsumer directConsumer = [&](std::span<const std::uint8_t> bgra, std::size_t rowPitch,
-                                                             std::uint32_t frameW, std::uint32_t frameH,
-                                                             std::uint32_t rowBegin, std::uint32_t rowEnd,
-                                                             std::uint64_t capEpoch, std::uint64_t serial, bool incremental) -> bool {
+DesktopCapture::DirectPixelConsumer DesktopVideoWorker::makeDirectI420Consumer(std::size_t yuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch) {
+    auto& buffer = yuvBuffers[yuvSlot];
+    return [&buffer, expectedWidth, expectedHeight, expectedEpoch](std::span<const std::uint8_t> bgra, std::size_t rowPitch,
+                                                                   std::uint32_t frameW, std::uint32_t frameH,
+                                                                   std::uint32_t rowBegin, std::uint32_t rowEnd,
+                                                                   std::uint64_t capEpoch, std::uint64_t serial, bool incremental) -> bool {
         if (frameW != expectedWidth || frameH != expectedHeight || capEpoch != expectedEpoch) {
             return false;
         }
@@ -123,6 +118,79 @@ PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot,
         buffer.format = VideoPixelFormat::kI420;
         return true;
     };
+}
+std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
+                                                                           const CapturedFrame& cursorSource, bool keyRequired, bool repeated, std::uint64_t changedPixels,
+                                                                           DesktopFrameFlow::Rate rate, DesktopVideoStages stages,
+                                                                           std::chrono::steady_clock::time_point encodeStarted, bool gpuEncoded) {
+    if (!encoded) {
+        if (encoded.error() == VideoEncodeError::kFrameSkipped) {
+            return update.cursor ? std::optional(std::move(update)) : std::nullopt;
+        }
+        throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop video encoding failed");
+    }
+    if ((keyRequired || encoded->baselineReset) && !encoded->keyFrame) {
+        throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop refresh did not produce a key frame");
+    }
+    if (encoded->baselineReset) {
+        beginGeneration();
+        repeated = false;
+        update.cursor = cursor.update(cursorSource, true);
+    }
+    if (deliveryFrameId == std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("Desktop frame sequence exhausted");
+    }
+    update.generation = generation;
+    update.frameId = ++deliveryFrameId;
+    update.baseFrameId = repeated ? contentFrameId : 0;
+    update.changedPixels = repeated ? 0 : changedPixels;
+    if (!repeated) {
+        contentFrameId = deliveryFrameId;
+    }
+    pixelsPending = false;
+    if (configurationPending) {
+        auto& configuration = update.configuration.emplace();
+        configuration.set_codec(encoded->codec);
+        configuration.set_width(width);
+        configuration.set_height(height);
+        configuration.set_desktop_optimization_contract(2);
+        configuration.set_continuous_frames(continuousFrames);
+        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio);
+        configuration.set_session_version(sessionAgreement.version);
+        configuration.set_session_features(sessionAgreement.features);
+        for (const auto& mode : cachedDisplayModes) {
+            auto* advertised = configuration.add_display_modes();
+            advertised->set_width(mode.width);
+            advertised->set_height(mode.height);
+        }
+        configurationPending = false;
+    }
+    update.frame.set_data(encoded->annexB.data(), encoded->annexB.size());
+    update.frame.set_key_frame(encoded->keyFrame);
+    update.frame.set_repeated(repeated);
+    update.frame.set_timestamp_microseconds(encoded->timestampMicroseconds);
+    update.frame.set_encode_microseconds(std::max(1u, DesktopVideoStages::microseconds(encodeStarted, VideoClock::now())));
+    update.frame.set_hardware_encoding(encoder->hardware());
+    update.frame.set_gpu_encoding(gpuEncoded);
+    update.frame.set_target_frames_per_second(rate.framesPerSecond);
+    update.frame.set_target_bitrate(rate.bitrate);
+    stages.sourceAge = sourceAge(lastPresentTicks);
+    stages.videoEncode = update.frame.encode_microseconds();
+    stages.coalescedCaptures = std::exchange(coalescedCaptures, 0);
+    update.productionMicroseconds = std::max(update.frame.encode_microseconds(), stages.productionMicroseconds());
+    if (optimizationV2) {
+        writeStages(*update.frame.mutable_stage_timing(), stages);
+    }
+    ++diagnostics.encodedFrames;
+    return update;
+}
+PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch) {
+    PrefetchedCapture result;
+    result.yuvSlot = targetYuvSlot;
+    if (!capture) {
+        return result;
+    }
+    auto directConsumer = makeDirectI420Consumer(targetYuvSlot, expectedWidth, expectedHeight, expectedEpoch);
     try {
         result.frame = capture->nextFrame(std::chrono::milliseconds(16), nullptr, &result.timing, true, false, &directConsumer);
     } catch (const DesktopChanged& error) {
@@ -169,67 +237,9 @@ PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred,
         step.activeV2 = optimizationV2;
         return step;
     };
-    if (!encoded) {
-        if (encoded.error() == VideoEncodeError::kFrameSkipped) {
-            return finishStep(deferred.update.cursor ? std::optional(std::move(deferred.update)) : std::nullopt);
-        }
-        throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop video encoding failed");
-    }
-    if ((deferred.keyRequired || encoded->baselineReset) && !encoded->keyFrame) {
-        throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop refresh did not produce a key frame");
-    }
-    if (encoded->baselineReset) {
-        beginGeneration();
-        deferred.repeated = false;
-        deferred.update.cursor = cursor.update(*retained, true);
-    }
-    if (deliveryFrameId == std::numeric_limits<std::uint64_t>::max()) {
-        throw std::overflow_error("Desktop frame sequence exhausted");
-    }
-    auto& update = deferred.update;
-    update.generation = generation;
-    update.frameId = ++deliveryFrameId;
-    update.baseFrameId = deferred.repeated ? contentFrameId : 0;
-    update.changedPixels = deferred.repeated ? 0 : deferred.changedPixels;
-    if (!deferred.repeated) {
-        contentFrameId = deliveryFrameId;
-    }
-    pixelsPending = false;
-    if (configurationPending) {
-        auto& configuration = update.configuration.emplace();
-        configuration.set_codec(encoded->codec);
-        configuration.set_width(width);
-        configuration.set_height(height);
-        configuration.set_desktop_optimization_contract(2);
-        configuration.set_continuous_frames(continuousFrames);
-        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio);
-        configuration.set_session_version(sessionAgreement.version);
-        configuration.set_session_features(sessionAgreement.features);
-        for (const auto& mode : cachedDisplayModes) {
-            auto* advertised = configuration.add_display_modes();
-            advertised->set_width(mode.width);
-            advertised->set_height(mode.height);
-        }
-        configurationPending = false;
-    }
-    update.frame.set_data(encoded->annexB.data(), encoded->annexB.size());
-    update.frame.set_key_frame(encoded->keyFrame);
-    update.frame.set_repeated(deferred.repeated);
-    update.frame.set_timestamp_microseconds(encoded->timestampMicroseconds);
-    update.frame.set_encode_microseconds(std::max(1u, DesktopVideoStages::microseconds(encodeStarted, VideoClock::now())));
-    update.frame.set_hardware_encoding(encoder->hardware());
-    update.frame.set_gpu_encoding(false);
-    update.frame.set_target_frames_per_second(deferred.rate.framesPerSecond);
-    update.frame.set_target_bitrate(deferred.rate.bitrate);
-    deferred.stages.sourceAge = sourceAge(lastPresentTicks);
-    deferred.stages.videoEncode = update.frame.encode_microseconds();
-    deferred.stages.coalescedCaptures = std::exchange(coalescedCaptures, 0);
-    update.productionMicroseconds = std::max(update.frame.encode_microseconds(), deferred.stages.productionMicroseconds());
-    if (optimizationV2) {
-        writeStages(*update.frame.mutable_stage_timing(), deferred.stages);
-    }
-    ++diagnostics.encodedFrames;
-    return finishStep(std::move(update));
+    return finishStep(finalizeEncodedFrame(std::move(encoded), std::move(deferred.update), *retained,
+                                           deferred.keyRequired, deferred.repeated, deferred.changedPixels,
+                                           deferred.rate, deferred.stages, encodeStarted, false));
 }
 PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
                                               std::uint32_t flowWidth, std::uint32_t flowHeight, bool allowEncode,
@@ -275,7 +285,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
                 codecs.push_back(static_cast<wire::VideoCodec>(codec));
             }
         }
-        const auto agreement = protocol::negotiateDesktopSession(capabilities.session_capabilities());
+        const auto agreement = protocol::negotiateDesktopSession(capabilities.session_capabilities(), serverDesktopAudio);
         const bool configurationChanged = codecs != requestedCodecs || requestedV2 != optimizationV2 ||
                                           requestedContinuous != continuousFrames || agreement != sessionAgreement;
         refresh = refresh || configurationChanged;
@@ -301,36 +311,9 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
                                     (refresh || configurationPending || started >= encodeAt);
             const auto preferredFormat = (encoder && !encoder->gpu()) ? encoder->preferredPixelFormat() : std::nullopt;
             const bool canDirectI420 = readPixels && preferredFormat && *preferredFormat == VideoPixelFormat::kI420 && !configurationChanged;
-            auto& activeBuffer = yuvBuffers[activeYuvSlot];
             DesktopCapture::DirectPixelConsumer directConsumer;
             if (canDirectI420) {
-                directConsumer = [&](std::span<const std::uint8_t> bgra, std::size_t rowPitch,
-                                     std::uint32_t frameW, std::uint32_t frameH,
-                                     std::uint32_t rowBegin, std::uint32_t rowEnd,
-                                     std::uint64_t capEpoch, std::uint64_t serial, bool incremental) -> bool {
-                    if (frameW != width || frameH != height || capEpoch != configuredCaptureEpoch) {
-                        return false;
-                    }
-                    const auto yuvBytes = static_cast<std::size_t>(frameW) * frameH * 3 / 2;
-                    const bool hadStorage = activeBuffer.bytes.size() >= yuvBytes;
-                    activeBuffer.bytes.resize(yuvBytes);
-                    const bool cacheContinuous = hadStorage && incremental && activeBuffer.epoch == capEpoch &&
-                                                 activeBuffer.width == frameW && activeBuffer.height == frameH &&
-                                                 activeBuffer.format == VideoPixelFormat::kI420 &&
-                                                 activeBuffer.serial + 1 == serial;
-                    const std::uint32_t convBegin = cacheContinuous ? (rowBegin & ~1u) : 0u;
-                    const std::uint32_t convEnd = cacheContinuous ? std::min(frameH, (rowEnd + 1u) & ~1u) : frameH;
-                    if (!convertVideoPixelRows(bgra, rowPitch, frameW, frameH, convBegin, convEnd, VideoPixelFormat::kI420, activeBuffer.bytes)) {
-                        activeBuffer.epoch = activeBuffer.serial = 0;
-                        return false;
-                    }
-                    activeBuffer.epoch = capEpoch;
-                    activeBuffer.serial = serial;
-                    activeBuffer.width = frameW;
-                    activeBuffer.height = frameH;
-                    activeBuffer.format = VideoPixelFormat::kI420;
-                    return true;
-                };
+                directConsumer = makeDirectI420Consumer(activeYuvSlot, width, height, configuredCaptureEpoch);
             }
             const bool retainTexture = !encoder || encoder->gpu() || !readPixels;
             const auto wait = allowEncode && !pixelsPending ? std::chrono::milliseconds(16) : std::chrono::milliseconds(0);
@@ -496,66 +479,9 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             ++diagnostics.videoEncodeCalls;
             encoded = encoder->encode(source.bgra, static_cast<std::size_t>(width) * 4, timestamp, true);
         }
-        if (!encoded) {
-            if (encoded.error() == VideoEncodeError::kFrameSkipped) {
-                return finishImmediate(update.cursor ? std::optional(std::move(update)) : std::nullopt);
-            }
-            throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop video encoding failed");
-        }
-        if ((keyRequired || encoded->baselineReset) && !encoded->keyFrame) {
-            throw DesktopFailure(wire::DesktopFault::ENCODE_FAILED, "Desktop refresh did not produce a key frame");
-        }
-        if (encoded->baselineReset) {
-            beginGeneration();
-            repeated = false;
-            update.cursor = cursor.update(source, true);
-        }
-        if (deliveryFrameId == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("Desktop frame sequence exhausted");
-        }
-        update.generation = generation;
-        update.frameId = ++deliveryFrameId;
-        update.baseFrameId = repeated ? contentFrameId : 0;
-        update.changedPixels = repeated ? 0 : changedArea;
-        if (!repeated) {
-            contentFrameId = deliveryFrameId;
-        }
-        pixelsPending = false;
-        if (configurationPending) {
-            auto& configuration = update.configuration.emplace();
-            configuration.set_codec(encoded->codec);
-            configuration.set_width(width);
-            configuration.set_height(height);
-            configuration.set_desktop_optimization_contract(2);
-            configuration.set_continuous_frames(continuousFrames);
-            *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio);
-            configuration.set_session_version(sessionAgreement.version);
-            configuration.set_session_features(sessionAgreement.features);
-            for (const auto& mode : cachedDisplayModes) {
-                auto* advertised = configuration.add_display_modes();
-                advertised->set_width(mode.width);
-                advertised->set_height(mode.height);
-            }
-            configurationPending = false;
-        }
-        update.frame.set_data(encoded->annexB.data(), encoded->annexB.size());
-        update.frame.set_key_frame(encoded->keyFrame);
-        update.frame.set_repeated(repeated);
-        update.frame.set_timestamp_microseconds(encoded->timestampMicroseconds);
-        update.frame.set_encode_microseconds(std::max(1u, DesktopVideoStages::microseconds(encodeStarted, VideoClock::now())));
-        update.frame.set_hardware_encoding(encoder->hardware());
-        update.frame.set_gpu_encoding(gpuEncoding && encoder->gpu());
-        update.frame.set_target_frames_per_second(rate.framesPerSecond);
-        update.frame.set_target_bitrate(rate.bitrate);
-        stages.sourceAge = sourceAge(lastPresentTicks);
-        stages.videoEncode = update.frame.encode_microseconds();
-        stages.coalescedCaptures = std::exchange(coalescedCaptures, 0);
-        update.productionMicroseconds = std::max(update.frame.encode_microseconds(), stages.productionMicroseconds());
-        if (optimizationV2) {
-            writeStages(*update.frame.mutable_stage_timing(), stages);
-        }
-        ++diagnostics.encodedFrames;
-        return finishImmediate(std::move(update));
+        return finishImmediate(finalizeEncodedFrame(std::move(encoded), std::move(update), source,
+                                                    keyRequired, repeated, changedArea,
+                                                    rate, stages, encodeStarted, gpuEncoding && encoder->gpu()));
     } catch (const DesktopChanged& error) {
         discard();
         if (!recovery.restart(VideoClock::now())) {
