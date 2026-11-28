@@ -2,6 +2,7 @@
 #include <stdexcept>
 
 #include "ultraterimal/protocol/automation.protocol.h"
+#include "ultraterimal/protocol/desktop_session.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
 
 void require(bool condition, const char* message) {
@@ -528,6 +529,12 @@ int main() {
         snap.mutable_snapshot_result()->set_display_height(10);
         snap.mutable_snapshot_result()->set_png_data("png");
         require(!protocol::validDesktopSnapshotResult(snap.snapshot_result()), "Snapshot success with non-NONE error accepted");
+
+        const auto dxgiOffer = protocol::desktopSessionCapabilities(true, false);
+        require((dxgiOffer.features() & protocol::kDesktopAudio) != 0, "Audio capability missing");
+        require((dxgiOffer.features() & protocol::kDesktopCustomResolution) == 0, "Custom resolution unexpectedly set for DXGI fallback");
+        const auto iddOffer = protocol::desktopSessionCapabilities(true, true);
+        require((iddOffer.features() & protocol::kDesktopCustomResolution) != 0, "Custom resolution capability missing for IDD");
 
         std::cout << "Protocol bounds, compatibility and channel type checks passed\n";
         return 0;

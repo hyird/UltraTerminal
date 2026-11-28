@@ -154,6 +154,8 @@ function DesktopPanel({
     });
   }
   const [modes, setModes] = useState<{ width: number; height: number }[]>([]);
+  const [customResolutionSupported, setCustomResolutionSupported] =
+    useState(false);
   const [sample, setSample] = useState<DesktopPerformance | null>(null);
   const [bitrate, setBitrate] = useState(0);
   const [canRestart, setCanRestart] = useState(false);
@@ -279,6 +281,7 @@ function DesktopPanel({
     resizingTargetRef.current = null;
     setResizingTarget(null);
     lastAutoResize.current = "";
+    setCustomResolutionSupported(false);
     setAudioState("unsupported");
     resolutionRestored.current = false;
     if (!canvas.current || !cursor.current) return;
@@ -312,7 +315,22 @@ function DesktopPanel({
           );
           reconnect.current.start();
         },
-        setModes,
+        (nextModes, nextCustomResolution = false) => {
+          if (!live) return;
+          setModes(nextModes);
+          setCustomResolutionSupported(nextCustomResolution);
+          if (!nextCustomResolution) {
+            setAutoResolution(false);
+            session.current?.setScaleMode(latestScale.current);
+          } else {
+            const prefRes = latestPreferences.current.resolution;
+            const shouldAuto = prefRes === "auto" || prefRes === null;
+            setAutoResolution(shouldAuto);
+            if (shouldAuto) {
+              session.current?.setScaleMode("fit");
+            }
+          }
+        },
         setBitrate,
         setSample,
         latestMuted.current,
@@ -385,6 +403,7 @@ function DesktopPanel({
   }, []);
   useEffect(() => {
     if (
+      !customResolutionSupported ||
       !autoResolution ||
       !visible ||
       ended ||
@@ -434,6 +453,7 @@ function DesktopPanel({
       window.removeEventListener("resize", schedule);
     };
   }, [
+    customResolutionSupported,
     autoResolution,
     visible,
     ended,
@@ -492,7 +512,7 @@ function DesktopPanel({
                 label="Windows 分辨率"
                 disabled={ended}
                 value={
-                  autoResolution
+                  customResolutionSupported && autoResolution
                     ? "auto"
                     : sample
                       ? `${sample.width}x${sample.height}`
@@ -500,6 +520,7 @@ function DesktopPanel({
                 }
                 onChange={(value) => {
                   if (value === "auto") {
+                    if (!customResolutionSupported) return;
                     resolutionRestored.current = true;
                     lastAutoResize.current = "";
                     setAutoResolution(true);
@@ -519,12 +540,16 @@ function DesktopPanel({
                   }
                 }}
                 items={[
-                  {
-                    id: "auto",
-                    label: sample
-                      ? `跟随窗口 (${sample.width} × ${sample.height})`
-                      : "跟随窗口",
-                  },
+                  ...(customResolutionSupported
+                    ? [
+                        {
+                          id: "auto",
+                          label: sample
+                            ? `跟随窗口 (${sample.width} × ${sample.height})`
+                            : "跟随窗口",
+                        },
+                      ]
+                    : []),
                   ...modes.map((item) => ({
                     id: `${item.width}x${item.height}`,
                     label: `${item.width} × ${item.height}`,
@@ -534,7 +559,10 @@ function DesktopPanel({
             )}
           </>
         )}
-        {(!autoResolution || !entry.ticket.writeControl || !modes.length) && (
+        {(!customResolutionSupported ||
+          !autoResolution ||
+          !entry.ticket.writeControl ||
+          !modes.length) && (
           <Choice
             compact
             label="显示比例"

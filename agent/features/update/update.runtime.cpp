@@ -16,14 +16,20 @@
 #include "platform/platform.transport.h"
 namespace ultraterimal::agent {
 namespace {
-asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::path& configPath, const std::filesystem::path& stagePath, wire::AgentUpdate update) {
+asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path configPath, std::filesystem::path stagePath, wire::AgentUpdate update, std::string& stage) {
+    stage = "load_config";
     auto config = loadConnectionConfig(configPath);
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes, wire::NativeConnect::AGENT_UPDATE);
     ScopedDeadline deadline(loop.executor());
     deadline.arm(std::chrono::minutes(15), [transport] { transport->cancel(); });
     try {
-        co_await transport->connect(loadCredential(config.credentialFile));
+        stage = "load_credential";
+        const auto credential = loadCredential(config.credentialFile);
+        stage = "connect";
+        co_await transport->connect(credential);
+        stage = "send_request";
         co_await transport->send(update.SerializeAsString());
+        stage = "open_stage_file";
         std::ofstream file(stagePath, std::ios::binary | std::ios::trunc);
         std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
         if (!file || !digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
@@ -31,18 +37,21 @@ asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::pa
         }
         std::uint64_t offset = 0;
         while (offset < update.size()) {
+            stage = "receive_chunk";
             const auto bytes = co_await transport->receive();
             wire::AgentUpdateChunk chunk;
             if (bytes.size() > protocol::kUpdateChunkBytes + 64 || !chunk.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())) || !protocol::validUpdateChunk(chunk, offset, update.size())) {
                 throw std::runtime_error("Invalid package chunk");
             }
             // This dedicated updater process performs no desktop or service work.
+            stage = "write_stage_file";
             file.write(chunk.data().data(), static_cast<std::streamsize>(chunk.data().size()));
             if (!file || EVP_DigestUpdate(digest.get(), chunk.data().data(), chunk.data().size()) != 1) {
                 throw std::runtime_error("Cannot stage package chunk");
             }
             offset += chunk.data().size();
         }
+        stage = "verify_digest";
         file.close();
         std::array<unsigned char, 32> hash{};
         unsigned count = 0;
@@ -57,8 +66,10 @@ asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::pa
         if (hex != update.sha256()) {
             throw std::runtime_error("Package digest mismatch");
         }
+        stage = "send_ack";
         co_await transport->send("verified");
         deadline.disarm();
+        stage = "close_transport";
         co_await transport->close();
     } catch (...) {
         deadline.disarm();
@@ -70,18 +81,30 @@ asio::awaitable<void> download(ruvia::event_loop loop, const std::filesystem::pa
 } // namespace
 int runAgentUpdate() {
     PlatformAgentUpdate update;
+    std::string stage = "init";
     try {
         asio::io_context io;
         ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
         ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
         std::exception_ptr failure;
-        asio::co_spawn(attachment.loop().executor(), download(attachment.loop(), update.configPath(), update.stagePath(), update.request()), [&](std::exception_ptr error) { failure = error; attachment.request_stop(); });
+        asio::co_spawn(attachment.loop().executor(), download(attachment.loop(), update.configPath(), update.stagePath(), update.request(), stage), [&](std::exception_ptr error) { failure = error; attachment.request_stop(); });
         attachment.run();
         if (failure) {
             std::rethrow_exception(failure);
         }
+        stage = "install";
         return update.install();
+    } catch (const std::exception& error) {
+        std::cerr << "Agent update failed stage=" << stage << " detail=" << error.what() << "\n";
+        try {
+            std::ofstream diag(update.stagePath().parent_path() / "error.log", std::ios::binary | std::ios::trunc);
+            diag << "stage=" << stage << " detail=" << error.what() << "\n";
+        } catch (...) {
+        }
+        update.failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
+        return 1;
     } catch (...) {
+        std::cerr << "Agent update failed stage=" << stage << "\n";
         update.failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
         return 1;
     }

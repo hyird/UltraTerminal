@@ -258,6 +258,10 @@ function harness(
   const samples: DesktopPerformance[] = [];
   const bitrates: number[] = [];
   const audioStates: DesktopAudioState[] = [];
+  const modeUpdates: {
+    modes: { width: number; height: number }[];
+    customResolution: boolean | undefined;
+  }[] = [];
   const session = new DesktopSession(
     {
       id: "session",
@@ -271,7 +275,7 @@ function harness(
     overlay as unknown as HTMLCanvasElement,
     (status) => statuses.push(status),
     (_hadFrame, retryable) => endings.push(retryable),
-    () => {},
+    (modes, customResolution) => modeUpdates.push({ modes, customResolution }),
     (bitrate) => bitrates.push(bitrate),
     (sample) => samples.push(sample),
     options.initialMuted ?? false,
@@ -366,6 +370,7 @@ function harness(
     decoders,
     audioDecoders,
     audioStates,
+    modeUpdates,
     endings,
     statuses,
     releaseCodecDetection() {
@@ -815,6 +820,27 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
     h.decoders[1].output(0, 512, 256);
     expect(h.samples.at(-1)?.width).toBe(512);
     expect(h.samples.at(-1)?.height).toBe(256);
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("DesktopSession reports customResolution support from VideoConfig sessionFeatures", async () => {
+  const h = harness();
+  try {
+    h.control.push({
+      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+    });
+    h.video.push({
+      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+    });
+    h.config(1, 2, "avc1.42E033", 1280, 800, false, 1);
+    await until(() => h.modeUpdates.length === 1);
+    expect(h.modeUpdates.at(-1)?.customResolution).toBe(false);
+
+    h.config(2, 2, "avc1.42E033", 1920, 1080, false, 1 | 4);
+    await until(() => h.modeUpdates.length === 2);
+    expect(h.modeUpdates.at(-1)?.customResolution).toBe(true);
   } finally {
     await h.dispose();
   }

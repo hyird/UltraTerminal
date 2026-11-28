@@ -117,6 +117,7 @@ export class DesktopSession {
     private ended: (hadFrame: boolean, retryable: boolean) => void,
     private displayModes: (
       modes: { width: number; height: number }[],
+      customResolution?: boolean,
     ) => void = () => {},
     private bitrate: (bitsPerSecond: number) => void = () => {},
     private performanceSample: (sample: DesktopPerformance) => void = () => {},
@@ -647,6 +648,7 @@ export class DesktopSession {
         video.desktopOptimization || video.desktopOptimizationContract === 2;
       const sessionFeatures = integer(video.sessionCapabilities?.features ?? 0);
       this.agentDesktopAudio = (sessionFeatures & 2) !== 0;
+      const customResolution = (sessionFeatures & 4) !== 0;
       this.syncAudioControl();
       const modes = video.displayModes.map((mode) =>
         wire.DisplayMode.create(mode),
@@ -671,6 +673,7 @@ export class DesktopSession {
           width: mode.width,
           height: mode.height,
         })),
+        customResolution,
       );
       if (
         integer(generationId, 1) <= this.generation ||

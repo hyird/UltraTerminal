@@ -546,6 +546,9 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
     state_->duplication->GetDesc(&state_->description);
 }
 DesktopCapture::~DesktopCapture() = default;
+bool DesktopCapture::customModeSupported() const noexcept {
+    return state_->iddCapture != nullptr;
+}
 std::vector<DesktopCapture::DisplayMode> DesktopCapture::displayModes() const {
     ScopedDpiContext dpi;
     std::vector<DisplayMode> modes;

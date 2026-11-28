@@ -63,6 +63,7 @@ void DesktopVideoWorker::discard() {
     }
     activeYuvSlot = 0;
     cachedDisplayModes.clear();
+    cachedCustomModeSupported = false;
     cursor = DesktopCursor{};
     configurationPending = true;
     pixelsPending = false;
@@ -155,7 +156,7 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::
         configuration.set_height(height);
         configuration.set_desktop_optimization_contract(2);
         configuration.set_continuous_frames(continuousFrames);
-        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio);
+        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported);
         configuration.set_session_version(sessionAgreement.version);
         configuration.set_session_features(sessionAgreement.features);
         for (const auto& mode : cachedDisplayModes) {
@@ -278,6 +279,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         if (!capture) {
             capture = std::make_unique<DesktopCapture>(display);
             cachedDisplayModes = capture->displayModes();
+            cachedCustomModeSupported = capture->customModeSupported();
         }
         std::vector<wire::VideoCodec> codecs{wire::AVC};
         for (const auto codec : capabilities.codecs()) {
@@ -388,6 +390,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         if (!encoder || sourceChanged || configurationChanged) {
             encoder = std::make_unique<VideoEncoder>(VideoEncoderConfig{source.width, source.height, rate.bitrate, rate.framesPerSecond, false, codecs}, capture->device());
             cachedDisplayModes = capture->displayModes();
+            cachedCustomModeSupported = capture->customModeSupported();
             width = source.width;
             height = source.height;
             configuredCaptureEpoch = source.captureEpoch;

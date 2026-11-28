@@ -85,13 +85,31 @@ if(ULTRATERIMAL_IDD_SIGN_SHA1)
     set(_idd_sign_args -SignSha1 "${ULTRATERIMAL_IDD_SIGN_SHA1}")
 endif()
 
+set(_version_header "${CMAKE_CURRENT_SOURCE_DIR}/../../../config/version.config.h")
+set(_idd_source_inf "${CMAKE_CURRENT_SOURCE_DIR}/ultraterimal_idd.inf")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_version_header}" "${_idd_source_inf}")
+file(READ "${_version_header}" _version_header_text)
+string(REGEX MATCH "kAgentVersion\\[\\][ \t]*=[ \t]*\"([0-9]+\\.[0-9]+\\.[0-9]+)" _version_match "${_version_header_text}")
+if(NOT _version_match)
+    message(FATAL_ERROR "Failed to parse kAgentVersion from ${_version_header}")
+endif()
+set(_idd_driver_version "${CMAKE_MATCH_1}.0")
+string(TIMESTAMP _idd_driver_date "%m/%d/%Y" UTC)
+file(READ "${_idd_source_inf}" _idd_inf_text)
+string(REGEX REPLACE "(^|\r?\n)DriverVer=[^\r\n]*" "\\1DriverVer=${_idd_driver_date},${_idd_driver_version}" _idd_inf_updated "${_idd_inf_text}")
+if(NOT _idd_inf_updated MATCHES "DriverVer=${_idd_driver_date},${_idd_driver_version}")
+    message(FATAL_ERROR "Failed to update DriverVer in ${_idd_source_inf}")
+endif()
+set(_idd_configured_inf "${CMAKE_CURRENT_BINARY_DIR}/ultraterimal_idd.inf")
+file(WRITE "${_idd_configured_inf}" "${_idd_inf_updated}")
+
 add_custom_command(TARGET ultraterimal-idd-driver POST_BUILD
     COMMAND "${_powershell_exe}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
         -File "${CMAKE_CURRENT_SOURCE_DIR}/stage_idd_package.ps1"
         -DllPath "$<TARGET_FILE:ultraterimal-idd-driver>"
-        -InfPath "${CMAKE_CURRENT_SOURCE_DIR}/ultraterimal_idd.inf"
+        -InfPath "${_idd_configured_inf}"
         -StageDir "${_idd_stage_dir}"
         -Inf2CatExe "${_inf2cat_exe}"
         -SignToolExe "${_signtool_exe}"
         ${_idd_sign_args}
-    COMMENT "Staging and signing Ultraterimal IDD driver package")
+    COMMENT "Staging and signing Ultraterimal IDD driver package (${_idd_driver_version})")

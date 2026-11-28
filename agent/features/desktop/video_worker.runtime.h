@@ -68,6 +68,7 @@ struct DesktopVideoWorker {
     std::array<YuvFrameBuffer, 2> yuvBuffers;
     std::size_t activeYuvSlot = 0;
     std::vector<DesktopCapture::DisplayMode> cachedDisplayModes;
+    bool cachedCustomModeSupported = false;
     DesktopCursor cursor;
     CaptureRecovery recovery;
     DesktopVideoDiagnostics diagnostics;
