@@ -59,28 +59,78 @@ bool browserTiming(const wire::DesktopBrowserTiming& timing) {
            timing.decode_microseconds() <= kMaximumDurationMicroseconds &&
            timing.canvas_submit_microseconds() <= kMaximumDurationMicroseconds;
 }
+bool validUtf8(std::string_view value) noexcept {
+    std::size_t index = 0;
+    while (index < value.size()) {
+        const auto lead = static_cast<unsigned char>(value[index]);
+        if (lead == 0) {
+            return false;
+        }
+        if (lead <= 0x7f) {
+            ++index;
+            continue;
+        }
+        std::size_t length = 0;
+        std::uint32_t codepoint = 0;
+        std::uint32_t minimum = 0;
+        if ((lead & 0xe0) == 0xc0) {
+            length = 2;
+            codepoint = lead & 0x1f;
+            minimum = 0x80;
+        } else if ((lead & 0xf0) == 0xe0) {
+            length = 3;
+            codepoint = lead & 0x0f;
+            minimum = 0x800;
+        } else if ((lead & 0xf8) == 0xf0) {
+            length = 4;
+            codepoint = lead & 0x07;
+            minimum = 0x10000;
+        } else {
+            return false;
+        }
+        if (index + length > value.size()) {
+            return false;
+        }
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            const auto cont = static_cast<unsigned char>(value[index + offset]);
+            if ((cont & 0xc0) != 0x80) {
+                return false;
+            }
+            codepoint = (codepoint << 6) | (cont & 0x3f);
+        }
+        if (codepoint < minimum || codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+            return false;
+        }
+        index += length;
+    }
+    return true;
+}
 } // namespace
 std::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input) {
     bool valid = false;
     const bool noPosition = input.x() == 0 && input.y() == 0;
+    const bool noText = input.text().empty();
     switch (input.kind()) {
     case wire::InputEvent::POINTER_MOVE:
-        valid = input.x() >= 0 && input.y() >= 0 && input.x() < 16384 && input.y() < 16384 && !input.code() && !input.pressed() && !input.wheel_delta();
+        valid = input.x() >= 0 && input.y() >= 0 && input.x() < 16384 && input.y() < 16384 && !input.code() && !input.pressed() && !input.wheel_delta() && noText;
         break;
     case wire::InputEvent::BUTTON:
-        valid = noPosition && input.code() <= 4 && !input.wheel_delta();
+        valid = noPosition && input.code() <= 4 && !input.wheel_delta() && noText;
         break;
     case wire::InputEvent::KEY: {
         const auto code = input.code();
-        valid = validVirtualKeyCode(code) && noPosition && !input.wheel_delta();
+        valid = validVirtualKeyCode(code) && noPosition && !input.wheel_delta() && noText;
         break;
     }
     case wire::InputEvent::WHEEL:
-        valid = noPosition && input.code() <= 1 && !input.pressed() && input.wheel_delta() != 0 && input.wheel_delta() >= -12000 && input.wheel_delta() <= 12000;
+        valid = noPosition && input.code() <= 1 && !input.pressed() && input.wheel_delta() != 0 && input.wheel_delta() >= -12000 && input.wheel_delta() <= 12000 && noText;
         break;
     case wire::InputEvent::RELEASE_ALL:
     case wire::InputEvent::SECURE_ATTENTION:
-        valid = noPosition && !input.code() && !input.pressed() && !input.wheel_delta();
+        valid = noPosition && !input.code() && !input.pressed() && !input.wheel_delta() && noText;
+        break;
+    case wire::InputEvent::TEXT:
+        valid = noPosition && !input.code() && !input.pressed() && !input.wheel_delta() && !input.text().empty() && input.text().size() <= kMaximumInputTextBytes && validUtf8(input.text());
         break;
     default:
         break;

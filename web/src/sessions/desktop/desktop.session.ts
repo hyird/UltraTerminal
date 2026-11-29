@@ -5,12 +5,21 @@ import {
   DesktopMetricsTracker,
   type DesktopMetricsContext,
 } from "./desktop_metrics.session";
-import { DesktopInput } from "./input.session";
+import {
+  DesktopInput,
+  type VirtualModifierSnapshot,
+  type VirtualModifierState,
+} from "./input.session";
+import {
+  type DesktopViewportTransform,
+  type TouchInteractionMode,
+} from "./touch_gesture.protocol";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
 import { DesktopVideoContract, desktopDuration } from "./desktop.protocol";
 import { DesktopAudioPlayer, type DesktopAudioState } from "./audio.session";
 import { DesktopVideoDecoder } from "./video_decoder.session";
+import { DesktopViewport } from "./viewport.session";
 import {
   DesktopVideoDecodeTimeoutError,
   DesktopVideoMessageReservation,
@@ -54,20 +63,15 @@ export class DesktopSession {
   private livenessDeadline: ReturnType<typeof setTimeout> | undefined;
   private readonly source = { width: 0, height: 0 };
   private readonly cursorController: DesktopCursorController;
+  private readonly viewport: DesktopViewport;
   private readonly metrics = new DesktopMetricsTracker();
   private context: CanvasRenderingContext2D;
-  private viewportResize: ResizeObserver | undefined;
   private visibility = new AbortController();
   private displayedFrame = 0;
   private observedFrame = 0;
   private visible = true;
-  private scaleMode: "native" | "fit" = "fit";
-  private resizeSequence = 0;
-  private resizePending = false;
-  private queuedResize: { width: number; height: number } | null = null;
   private lastProbeNonce = 0;
   private lastAcceptedResponseNonce = 0;
-  private resizeDeadline: ReturnType<typeof setTimeout> | undefined;
   private hasDisplayedFrame = false;
   private readonly optimization = new DesktopVideoContract();
   private optimizationV2 = false;
@@ -86,7 +90,20 @@ export class DesktopSession {
   private audioMuted: boolean;
   private serverDesktopAudio = false;
   private agentDesktopAudio = false;
+  private agentTextInput = false;
   private lastSentAudioEnabled: boolean | null = null;
+  private touchMode: TouchInteractionMode = "trackpad";
+  private canvasLocked = false;
+  private shouldPreserveFocus: () => boolean = () => false;
+  private onDragHoldChange: (
+    active: boolean,
+    clientX?: number,
+    clientY?: number,
+  ) => void = () => {};
+  private onStickyModifiersChange: (
+    modifiers: VirtualModifierSnapshot,
+  ) => void = () => {};
+  private onTextInputCapability: (supported: boolean) => void = () => {};
 
   constructor(
     private ticket: DesktopTicket,
@@ -120,15 +137,15 @@ export class DesktopSession {
       this.source,
       ticket.writeControl,
     );
+    this.viewport = new DesktopViewport(
+      canvas,
+      this.source,
+      () => this.cursorController.updateLocal(this.stopped),
+      status,
+      (scale) => this.cursorController.setViewportScale(scale),
+    );
     try {
-      this.viewportResize = new ResizeObserver(() => {
-        this.sizeDesktop();
-        this.cursorController.updateLocal(this.stopped);
-      });
-      this.viewportResize.observe(canvas);
-      this.observePixelRatio();
-      const viewport = canvas.closest("[data-desktop-viewport]");
-      if (viewport) this.viewportResize.observe(viewport);
+      this.viewport.observe(this.visibility.signal);
       this.deadline = setTimeout(() => this.fail("桌面首帧超时", true), 60000);
       document.addEventListener(
         "visibilitychange",
@@ -261,47 +278,82 @@ export class DesktopSession {
       !!body.inputEvent,
     );
   }
+  private readyControlChannel(): Channel | undefined {
+    return this.channels.find((entry) => entry.purpose === 2 && entry.ready);
+  }
+  private canSendResize(): boolean {
+    return (
+      !this.stopped &&
+      this.ticket.writeControl &&
+      !!this.generation &&
+      !!this.readyControlChannel()
+    );
+  }
+  private sendResize(requestId: number, width: number, height: number): void {
+    const channel = this.readyControlChannel();
+    if (channel) {
+      this.send(channel, { desktopResize: { requestId, width, height } });
+    }
+  }
   resize(width: number, height: number): void {
     if (this.stopped || !this.ticket.writeControl) return;
-    if (
-      !Number.isInteger(width) ||
-      !Number.isInteger(height) ||
-      width < 16 ||
-      height < 16 ||
-      width > 4096 ||
-      height > 2160 ||
-      width % 2 ||
-      height % 2
-    )
-      return;
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
+    this.viewport.requestResize(
+      width,
+      height,
+      () => this.canSendResize(),
+      (requestId, w, h) => this.sendResize(requestId, w, h),
     );
-    if (!channel || !this.generation || this.resizePending) {
-      this.queuedResize = { width, height };
-      return;
-    }
-    this.queuedResize = null;
-    this.resizePending = true;
-    const requestId = ++this.resizeSequence;
-    this.status("正在调整远程分辨率…");
-    this.resizeDeadline = setTimeout(() => {
-      this.resizePending = false;
-      const next = this.queuedResize;
-      this.queuedResize = null;
-      if (next) {
-        this.resize(next.width, next.height);
-        return;
-      }
-      this.status("分辨率调整尚未确认，请检查当前画面");
-    }, 15000);
-    this.send(channel, { desktopResize: { requestId, width, height } });
   }
   private flushQueuedResize(): void {
-    if (!this.queuedResize || this.resizePending) return;
-    const next = this.queuedResize;
-    this.queuedResize = null;
-    this.resize(next.width, next.height);
+    this.viewport.flushQueued(
+      () => this.canSendResize(),
+      (requestId, w, h) => this.sendResize(requestId, w, h),
+    );
+  }
+  get supportsTextInput(): boolean {
+    return this.agentTextInput;
+  }
+  setTouchMode(mode: TouchInteractionMode): void {
+    this.touchMode = mode;
+    this.input?.setTouchMode(mode);
+  }
+  setCanvasLocked(locked: boolean): void {
+    this.canvasLocked = locked;
+    this.input?.setCanvasLocked(locked);
+  }
+  resetViewport(): void {
+    this.viewport.resetTransform();
+  }
+  setViewportUiListener(
+    listener: (transform: DesktopViewportTransform) => void,
+  ): void {
+    this.viewport.setTransformListener(listener);
+  }
+  setDragHoldListener(
+    listener: (active: boolean, clientX?: number, clientY?: number) => void,
+  ): void {
+    this.onDragHoldChange = listener;
+  }
+  setStickyModifiersListener(
+    listener: (modifiers: VirtualModifierSnapshot) => void,
+  ): void {
+    this.onStickyModifiersChange = listener;
+  }
+  setTextInputCapabilityListener(listener: (supported: boolean) => void): void {
+    this.onTextInputCapability = listener;
+    listener(this.agentTextInput);
+  }
+  setFocusPreserver(preserver: () => boolean): void {
+    this.shouldPreserveFocus = preserver;
+  }
+  setVirtualModifier(codeName: string, state: VirtualModifierState): void {
+    this.input?.setVirtualModifier(codeName, state);
+  }
+  tapVirtualKey(codeName: string): boolean {
+    return !!this.input?.tapVirtualKey(codeName);
+  }
+  sendText(text: string): boolean {
+    return !!this.input?.sendText(text, this.agentTextInput);
   }
   shortcut(id: string): boolean {
     if (this.stopped || !this.visible || !this.ticket.writeControl)
@@ -346,7 +398,7 @@ export class DesktopSession {
     if (!visible) {
       this.input?.release();
     } else {
-      this.sizeDesktop();
+      this.viewport.sizeDesktop();
       this.cursorController.updateLocal(this.stopped);
     }
     this.syncAudioControl();
@@ -511,24 +563,14 @@ export class DesktopSession {
           generationId ||
           frameId ||
           baseFrameId ||
-          requestId > this.resizeSequence
+          !this.viewport.handleResizeResult(
+            requestId,
+            !!result.applied,
+            () => this.canSendResize(),
+            (nextId, w, h) => this.sendResize(nextId, w, h),
+          )
         )
           throw new Error("Invalid resize result");
-        if (requestId === this.resizeSequence) {
-          clearTimeout(this.resizeDeadline);
-          this.resizePending = false;
-          const next = this.queuedResize;
-          this.queuedResize = null;
-          if (next) {
-            this.resize(next.width, next.height);
-            return;
-          }
-          this.status(
-            result.applied
-              ? "分辨率已应用，正在更新画面…"
-              : "Windows 未能应用此分辨率，原会话保持连接",
-          );
-        }
         return;
       }
       if (
@@ -592,6 +634,8 @@ export class DesktopSession {
       const sessionFeatures = integer(video.sessionCapabilities?.features ?? 0);
       this.agentDesktopAudio = (sessionFeatures & 2) !== 0;
       const customResolution = (sessionFeatures & 4) !== 0;
+      this.agentTextInput = (sessionFeatures & 8) !== 0;
+      this.onTextInputCapability(this.agentTextInput);
       this.syncAudioControl();
       const modes = video.displayModes.map((mode) =>
         wire.DisplayMode.create(mode),
@@ -671,16 +715,11 @@ export class DesktopSession {
       this.displayedFrame = this.observedFrame = 0;
       this.frame = 0;
       this.displayedContentFrame = 0;
-      this.source.width = video.width;
-      this.source.height = video.height;
-      if (!this.hasDisplayedFrame) {
-        this.canvas.width = video.width;
-        this.canvas.height = video.height;
-      }
-      this.canvas.dataset.sourceWidth = String(video.width);
-      this.canvas.dataset.sourceHeight = String(video.height);
-      this.sizeDesktop();
-      this.cursorController.updateLocal(this.stopped);
+      this.viewport.applySourceDimensions(
+        video.width,
+        video.height,
+        this.hasDisplayedFrame,
+      );
       this.status("已收到视频配置，等待检查解码支持…");
       const probeResult = await this.videoDecoder.configureForGeneration({
         generation: generationId,
@@ -834,7 +873,7 @@ export class DesktopSession {
         }
         this.context.drawImage(frame, 0, 0);
         if (canvasResized) {
-          this.sizeDesktop();
+          this.viewport.sizeDesktop();
           this.cursorController.updateLocal(this.stopped);
         }
       }
@@ -919,54 +958,8 @@ export class DesktopSession {
       () => this.publishBitrate(),
     );
   }
-  private sizeDesktop(): void {
-    const stage = this.canvas.parentElement;
-    if (!stage) return;
-    // CSS pixels already include OS scaling and browser zoom. Cancel that
-    // scale so each decoded pixel occupies one physical display pixel.
-    const ratio = window.devicePixelRatio || 1;
-    const viewport = stage.parentElement;
-    let width = this.source.width / ratio;
-    let height = this.source.height / ratio;
-    if (this.scaleMode === "fit" && viewport && width && height) {
-      if (!viewport.clientWidth || !viewport.clientHeight) return;
-      const scale = Math.min(
-        viewport.clientWidth / width,
-        viewport.clientHeight / height,
-      );
-      width *= scale;
-      height *= scale;
-      // Snap sub-2px rounding seams (from even-pixel video dimensions) flush to
-      // the viewport so auto-fit mode leaves zero black border lines.
-      if (
-        Math.abs(width - viewport.clientWidth) <= 2 &&
-        Math.abs(height - viewport.clientHeight) <= 2
-      ) {
-        width = viewport.clientWidth;
-        height = viewport.clientHeight;
-      }
-    }
-    stage.style.width = `${width}px`;
-    stage.style.height = `${height}px`;
-  }
   setScaleMode(mode: "native" | "fit"): void {
-    this.scaleMode = mode;
-    this.sizeDesktop();
-    this.cursorController.updateLocal(this.stopped);
-  }
-  private observePixelRatio(): void {
-    const query = window.matchMedia(
-      `(resolution: ${window.devicePixelRatio}dppx)`,
-    );
-    query.addEventListener(
-      "change",
-      () => {
-        this.sizeDesktop();
-        this.cursorController.updateLocal(this.stopped);
-        this.observePixelRatio();
-      },
-      { once: true, signal: this.visibility.signal },
-    );
+    this.viewport.setScaleMode(mode);
   }
   private completeStartup(): void {
     if (
@@ -1003,6 +996,25 @@ export class DesktopSession {
       },
       this.source,
       () => channel.socket.bufferedAmount > 2048,
+      {
+        cursor: {
+          getPosition: () => this.cursorController.getTouchCursorPosition(),
+          setPosition: (x, y) =>
+            this.cursorController.setTouchCursorPosition(x, y),
+          setVisible: (visible) =>
+            this.cursorController.setTouchCursorVisible(visible),
+        },
+        touchMode: this.touchMode,
+        canvasLocked: this.canvasLocked,
+        getViewportTransform: () => this.viewport.getTransform(),
+        setViewportTransform: (next) => this.viewport.applyTransform(next),
+        getViewportMetrics: () => this.viewport.getMetrics(),
+        shouldPreserveFocus: () => this.shouldPreserveFocus(),
+        onDragHoldChange: (active, clientX, clientY) =>
+          this.onDragHoldChange(active, clientX, clientY),
+        onStickyModifiersChange: (modifiers) =>
+          this.onStickyModifiersChange(modifiers),
+      },
     );
   }
   private armLivenessDeadline(): void {
@@ -1055,13 +1067,12 @@ export class DesktopSession {
     this.writers.clear();
     this.input?.dispose();
     this.input = null;
-    this.viewportResize?.disconnect();
+    this.viewport.dispose();
     this.visibility.abort();
     this.metrics.clear();
     clearTimeout(this.deadline);
     clearTimeout(this.livenessDeadline);
     this.livenessDeadline = undefined;
-    clearTimeout(this.resizeDeadline);
     for (const { socket, receive } of this.channels) {
       receive.close();
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;

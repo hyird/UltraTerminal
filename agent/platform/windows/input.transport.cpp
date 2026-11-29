@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -165,13 +166,28 @@ struct DesktopInput::State {
             throw std::logic_error("Desktop input belongs to its creating thread");
         }
     }
-    bool submitOrMarkStale(INPUT input) {
-        if (input.type == INPUT_MOUSE) {
-            input.mi.dwExtraInfo = kDesktopInputMarker;
+    bool submitBatchOrMarkStale(std::span<const INPUT> batch) {
+        if (batch.empty()) {
+            return true;
+        }
+        std::array<INPUT, 4> local{};
+        std::vector<INPUT> heap;
+        INPUT* mutableData = nullptr;
+        if (batch.size() <= local.size()) {
+            std::copy(batch.begin(), batch.end(), local.begin());
+            mutableData = local.data();
+        } else {
+            heap.assign(batch.begin(), batch.end());
+            mutableData = heap.data();
+        }
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            if (mutableData[i].type == INPUT_MOUSE) {
+                mutableData[i].mi.dwExtraInfo = kDesktopInputMarker;
+            }
         }
         {
             const auto dpi = requireDpiContext();
-            if (SendInput(1, &input, sizeof(input)) == 1) {
+            if (SendInput(static_cast<UINT>(batch.size()), mutableData, sizeof(INPUT)) == static_cast<UINT>(batch.size())) {
                 return true;
             }
         }
@@ -198,6 +214,9 @@ struct DesktopInput::State {
             return false;
         }
         throw std::runtime_error("Windows rejected desktop input");
+    }
+    bool submitOrMarkStale(INPUT input) {
+        return submitBatchOrMarkStale(std::span<const INPUT>(&input, 1));
     }
     void release() {
         requireThread();
@@ -327,6 +346,58 @@ struct DesktopInput::State {
             input.mi.mouseData = static_cast<DWORD>(event.wheel_delta());
             (void)submitOrMarkStale(input);
             break;
+        case wire::InputEvent::TEXT: {
+            const auto wide = tryUtf8ToWide(event.text());
+            if (!wide) {
+                throw std::invalid_argument("Invalid UTF-8 text input");
+            }
+            const auto sendUnicodeBatch = [&](const wchar_t* units, std::size_t count) {
+                std::array<INPUT, 4> seq{};
+                for (std::size_t i = 0; i < count; ++i) {
+                    seq[i].type = INPUT_KEYBOARD;
+                    seq[i].ki.wScan = static_cast<WORD>(units[i]);
+                    seq[i].ki.dwFlags = KEYEVENTF_UNICODE;
+                    seq[i].ki.dwExtraInfo = kDesktopInputMarker;
+                    seq[count + i].type = INPUT_KEYBOARD;
+                    seq[count + i].ki.wScan = static_cast<WORD>(units[i]);
+                    seq[count + i].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                    seq[count + i].ki.dwExtraInfo = kDesktopInputMarker;
+                }
+                return submitBatchOrMarkStale(std::span<const INPUT>(seq.data(), count * 2));
+            };
+            const auto sendVirtualKeyTap = [&](std::uint32_t vk) {
+                const std::array<INPUT, 2> seq{keyInput(vk, true), keyInput(vk, false)};
+                return submitBatchOrMarkStale(seq);
+            };
+            for (std::size_t i = 0; i < wide->size(); ++i) {
+                const wchar_t ch = (*wide)[i];
+                if (ch == L'\r') {
+                    if (i + 1 < wide->size() && (*wide)[i + 1] == L'\n') {
+                        ++i;
+                    }
+                    if (!sendVirtualKeyTap(VK_RETURN)) {
+                        return;
+                    }
+                } else if (ch == L'\n') {
+                    if (!sendVirtualKeyTap(VK_RETURN)) {
+                        return;
+                    }
+                } else if (ch == L'\t') {
+                    if (!sendVirtualKeyTap(VK_TAB)) {
+                        return;
+                    }
+                } else if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < wide->size() && (*wide)[i + 1] >= 0xDC00 && (*wide)[i + 1] <= 0xDFFF) {
+                    const wchar_t pair[2]{ch, (*wide)[i + 1]};
+                    if (!sendUnicodeBatch(pair, 2)) {
+                        return;
+                    }
+                    ++i;
+                } else if (!sendUnicodeBatch(&ch, 1)) {
+                    return;
+                }
+            }
+            break;
+        }
         default:
             throw std::invalid_argument("Unsupported desktop input event");
         }

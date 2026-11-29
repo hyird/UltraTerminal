@@ -56,3 +56,77 @@ export function virtualKey(code: string): number | undefined {
     return 0x6f + Number(code.slice(1));
   return Object.hasOwn(keys, code) ? keys[code] : undefined;
 }
+
+const asciiMap: Readonly<Record<string, { code: number; shift: boolean }>> = {
+  " ": { code: 0x20, shift: false },
+  "\n": { code: 0x0d, shift: false },
+  "\r": { code: 0x0d, shift: false },
+  "\t": { code: 0x09, shift: false },
+  "!": { code: 0x31, shift: true },
+  "@": { code: 0x32, shift: true },
+  "#": { code: 0x33, shift: true },
+  $: { code: 0x34, shift: true },
+  "%": { code: 0x35, shift: true },
+  "^": { code: 0x36, shift: true },
+  "&": { code: 0x37, shift: true },
+  "*": { code: 0x38, shift: true },
+  "(": { code: 0x39, shift: true },
+  ")": { code: 0x30, shift: true },
+  ";": { code: 0xba, shift: false },
+  ":": { code: 0xba, shift: true },
+  "=": { code: 0xbb, shift: false },
+  "+": { code: 0xbb, shift: true },
+  ",": { code: 0xbc, shift: false },
+  "<": { code: 0xbc, shift: true },
+  "-": { code: 0xbd, shift: false },
+  _: { code: 0xbd, shift: true },
+  ".": { code: 0xbe, shift: false },
+  ">": { code: 0xbe, shift: true },
+  "/": { code: 0xbf, shift: false },
+  "?": { code: 0xbf, shift: true },
+  "`": { code: 0xc0, shift: false },
+  "~": { code: 0xc0, shift: true },
+  "[": { code: 0xdb, shift: false },
+  "{": { code: 0xdb, shift: true },
+  "\\": { code: 0xdc, shift: false },
+  "|": { code: 0xdc, shift: true },
+  "]": { code: 0xdd, shift: false },
+  "}": { code: 0xdd, shift: true },
+  "'": { code: 0xde, shift: false },
+  '"': { code: 0xde, shift: true },
+};
+
+export function asciiKeyStroke(
+  char: string,
+): { code: number; shift: boolean } | null {
+  if (char.length !== 1) return null;
+  const cp = char.charCodeAt(0);
+  if (cp >= 0x61 && cp <= 0x7a) return { code: cp - 32, shift: false };
+  if (cp >= 0x41 && cp <= 0x5a) return { code: cp, shift: true };
+  if (cp >= 0x30 && cp <= 0x39) return { code: cp, shift: false };
+  return Object.hasOwn(asciiMap, char) ? (asciiMap[char] ?? null) : null;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function chunkUtf8Text(text: string, maxBytes = 512): string[] {
+  const sanitized = text.replaceAll("\0", "");
+  if (!sanitized) return [];
+  const limit = Math.max(4, maxBytes);
+  const chunks: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+  for (const ch of sanitized) {
+    const size = utf8Encoder.encode(ch).length;
+    if (currentBytes + size > limit && current) {
+      chunks.push(current);
+      current = ch;
+      currentBytes = size;
+    } else {
+      current += ch;
+      currentBytes += size;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}

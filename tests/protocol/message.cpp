@@ -288,6 +288,44 @@ int main() {
         require(protocol::validateInputEvent(input).has_value(), "Release all rejected");
         input.set_pressed(true);
         require(!protocol::validateInputEvent(input), "Noncanonical release accepted");
+        input.Clear();
+        input.set_kind(wire::InputEvent::TEXT);
+        require(!protocol::validateInputEvent(input), "Empty text input accepted");
+        input.set_text("hello 世界 \xF0\x9F\x9A\x80");
+        require(protocol::validateInputEvent(input).has_value(), "Valid UTF-8 text input rejected");
+        {
+            wire::Envelope textEnvelope;
+            textEnvelope.set_protocol_version(protocol::kVersion);
+            textEnvelope.set_sequence(1);
+            textEnvelope.set_session_id("session");
+            textEnvelope.set_channel_id("input");
+            textEnvelope.set_generation(1);
+            *textEnvelope.mutable_input_event() = input;
+            const auto encodedText = protocol::encodeMessage(textEnvelope);
+            require(encodedText.has_value(), "Valid text input envelope rejected");
+            const auto decodedText = protocol::decodeMessage(*encodedText);
+            require(decodedText && decodedText->input_event().kind() == wire::InputEvent::TEXT && decodedText->input_event().text() == input.text(),
+                    "Text input did not survive wire round trip");
+        }
+        input.set_text(std::string(protocol::kMaximumInputTextBytes + 1, 'a'));
+        require(!protocol::validateInputEvent(input), "Oversized text input accepted");
+        input.set_text(std::string("a\0b", 3));
+        require(!protocol::validateInputEvent(input), "NUL byte in text input accepted");
+        input.set_text("\xFF\xFE");
+        require(!protocol::validateInputEvent(input), "Invalid UTF-8 text input accepted");
+        input.set_text("\xED\xA0\x80");
+        require(!protocol::validateInputEvent(input), "UTF-16 surrogate in UTF-8 text input accepted");
+        input.set_text("ok");
+        input.set_x(1);
+        require(!protocol::validateInputEvent(input), "Text input with coordinates accepted");
+        input.set_x(0);
+        input.set_code(0x41);
+        require(!protocol::validateInputEvent(input), "Text input with key code accepted");
+        input.Clear();
+        input.set_kind(wire::InputEvent::KEY);
+        input.set_code(0x41);
+        input.set_text("unexpected");
+        require(!protocol::validateInputEvent(input), "Key event with text payload accepted");
         wire::Envelope login;
         login.set_protocol_version(protocol::kVersion);
         login.set_sequence(1);
@@ -531,8 +569,10 @@ int main() {
         const auto dxgiOffer = protocol::desktopSessionCapabilities(true, false);
         require((dxgiOffer.features() & protocol::kDesktopAudio) != 0, "Audio capability missing");
         require((dxgiOffer.features() & protocol::kDesktopCustomResolution) == 0, "Custom resolution unexpectedly set for DXGI fallback");
-        const auto iddOffer = protocol::desktopSessionCapabilities(true, true);
+        require((dxgiOffer.features() & protocol::kDesktopTextInput) == 0, "Text input unexpectedly set when omitted");
+        const auto iddOffer = protocol::desktopSessionCapabilities(true, true, true);
         require((iddOffer.features() & protocol::kDesktopCustomResolution) != 0, "Custom resolution capability missing for IDD");
+        require((iddOffer.features() & protocol::kDesktopTextInput) != 0, "Text input capability missing when advertised");
 
         video.mutable_video_frame()->set_data(std::string(8192, 'v'));
         video.mutable_video_frame()->set_target_bitrate(8000000);

@@ -16,6 +16,7 @@ inline constexpr std::size_t kMaximumControlBytes = 64 * 1024;
 inline constexpr int kMaximumProtoRecursionDepth = 32;
 inline constexpr std::uint32_t kMaximumTerminalColumns = 1000;
 inline constexpr std::uint32_t kMaximumTerminalRows = 500;
+inline constexpr std::size_t kMaximumInputTextBytes = 512;
 enum class MessageError { kTooLarge,
                           kMalformed,
                           kVersion,
