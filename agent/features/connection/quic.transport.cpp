@@ -213,6 +213,11 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             }
             const auto endpoint = selected->endpoint();
             self->socket.open(endpoint.protocol());
+            {
+                asio::error_code bufferError;
+                self->socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
+                self->socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+            }
             self->socket.connect(endpoint, error);
             if (error) {
                 self->cancel();

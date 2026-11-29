@@ -167,6 +167,110 @@ void weakNetworkSevereStallBackoff() {
     require(flow.rate().bitrate <= before * 2 / 3, "Severe saturated stall did not trigger immediate bitrate backoff");
 }
 
+void ackCompressionDoesNotInflateDeliveryRate() {
+    // Pairs of ACK arrivals compressed to 6ms apart during a ~10 Mbps stream must
+    // not let short-interval bursts spike delivery_bps to 30-55 Mbps.
+    DesktopFrameFlow flow;
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(12ms, now);
+    std::uint64_t id = 0;
+    flow.sent(1, ++id, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, id, 1000, 0, now + 13ms, false, 128), "ACK compression baseline failed");
+    now += 40ms;
+    for (unsigned pair = 0; pair < 30; ++pair) {
+        const auto firstSent = now;
+        flow.observeFrame(FrameType::kVideo, 42000, 1920 * 1080, 10ms);
+        flow.sent(1, ++id, firstSent, 42000, FrameType::kVideo);
+        const auto firstId = id;
+        const auto secondSent = now + 33ms;
+        flow.observeFrame(FrameType::kVideo, 42000, 1920 * 1080, 10ms);
+        flow.sent(1, ++id, secondSent, 42000, FrameType::kVideo);
+        const auto secondId = id;
+        require(flow.acknowledge(1, firstId, 1000, 0, secondSent + 12ms, false, 128), "Compressed pair first ACK failed");
+        require(flow.acknowledge(1, secondId, 1000, 0, secondSent + 18ms, false, 128), "Compressed pair second ACK failed");
+        now += 66ms;
+    }
+    const auto estimatedBps = static_cast<std::uint64_t>(flow.snapshot(now).deliveryBytesPerSecond) * 8;
+    std::cout << "ack_compression_delivery_bps=" << estimatedBps << '\n';
+    require(estimatedBps > 0 && estimatedBps <= 14000000, "Compressed 6ms ACK pairs inflated delivery estimate");
+}
+
+void singleStallWaveDoesNotTripleSlash() {
+    // Multiple frames already in flight before a stall clear in one burst; only
+    // one backoff wave should apply instead of stacking (2/3)^3 on the same flight.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(2274, 1230), "2274x1230 geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(12ms, now);
+    flow.sent(1, 1, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, 1, 1000, 0, now + 13ms, false, 128), "Single wave baseline ACK failed");
+    now += 50ms;
+    const auto before = flow.rate().bitrate;
+    flow.sent(1, 2, now, 90000, FrameType::kVideo);
+    flow.sent(1, 3, now + 20ms, 90000, FrameType::kVideo);
+    flow.sent(1, 4, now + 40ms, 90000, FrameType::kVideo);
+    require(flow.acknowledge(1, 2, 1000, 0, now + 1200ms, false, 128), "Stalled frame 2 ACK failed");
+    require(flow.acknowledge(1, 3, 1000, 0, now + 1205ms, false, 128), "Stalled frame 3 ACK failed");
+    require(flow.acknowledge(1, 4, 1000, 0, now + 1210ms, false, 128), "Stalled frame 4 ACK failed");
+    const auto after = flow.rate().bitrate;
+    std::cout << "single_stall_wave before=" << before << " after=" << after << '\n';
+    require(after <= before * 2 / 3 && after >= before / 2, "Single stall wave over-cut or under-cut bitrate");
+    require(flow.setGeometry(2280, 1230), "Nearby resize rejected");
+    require(flow.rate().bitrate == after, "Resize discarded learned congestion ceiling");
+}
+
+void cliffLinkAvoidsPeriodicSawtooth() {
+    // Model a 2274x1230 link with 12ms RTT whose UDP path stalls for 1.5s whenever
+    // offered bitrate crosses 15.5 Mbps. Continuous dragging must learn the safe
+    // ceiling instead of rebounding into 19.6 Mbps every ~9 seconds.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(2274, 1230), "2274x1230 cliff geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(12ms, now);
+    std::uint64_t id = 0;
+    flow.sent(1, ++id, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, id, 1000, 0, now + 13ms, false, 128), "Cliff baseline ACK failed");
+    now += 40ms;
+    struct PendingAck {
+        std::uint64_t frame;
+        DesktopFrameFlow::Clock::time_point due;
+    };
+    std::deque<PendingAck> acks;
+    DesktopFrameFlow::Clock::time_point encodeAt = now, stallUntil{};
+    unsigned stalls = 0;
+    std::uint64_t windowBytes = 0;
+    auto windowStart = now;
+    const auto end = now + 45s;
+    while (now < end) {
+        while (!acks.empty() && acks.front().due <= now) {
+            require(flow.acknowledge(1, acks.front().frame, 1000, 0, now, false, 128), "Cliff ACK failed");
+            acks.pop_front();
+        }
+        if (now - windowStart >= 1s) {
+            windowBytes = 0;
+            windowStart = now;
+        }
+        if (now >= encodeAt && flow.canEncode(now)) {
+            const auto rate = flow.rate();
+            const auto bytes = std::max(1000u, rate.bitrate / (8 * rate.framesPerSecond));
+            flow.observeFrame(FrameType::kVideo, bytes, 2274 * 1230, 15ms);
+            flow.sent(1, ++id, now, bytes, FrameType::kVideo);
+            windowBytes += bytes;
+            if (now >= stallUntil && windowBytes * 8 > 15500000ull) {
+                stallUntil = now + 1500ms;
+                ++stalls;
+            }
+            const auto due = std::max(now + 14ms, stallUntil);
+            acks.push_back({id, acks.empty() ? due : std::max(due, acks.back().due)});
+            encodeAt = now + std::chrono::microseconds(1000000 / rate.framesPerSecond);
+        }
+        now += 1ms;
+    }
+    std::cout << "cliff_45s stalls=" << stalls << " bitrate=" << flow.rate().bitrate << " fps=" << flow.rate().framesPerSecond << '\n';
+    require(stalls <= 2, "Cliff link sawtoothed into repeated periodic stalls");
+    require(flow.rate().bitrate >= 8000000u && flow.rate().bitrate <= 15500000u, "Cliff link did not stabilize below the cliff");
+}
+
 } // namespace
 int main() {
     try {
@@ -175,6 +279,9 @@ int main() {
         normalVbvAfterBurst();
         resolutionRecommendedBitrates();
         weakNetworkSevereStallBackoff();
+        ackCompressionDoesNotInflateDeliveryRate();
+        singleStallWaveDoesNotTripleSlash();
+        cliffLinkAvoidsPeriodicSawtooth();
         auto now = DesktopFrameFlow::Clock::time_point{1s};
         DesktopFrameFlow flow;
         DesktopFrameFlow motionCredit;

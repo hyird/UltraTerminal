@@ -55,6 +55,11 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             return SSL_TLSEXT_ERR_OK; }, this);
         const asio::ip::udp::endpoint endpoint(asio::ip::make_address(config.nativeAddress), config.nativePort);
         socket.open(endpoint.protocol());
+        {
+            asio::error_code bufferError;
+            socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
+            socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+        }
         socket.bind(endpoint);
         socket.non_blocking(true);
         auto descriptor = socket.native_handle();
