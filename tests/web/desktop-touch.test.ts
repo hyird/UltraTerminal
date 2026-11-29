@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ultraterimal } from "../../web/src/generated/session";
 import {
+  DesktopImeProxy,
   asciiKeyStroke,
   chunkUtf8Text,
 } from "../../web/src/sessions/desktop/input.protocol";
@@ -392,4 +393,123 @@ test("DesktopInput handles trackpad gestures, direct touch, pinch zoom, and Unic
   } finally {
     env.restore();
   }
+});
+
+test("DesktopImeProxy deduplicates compositionend+input, trailing IME updates, and Enter/Tab double delivery", () => {
+  let value = "";
+  const texts: string[] = [];
+  const keys: string[] = [];
+  const scheduled = new Map<number, () => void>();
+  let nextTimerId = 1;
+  const runScheduled = () => {
+    for (const [id, cb] of [...scheduled.entries()]) {
+      scheduled.delete(id);
+      cb();
+    }
+  };
+
+  const proxy = new DesktopImeProxy({
+    readValue: () => value,
+    writeValue: (next) => {
+      value = next;
+    },
+    onText: (text) => texts.push(text),
+    onTapKey: (code) => keys.push(code),
+    scheduleTask: (cb) => {
+      const id = nextTimerId++;
+      scheduled.set(id, cb);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    cancelTask: (handle) => {
+      scheduled.delete(handle as unknown as number);
+    },
+  });
+
+  // 1. Desktop Chrome composition: input(isComposing=true) -> compositionend -> deferred flush.
+  proxy.handleCompositionStart();
+  value = "ni";
+  proxy.handleInput({ isComposing: true, inputType: "insertCompositionText" });
+  value = "你好";
+  proxy.handleInput({ isComposing: true, inputType: "insertCompositionText" });
+  proxy.handleCompositionEnd("你好");
+  // Must NOT synchronously mutate textarea.value inside compositionend (breaks Android Gboard InputConnection).
+  expect(value).toBe("你好");
+  runScheduled();
+  expect(texts).toEqual(["你好"]);
+  expect(value).toBe("");
+
+  // 2. Safari / Android WebView: compositionend followed by insertFromComposition and duplicate input.
+  texts.length = 0;
+  proxy.handleCompositionStart();
+  value = "世界";
+  proxy.handleCompositionEnd("世界");
+  proxy.handleInput({
+    isComposing: false,
+    inputType: "insertFromComposition",
+  });
+  proxy.handleInput({
+    isComposing: false,
+    inputType: "insertText",
+  });
+  value = "世界 ";
+  proxy.handleInput({ isComposing: false, inputType: "insertText" });
+  runScheduled();
+  expect(texts).toEqual(["世界", " "]);
+  expect(value).toBe("");
+
+  // 3. Compositionend before value updates (preedit -> committed value on trailing input).
+  texts.length = 0;
+  proxy.handleCompositionStart();
+  value = "zh";
+  proxy.handleCompositionEnd("中文");
+  value = "中文";
+  proxy.handleInput({
+    isComposing: false,
+    inputType: "insertFromComposition",
+  });
+  runScheduled();
+  expect(texts).toEqual(["中文"]);
+
+  // 4. Mobile Enter/Tab keydown followed by textarea newline/tab input must not trigger twice.
+  texts.length = 0;
+  keys.length = 0;
+  proxy.handleKeyDown({ key: "Enter" });
+  value = "\n";
+  proxy.handleInput({ isComposing: false, inputType: "insertLineBreak" });
+  proxy.handleKeyDown({ key: "Tab" });
+  value = "\n\t";
+  proxy.handleInput({ isComposing: false, inputType: "insertText" });
+  runScheduled();
+  expect(keys).toEqual(["Enter", "Tab"]);
+  expect(texts).toEqual([]);
+  expect(value).toBe("");
+
+  // 5. Backspace deleting from un-cleared buffer must not re-send remaining prefix.
+  texts.length = 0;
+  keys.length = 0;
+  value = "a";
+  proxy.handleInput({ isComposing: false, inputType: "insertText" });
+  value = "ab";
+  proxy.handleInput({ isComposing: false, inputType: "insertText" });
+  proxy.handleKeyDown({ key: "Backspace" });
+  value = "a";
+  proxy.handleInput({ isComposing: false, inputType: "deleteContentBackward" });
+  runScheduled();
+  expect(texts).toEqual(["a", "b"]);
+  expect(keys).toEqual(["Backspace"]);
+  expect(value).toBe("");
+
+  // 6. Fast back-to-back compositions before deferred clear runs.
+  texts.length = 0;
+  proxy.handleCompositionStart();
+  value = "第一";
+  proxy.handleCompositionEnd("第一");
+  proxy.handleCompositionStart();
+  value = "第一第二";
+  proxy.handleCompositionEnd("第二");
+  runScheduled();
+  expect(texts).toEqual(["第一", "第二"]);
+  expect(value).toBe("");
+
+  proxy.reset();
 });

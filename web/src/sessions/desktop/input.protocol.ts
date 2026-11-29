@@ -130,3 +130,217 @@ export function chunkUtf8Text(text: string, maxBytes = 512): string[] {
   if (current) chunks.push(current);
   return chunks;
 }
+
+export interface DesktopImeInputEvent {
+  isComposing?: boolean;
+  inputType?: string;
+}
+
+export interface DesktopImeKeyEvent {
+  key: string;
+  isComposing?: boolean;
+  preventDefault?: () => void;
+}
+
+export interface DesktopImeProxyOptions {
+  readValue: () => string;
+  writeValue: (value: string) => void;
+  onText: (text: string) => void;
+  onTapKey: (codeName: string) => void;
+  scheduleTask?: (callback: () => void) => ReturnType<typeof setTimeout>;
+  cancelTask?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+type SuppressedTextareaKey = "Enter" | "Tab" | "Backspace";
+
+function commonPrefixLength(a: string, b: string): number {
+  const limit = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+// Reconciles compositionend + input ordering differences across mobile/desktop IMEs
+// and suppresses duplicate Enter/Tab/Backspace events without mutating textarea.value mid-composition.
+export class DesktopImeProxy {
+  private composing = false;
+  private flushedValue = "";
+  private pendingComposition = false;
+  private pendingCompositionData = "";
+  private suppressedKey: SuppressedTextareaKey | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly scheduleTask: (
+    callback: () => void,
+  ) => ReturnType<typeof setTimeout>;
+  private readonly cancelTask: (handle: ReturnType<typeof setTimeout>) => void;
+
+  constructor(private readonly options: DesktopImeProxyOptions) {
+    this.scheduleTask =
+      options.scheduleTask ??
+      ((callback) => globalThis.setTimeout(callback, 0));
+    this.cancelTask =
+      options.cancelTask ?? ((handle) => globalThis.clearTimeout(handle));
+  }
+
+  handleCompositionStart(): void {
+    this.clearTimer();
+    if (this.pendingComposition) {
+      const added = this.consumeUnflushedText(this.options.readValue(), true);
+      if (added) this.options.onText(added);
+    } else {
+      this.flushedValue = this.options.readValue();
+    }
+    this.suppressedKey = null;
+    this.composing = true;
+  }
+
+  handleCompositionEnd(data = ""): void {
+    this.composing = false;
+    this.pendingComposition = true;
+    this.pendingCompositionData = data;
+    this.scheduleFlushAndClear();
+  }
+
+  handleInput(event: DesktopImeInputEvent = {}): void {
+    if (this.composing || event.isComposing) return;
+    const value = this.options.readValue();
+    const prefixLen = commonPrefixLength(this.flushedValue, value);
+    const added = value.slice(prefixLen);
+
+    if (this.suppressedKey === "Enter") {
+      if (
+        event.inputType === "insertLineBreak" ||
+        added === "\n" ||
+        added === "\r\n" ||
+        added === "\r"
+      ) {
+        this.suppressedKey = null;
+        this.flushedValue = value;
+        this.pendingComposition = false;
+        this.pendingCompositionData = "";
+        this.scheduleFlushAndClear();
+        return;
+      }
+    } else if (this.suppressedKey === "Tab") {
+      if (added === "\t") {
+        this.suppressedKey = null;
+        this.flushedValue = value;
+        this.pendingComposition = false;
+        this.pendingCompositionData = "";
+        this.scheduleFlushAndClear();
+        return;
+      }
+    } else if (this.suppressedKey === "Backspace") {
+      if (
+        event.inputType?.startsWith("delete") ||
+        (value.length < this.flushedValue.length && prefixLen === value.length)
+      ) {
+        this.suppressedKey = null;
+        this.flushedValue = value;
+        this.pendingComposition = false;
+        this.pendingCompositionData = "";
+        this.scheduleFlushAndClear();
+        return;
+      }
+    }
+    this.suppressedKey = null;
+
+    if (value.length < this.flushedValue.length && prefixLen === value.length) {
+      this.flushedValue = value;
+      this.pendingComposition = false;
+      this.pendingCompositionData = "";
+      this.scheduleFlushAndClear();
+      return;
+    }
+
+    const text = this.consumeUnflushedText(value, false);
+    if (text) this.options.onText(text);
+    this.scheduleFlushAndClear();
+  }
+
+  handleKeyDown(event: DesktopImeKeyEvent): boolean {
+    if (this.composing || event.isComposing) return false;
+    if (
+      event.key === "Backspace" ||
+      event.key === "Enter" ||
+      event.key === "Tab" ||
+      event.key === "Escape" ||
+      event.key === "Delete" ||
+      event.key.startsWith("Arrow")
+    ) {
+      event.preventDefault?.();
+      this.suppressedKey =
+        event.key === "Enter" ||
+        event.key === "Tab" ||
+        event.key === "Backspace"
+          ? event.key
+          : null;
+      if (this.suppressedKey) this.scheduleFlushAndClear();
+      this.options.onTapKey(event.key);
+      return true;
+    }
+    return false;
+  }
+
+  flushAndClear(): void {
+    this.clearTimer();
+    if (this.composing) return;
+    const value = this.options.readValue();
+    const text = this.consumeUnflushedText(value, true);
+    if (text) this.options.onText(text);
+    if (this.options.readValue() === value && value !== "") {
+      this.options.writeValue("");
+    }
+    this.flushedValue = "";
+    this.suppressedKey = null;
+  }
+
+  reset(): void {
+    this.clearTimer();
+    this.composing = false;
+    this.flushedValue = "";
+    this.pendingComposition = false;
+    this.pendingCompositionData = "";
+    this.suppressedKey = null;
+    if (this.options.readValue() !== "") {
+      this.options.writeValue("");
+    }
+  }
+
+  private consumeUnflushedText(
+    value: string,
+    allowCompositionDataFallback: boolean,
+  ): string {
+    const prefixLen = commonPrefixLength(this.flushedValue, value);
+    let added = value.slice(prefixLen);
+    if (
+      !added &&
+      allowCompositionDataFallback &&
+      this.pendingComposition &&
+      this.pendingCompositionData &&
+      this.flushedValue === "" &&
+      value === ""
+    ) {
+      added = this.pendingCompositionData;
+    }
+    this.flushedValue = value;
+    this.pendingComposition = false;
+    this.pendingCompositionData = "";
+    return added;
+  }
+
+  private scheduleFlushAndClear(): void {
+    this.clearTimer();
+    this.flushTimer = this.scheduleTask(() => {
+      this.flushTimer = undefined;
+      this.flushAndClear();
+    });
+  }
+
+  private clearTimer(): void {
+    if (this.flushTimer !== undefined) {
+      this.cancelTask(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+  }
+}

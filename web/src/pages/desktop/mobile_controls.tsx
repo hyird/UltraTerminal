@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/icon";
+import { DesktopImeProxy } from "../../sessions/desktop/input.protocol";
 import type {
   VirtualModifierSnapshot,
   VirtualModifierState,
@@ -90,17 +91,36 @@ export function DesktopSoftKeyboardBar({
   onText: (text: string) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const composingRef = useRef(false);
+  const onTextRef = useRef(onText);
+  onTextRef.current = onText;
+  const onTapKeyRef = useRef(onTapKey);
+  onTapKeyRef.current = onTapKey;
+  const imeProxyRef = useRef<DesktopImeProxy | null>(null);
+  if (!imeProxyRef.current) {
+    imeProxyRef.current = new DesktopImeProxy({
+      readValue: () => textareaRef.current?.value ?? "",
+      writeValue: (value) => {
+        if (textareaRef.current) textareaRef.current.value = value;
+      },
+      onText: (text) => onTextRef.current(text),
+      onTapKey: (codeName) => onTapKeyRef.current(codeName),
+    });
+  }
   const [showFnRow, setShowFnRow] = useState(false);
   const bottomOffset = useVisualViewportBottomOffset(open);
 
   useEffect(() => {
-    if (!open || disabled) return;
+    if (!open || disabled) {
+      imeProxyRef.current?.reset();
+      return;
+    }
     const frame = requestAnimationFrame(() => {
       textareaRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
   }, [open, disabled]);
+
+  useEffect(() => () => imeProxyRef.current?.reset(), []);
 
   if (!open) return null;
 
@@ -127,43 +147,28 @@ export function DesktopSoftKeyboardBar({
         enterKeyHint="send"
         className="pointer-events-none fixed left-0 top-0 h-px w-px opacity-0"
         onCompositionStart={() => {
-          composingRef.current = true;
+          imeProxyRef.current?.handleCompositionStart();
         }}
         onCompositionEnd={(event) => {
-          composingRef.current = false;
-          const value = event.currentTarget.value;
-          event.currentTarget.value = "";
-          if (value) onText(value);
+          imeProxyRef.current?.handleCompositionEnd(event.data);
         }}
         onInput={(event) => {
-          if (composingRef.current) return;
-          const value = event.currentTarget.value;
-          event.currentTarget.value = "";
-          if (value) onText(value);
+          const nativeEvent = event.nativeEvent as InputEvent;
+          imeProxyRef.current?.handleInput({
+            isComposing: nativeEvent.isComposing,
+            inputType: nativeEvent.inputType,
+          });
         }}
         onKeyDown={(event) => {
-          if (composingRef.current || event.nativeEvent.isComposing) return;
-          if (
-            event.key === "Backspace" ||
-            event.key === "Enter" ||
-            event.key === "Tab" ||
-            event.key === "Escape" ||
-            event.key === "Delete" ||
-            event.key.startsWith("Arrow")
-          ) {
-            event.preventDefault();
-            onTapKey(
-              event.key === "Enter"
-                ? "Enter"
-                : event.key === "Escape"
-                  ? "Escape"
-                  : event.key,
-            );
-          }
+          imeProxyRef.current?.handleKeyDown({
+            key: event.key,
+            isComposing: event.nativeEvent.isComposing,
+            preventDefault: () => event.preventDefault(),
+          });
         }}
         onBlur={() => {
-          composingRef.current = false;
-          if (textareaRef.current) textareaRef.current.value = "";
+          if (!disabled) imeProxyRef.current?.flushAndClear();
+          imeProxyRef.current?.reset();
         }}
       />
       <div
