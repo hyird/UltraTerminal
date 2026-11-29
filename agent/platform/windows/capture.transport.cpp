@@ -98,101 +98,28 @@ class DisplayActivity {
   private:
     UniqueHandle request_;
 };
-} // namespace
-struct DesktopCapture::State {
-    std::optional<DisplayActivity> activity;
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    ComPtr<IDXGIOutputDuplication> duplication;
-    ComPtr<ID3D11Texture2D> staging;
-    std::uint64_t stagingSerial = 0;
-    ComPtr<ID3D11Texture2D> latest;
-    std::optional<CapturedFrame> deferred;
-    DXGI_OUTDUPL_DESC description{};
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO pointerInfo{};
-    DXGI_OUTDUPL_POINTER_POSITION pointerPosition{};
-    std::shared_ptr<const std::vector<std::uint8_t>> pointerShapeRef;
-    std::uint64_t pointerShapeSerial = 0;
-    RECT bounds{};
-    std::wstring displayName;
-    std::uint64_t desktopGeneration = 0;
-    const std::uint64_t captureEpoch = nextCaptureEpoch.fetch_add(1, std::memory_order_relaxed);
-    std::uint64_t sourceSerial = 0;
-    std::uint64_t lastReadbackSerial = 0;
-    std::uint64_t lastDirectSerial = 0;
-    const std::uint8_t* lastReadbackData = nullptr;
-    std::vector<std::uint8_t> metadataBuffer;
-    std::vector<CapturePixelRect> dirtyRects;
-    bool pixelsCaptured = false;
-    bool allowCursorSuppression = true;
-    std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
-    SystemCursorSuppression cursorSuppression;
-    std::unique_ptr<IddSharedCapture> iddCapture;
-    bool extractDirtyRects(const DXGI_OUTDUPL_FRAME_INFO& info, std::uint32_t width, std::uint32_t height, std::uint64_t& totalArea) {
-        totalArea = 0;
-        dirtyRects.clear();
-        if (!info.TotalMetadataBufferSize || info.TotalMetadataBufferSize > 256 * 1024) {
-            return false;
-        }
-        metadataBuffer.resize(info.TotalMetadataBufferSize);
-        auto addClamped = [&](std::int64_t left, std::int64_t top, std::int64_t right, std::int64_t bottom) {
-            const auto l = static_cast<std::uint32_t>(std::clamp<std::int64_t>(left, 0, width));
-            const auto t = static_cast<std::uint32_t>(std::clamp<std::int64_t>(top, 0, height));
-            const auto r = static_cast<std::uint32_t>(std::clamp<std::int64_t>(right, 0, width));
-            const auto b = static_cast<std::uint32_t>(std::clamp<std::int64_t>(bottom, 0, height));
-            if (l < r && t < b) {
-                dirtyRects.push_back({l, t, r, b});
-                totalArea += static_cast<std::uint64_t>(r - l) * (b - t);
-            }
-        };
-        UINT moveBytes = 0;
-        if (FAILED(duplication->GetFrameMoveRects(static_cast<UINT>(metadataBuffer.size()), reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(metadataBuffer.data()), &moveBytes))) {
-            return false;
-        }
-        const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(metadataBuffer.data());
-        const auto moveCount = moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT);
-        for (std::size_t index = 0; index < moveCount; ++index) {
-            const auto& move = moves[index];
-            const auto w = static_cast<std::int64_t>(move.DestinationRect.right) - move.DestinationRect.left;
-            const auto h = static_cast<std::int64_t>(move.DestinationRect.bottom) - move.DestinationRect.top;
-            addClamped(move.DestinationRect.left, move.DestinationRect.top, move.DestinationRect.right, move.DestinationRect.bottom);
-            if (w > 0 && h > 0) {
-                addClamped(move.SourcePoint.x, move.SourcePoint.y, static_cast<std::int64_t>(move.SourcePoint.x) + w, static_cast<std::int64_t>(move.SourcePoint.y) + h);
-            }
-        }
-        UINT dirtyBytes = 0;
-        if (FAILED(duplication->GetFrameDirtyRects(static_cast<UINT>(metadataBuffer.size()), reinterpret_cast<RECT*>(metadataBuffer.data()), &dirtyBytes))) {
-            return false;
-        }
-        const auto* rects = reinterpret_cast<const RECT*>(metadataBuffer.data());
-        const auto rectCount = dirtyBytes / sizeof(RECT);
-        for (std::size_t index = 0; index < rectCount; ++index) {
-            addClamped(rects[index].left, rects[index].top, rects[index].right, rects[index].bottom);
-        }
-        return !dirtyRects.empty() && dirtyRects.size() <= 64 && totalArea <= static_cast<std::uint64_t>(width) * height * 3 / 5;
+
+class StagingReadback {
+  public:
+    void resetStaging() noexcept {
+        staging_.Reset();
+        stagingSerial_ = 0;
     }
-    ID3D11Texture2D* ensureStaging(const D3D11_TEXTURE2D_DESC& textureDescription) {
-        D3D11_TEXTURE2D_DESC previous{};
-        if (staging) {
-            staging->GetDesc(&previous);
-        }
-        if (!staging || previous.Width != textureDescription.Width || previous.Height != textureDescription.Height) {
-            staging.Reset();
-            stagingSerial = 0;
-            auto stagingDescription = textureDescription;
-            stagingDescription.BindFlags = 0;
-            stagingDescription.MiscFlags = 0;
-            stagingDescription.Usage = D3D11_USAGE_STAGING;
-            stagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            require(device->CreateTexture2D(&stagingDescription, nullptr, &staging), "Create staging texture");
-        }
-        return staging.Get();
+    void resetTracking() noexcept {
+        lastReadbackSerial_ = 0;
+        lastDirectSerial_ = 0;
+        lastReadbackData_ = nullptr;
     }
-    void copyStagingPixels(const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
-        auto* target = ensureStaging(textureDescription);
+    void recordReadback(std::uint64_t sourceSerial, const std::vector<std::uint8_t>& bgra) noexcept {
+        lastReadbackSerial_ = sourceSerial;
+        lastReadbackData_ = bgra.data();
+    }
+
+    void copyStagingPixels(ID3D11Device* device, ID3D11DeviceContext* context, const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, std::uint64_t sourceSerial, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
+        auto* target = ensureStaging(device, textureDescription);
         const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
         context->CopyResource(target, source.Get());
-        stagingSerial = sourceSerial;
+        stagingSerial_ = sourceSerial;
         if (releaseBeforeMap) {
             context->Flush();
             releaseBeforeMap->release();
@@ -203,7 +130,7 @@ struct DesktopCapture::State {
         const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
         Clock::time_point rowsEnded;
         {
-            MappedTexture mapping{context.Get(), target};
+            MappedTexture mapping{context, target};
             copyCapturePixels(frame.bgra, frame.width, frame.height, mapped.pData, mapped.RowPitch);
             rowsEnded = timing ? Clock::now() : Clock::time_point{};
         }
@@ -218,127 +145,11 @@ struct DesktopCapture::State {
             }
         }
     }
-    void copyStagingRects(const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
-        auto* target = ensureStaging(textureDescription);
-        const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
-        for (const auto& rect : dirtyRects) {
-            const D3D11_BOX box{rect.left, rect.top, 0, rect.right, rect.bottom, 1};
-            context->CopySubresourceRegion(target, 0, rect.left, rect.top, 0, source.Get(), 0, &box);
-        }
-        stagingSerial = (stagingSerial != 0 && stagingSerial + 1 == sourceSerial) ? sourceSerial : 0;
-        if (releaseBeforeMap) {
-            context->Flush();
-            releaseBeforeMap->release();
-        }
-        const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        require(context->Map(target, 0, D3D11_MAP_READ, 0, &mapped), "Map desktop texture");
-        const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
-        Clock::time_point rowsEnded;
-        {
-            MappedTexture mapping{context.Get(), target};
-            copyCapturePixelRects(frame.bgra, frame.width, frame.height, mapped.pData, mapped.RowPitch, dirtyRects);
-            rowsEnded = timing ? Clock::now() : Clock::time_point{};
-        }
-        if (timing) {
-            timing->copyDispatchMilliseconds = milliseconds(copyStarted, mapStarted);
-            timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
-            timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
-            timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
-            timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
-        }
-    }
-    bool consumeDirectPixels(const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, const DXGI_OUTDUPL_FRAME_INFO* frameInfo, bool allowIncremental, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap, const DirectPixelConsumer& consumer) {
-        std::uint64_t dirtyArea = 0;
-        const bool incremental = allowIncremental && frameInfo && !(timing && timing->verifyWithStaging) &&
-                                 sourceSerial == lastDirectSerial + 1 && extractDirtyRects(*frameInfo, frame.width, frame.height, dirtyArea);
-        std::uint32_t rowBegin = 0;
-        std::uint32_t rowEnd = frame.height;
-        frame.dirtyRowBegin = 0;
-        frame.dirtyRowEnd = frame.height;
-        frame.changedPixels = static_cast<std::uint64_t>(frame.width) * frame.height;
-        if (incremental) {
-            std::uint32_t minTop = frame.height;
-            std::uint32_t maxBottom = 0;
-            for (const auto& rect : dirtyRects) {
-                minTop = std::min(minTop, rect.top);
-                maxBottom = std::max(maxBottom, rect.bottom);
-            }
-            rowBegin = minTop & ~1u;
-            rowEnd = std::min(frame.height, (maxBottom + 1u) & ~1u);
-            frame.dirtyRowBegin = rowBegin;
-            frame.dirtyRowEnd = rowEnd;
-            frame.changedPixels = std::min<std::uint64_t>(dirtyArea, static_cast<std::uint64_t>(frame.width) * frame.height);
-        }
-        bool consumed = false;
-        if (description.DesktopImageInSystemMemory && !(timing && timing->forceStaging)) {
-            DXGI_MAPPED_RECT mapped{};
-            const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
-            require(duplication->MapDesktopSurface(&mapped), "Map desktop surface");
-            const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
-            Clock::time_point rowsEnded;
-            {
-                MappedDesktop mapping{duplication.Get()};
-                if (mapped.Pitch < 0) {
-                    throw std::runtime_error("Invalid desktop row pitch");
-                }
-                const auto pitch = static_cast<std::size_t>(mapped.Pitch);
-                consumed = consumer(std::span<const std::uint8_t>(mapped.pBits, pitch * frame.height), pitch,
-                                    frame.width, frame.height, rowBegin, rowEnd, frame.captureEpoch, frame.sourceSerial, incremental);
-                rowsEnded = timing ? Clock::now() : Clock::time_point{};
-            }
-            if (timing) {
-                timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
-                timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
-                timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
-                timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
-            }
-        } else {
-            auto* target = ensureStaging(textureDescription);
-            const bool targetContinuous = stagingSerial != 0 && stagingSerial + 1 == frame.sourceSerial;
-            const bool stagingIncremental = incremental && targetContinuous && rowBegin < rowEnd;
-            const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
-            if (stagingIncremental) {
-                const D3D11_BOX box{0, rowBegin, 0, frame.width, rowEnd, 1};
-                context->CopySubresourceRegion(target, 0, 0, rowBegin, 0, source.Get(), 0, &box);
-            } else {
-                context->CopyResource(target, source.Get());
-            }
-            stagingSerial = frame.sourceSerial;
-            if (releaseBeforeMap) {
-                context->Flush();
-                releaseBeforeMap->release();
-            }
-            const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            require(context->Map(target, 0, D3D11_MAP_READ, 0, &mapped), "Map desktop texture");
-            const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
-            Clock::time_point rowsEnded;
-            {
-                MappedTexture mapping{context.Get(), target};
-                const auto pitch = static_cast<std::size_t>(mapped.RowPitch);
-                consumed = consumer(std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(mapped.pData), pitch * frame.height), pitch,
-                                    frame.width, frame.height, stagingIncremental ? rowBegin : 0u, stagingIncremental ? rowEnd : frame.height,
-                                    frame.captureEpoch, frame.sourceSerial, stagingIncremental);
-                rowsEnded = timing ? Clock::now() : Clock::time_point{};
-            }
-            if (timing) {
-                timing->copyDispatchMilliseconds = milliseconds(copyStarted, mapStarted);
-                timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
-                timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
-                timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
-                timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
-            }
-        }
-        if (consumed) {
-            lastDirectSerial = sourceSerial;
-            lastReadbackSerial = 0;
-            lastReadbackData = nullptr;
-            frame.bgra.clear();
-        }
-        return consumed;
-    }
-    void copyPixels(const ComPtr<ID3D11Texture2D>& source, const DXGI_OUTDUPL_FRAME_INFO* frameInfo, bool allowIncremental, CapturedFrame& frame, std::vector<std::uint8_t>* reusablePixels, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr, const DirectPixelConsumer* directConsumer = nullptr) {
+
+    void copyPixels(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIOutputDuplication* duplication, const DXGI_OUTDUPL_DESC& description,
+                    const ComPtr<ID3D11Texture2D>& source, const DXGI_OUTDUPL_FRAME_INFO* frameInfo, bool allowIncremental, std::uint64_t sourceSerial,
+                    CapturedFrame& frame, std::vector<std::uint8_t>* reusablePixels, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr,
+                    const DesktopCapture::DirectPixelConsumer* directConsumer = nullptr) {
         D3D11_TEXTURE2D_DESC textureDescription{};
         source->GetDesc(&textureDescription);
         const auto byteCount = static_cast<std::uint64_t>(textureDescription.Width) * textureDescription.Height * 4;
@@ -347,15 +158,15 @@ struct DesktopCapture::State {
             throw CaptureReset();
         }
         if (directConsumer && *directConsumer && !(timing && timing->verifyWithStaging)) {
-            if (consumeDirectPixels(source, textureDescription, frameInfo, allowIncremental, frame, timing, releaseBeforeMap, *directConsumer)) {
+            if (consumeDirectPixels(device, context, duplication, description, source, textureDescription, frameInfo, allowIncremental, sourceSerial, frame, timing, releaseBeforeMap, *directConsumer)) {
                 return;
             }
         }
-        lastDirectSerial = 0;
+        lastDirectSerial_ = 0;
         std::uint64_t dirtyArea = 0;
         const bool incremental = allowIncremental && frameInfo && !(timing && timing->verifyWithStaging) && reusablePixels &&
-                                 reusablePixels->size() == static_cast<std::size_t>(byteCount) && reusablePixels->data() == lastReadbackData &&
-                                 sourceSerial == lastReadbackSerial + 1 && extractDirtyRects(*frameInfo, frame.width, frame.height, dirtyArea);
+                                 reusablePixels->size() == static_cast<std::size_t>(byteCount) && reusablePixels->data() == lastReadbackData_ &&
+                                 sourceSerial == lastReadbackSerial_ + 1 && extractDirtyRects(duplication, *frameInfo, frame.width, frame.height, dirtyArea);
         if (reusablePixels) {
             frame.bgra.swap(*reusablePixels);
         }
@@ -366,7 +177,7 @@ struct DesktopCapture::State {
         if (incremental) {
             std::uint32_t minTop = frame.height;
             std::uint32_t maxBottom = 0;
-            for (const auto& rect : dirtyRects) {
+            for (const auto& rect : dirtyRects_) {
                 minTop = std::min(minTop, rect.top);
                 maxBottom = std::max(maxBottom, rect.bottom);
             }
@@ -380,11 +191,11 @@ struct DesktopCapture::State {
                 const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
                 Clock::time_point rowsEnded;
                 {
-                    MappedDesktop mapping{duplication.Get()};
+                    MappedDesktop mapping{duplication};
                     if (mapped.Pitch < 0) {
                         throw std::runtime_error("Invalid desktop row pitch");
                     }
-                    copyCapturePixelRects(frame.bgra, frame.width, frame.height, mapped.pBits, static_cast<std::size_t>(mapped.Pitch), dirtyRects);
+                    copyCapturePixelRects(frame.bgra, frame.width, frame.height, mapped.pBits, static_cast<std::size_t>(mapped.Pitch), dirtyRects_);
                     rowsEnded = timing ? Clock::now() : Clock::time_point{};
                 }
                 if (timing) {
@@ -394,10 +205,9 @@ struct DesktopCapture::State {
                     timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
                 }
             } else {
-                copyStagingRects(source, textureDescription, frame, timing, releaseBeforeMap);
+                copyStagingRects(device, context, source, textureDescription, sourceSerial, frame, timing, releaseBeforeMap);
             }
-            lastReadbackSerial = sourceSerial;
-            lastReadbackData = frame.bgra.data();
+            recordReadback(sourceSerial, frame.bgra);
             return;
         }
         // DXGI can expose the duplicated desktop in system memory directly.
@@ -409,7 +219,7 @@ struct DesktopCapture::State {
             const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
             Clock::time_point rowsEnded;
             {
-                MappedDesktop mapping{duplication.Get()};
+                MappedDesktop mapping{duplication};
                 if (mapped.Pitch < 0) {
                     throw std::runtime_error("Invalid desktop row pitch");
                 }
@@ -427,7 +237,7 @@ struct DesktopCapture::State {
                     reference.height = frame.height;
                     reference.bgra.resize(frame.bgra.size());
                     CaptureTiming stagingTiming;
-                    copyStagingPixels(source, textureDescription, reference, &stagingTiming);
+                    copyStagingPixels(device, context, source, textureDescription, sourceSerial, reference, &stagingTiming);
                     timing->verificationStagingMapMilliseconds = stagingTiming.mapMilliseconds;
                     timing->verificationStagingRowCopyMilliseconds = stagingTiming.rowCopyMilliseconds;
                     timing->matchedStaging = reference.bgra == frame.bgra;
@@ -436,18 +246,309 @@ struct DesktopCapture::State {
                     }
                 }
             }
-            lastReadbackSerial = sourceSerial;
-            lastReadbackData = frame.bgra.data();
+            recordReadback(sourceSerial, frame.bgra);
             return;
         }
-        copyStagingPixels(source, textureDescription, frame, timing, releaseBeforeMap);
-        lastReadbackSerial = sourceSerial;
-        lastReadbackData = frame.bgra.data();
+        copyStagingPixels(device, context, source, textureDescription, sourceSerial, frame, timing, releaseBeforeMap);
+        recordReadback(sourceSerial, frame.bgra);
     }
+
+  private:
+    bool extractDirtyRects(IDXGIOutputDuplication* duplication, const DXGI_OUTDUPL_FRAME_INFO& info, std::uint32_t width, std::uint32_t height, std::uint64_t& totalArea) {
+        totalArea = 0;
+        dirtyRects_.clear();
+        if (!info.TotalMetadataBufferSize || info.TotalMetadataBufferSize > 256 * 1024) {
+            return false;
+        }
+        metadataBuffer_.resize(info.TotalMetadataBufferSize);
+        auto addClamped = [&](std::int64_t left, std::int64_t top, std::int64_t right, std::int64_t bottom) {
+            const auto l = static_cast<std::uint32_t>(std::clamp<std::int64_t>(left, 0, width));
+            const auto t = static_cast<std::uint32_t>(std::clamp<std::int64_t>(top, 0, height));
+            const auto r = static_cast<std::uint32_t>(std::clamp<std::int64_t>(right, 0, width));
+            const auto b = static_cast<std::uint32_t>(std::clamp<std::int64_t>(bottom, 0, height));
+            if (l < r && t < b) {
+                dirtyRects_.push_back({l, t, r, b});
+                totalArea += static_cast<std::uint64_t>(r - l) * (b - t);
+            }
+        };
+        UINT moveBytes = 0;
+        if (FAILED(duplication->GetFrameMoveRects(static_cast<UINT>(metadataBuffer_.size()), reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(metadataBuffer_.data()), &moveBytes))) {
+            return false;
+        }
+        const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(metadataBuffer_.data());
+        const auto moveCount = moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+        for (std::size_t index = 0; index < moveCount; ++index) {
+            const auto& move = moves[index];
+            const auto w = static_cast<std::int64_t>(move.DestinationRect.right) - move.DestinationRect.left;
+            const auto h = static_cast<std::int64_t>(move.DestinationRect.bottom) - move.DestinationRect.top;
+            addClamped(move.DestinationRect.left, move.DestinationRect.top, move.DestinationRect.right, move.DestinationRect.bottom);
+            if (w > 0 && h > 0) {
+                addClamped(move.SourcePoint.x, move.SourcePoint.y, static_cast<std::int64_t>(move.SourcePoint.x) + w, static_cast<std::int64_t>(move.SourcePoint.y) + h);
+            }
+        }
+        UINT dirtyBytes = 0;
+        if (FAILED(duplication->GetFrameDirtyRects(static_cast<UINT>(metadataBuffer_.size()), reinterpret_cast<RECT*>(metadataBuffer_.data()), &dirtyBytes))) {
+            return false;
+        }
+        const auto* rects = reinterpret_cast<const RECT*>(metadataBuffer_.data());
+        const auto rectCount = dirtyBytes / sizeof(RECT);
+        for (std::size_t index = 0; index < rectCount; ++index) {
+            addClamped(rects[index].left, rects[index].top, rects[index].right, rects[index].bottom);
+        }
+        return !dirtyRects_.empty() && dirtyRects_.size() <= 64 && totalArea <= static_cast<std::uint64_t>(width) * height * 3 / 5;
+    }
+
+    ID3D11Texture2D* ensureStaging(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& textureDescription) {
+        D3D11_TEXTURE2D_DESC previous{};
+        if (staging_) {
+            staging_->GetDesc(&previous);
+        }
+        if (!staging_ || previous.Width != textureDescription.Width || previous.Height != textureDescription.Height) {
+            staging_.Reset();
+            stagingSerial_ = 0;
+            auto stagingDescription = textureDescription;
+            stagingDescription.BindFlags = 0;
+            stagingDescription.MiscFlags = 0;
+            stagingDescription.Usage = D3D11_USAGE_STAGING;
+            stagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            require(device->CreateTexture2D(&stagingDescription, nullptr, &staging_), "Create staging texture");
+        }
+        return staging_.Get();
+    }
+
+    void copyStagingRects(ID3D11Device* device, ID3D11DeviceContext* context, const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, std::uint64_t sourceSerial, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap = nullptr) {
+        auto* target = ensureStaging(device, textureDescription);
+        const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
+        for (const auto& rect : dirtyRects_) {
+            const D3D11_BOX box{rect.left, rect.top, 0, rect.right, rect.bottom, 1};
+            context->CopySubresourceRegion(target, 0, rect.left, rect.top, 0, source.Get(), 0, &box);
+        }
+        stagingSerial_ = (stagingSerial_ != 0 && stagingSerial_ + 1 == sourceSerial) ? sourceSerial : 0;
+        if (releaseBeforeMap) {
+            context->Flush();
+            releaseBeforeMap->release();
+        }
+        const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        require(context->Map(target, 0, D3D11_MAP_READ, 0, &mapped), "Map desktop texture");
+        const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
+        Clock::time_point rowsEnded;
+        {
+            MappedTexture mapping{context, target};
+            copyCapturePixelRects(frame.bgra, frame.width, frame.height, mapped.pData, mapped.RowPitch, dirtyRects_);
+            rowsEnded = timing ? Clock::now() : Clock::time_point{};
+        }
+        if (timing) {
+            timing->copyDispatchMilliseconds = milliseconds(copyStarted, mapStarted);
+            timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
+            timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
+            timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
+            timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
+        }
+    }
+
+    bool consumeDirectPixels(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIOutputDuplication* duplication, const DXGI_OUTDUPL_DESC& description,
+                             const ComPtr<ID3D11Texture2D>& source, const D3D11_TEXTURE2D_DESC& textureDescription, const DXGI_OUTDUPL_FRAME_INFO* frameInfo,
+                             bool allowIncremental, std::uint64_t sourceSerial, CapturedFrame& frame, CaptureTiming* timing, AcquiredFrame* releaseBeforeMap,
+                             const DesktopCapture::DirectPixelConsumer& consumer) {
+        std::uint64_t dirtyArea = 0;
+        const bool incremental = allowIncremental && frameInfo && !(timing && timing->verifyWithStaging) &&
+                                 sourceSerial == lastDirectSerial_ + 1 && extractDirtyRects(duplication, *frameInfo, frame.width, frame.height, dirtyArea);
+        std::uint32_t rowBegin = 0;
+        std::uint32_t rowEnd = frame.height;
+        frame.dirtyRowBegin = 0;
+        frame.dirtyRowEnd = frame.height;
+        frame.changedPixels = static_cast<std::uint64_t>(frame.width) * frame.height;
+        if (incremental) {
+            std::uint32_t minTop = frame.height;
+            std::uint32_t maxBottom = 0;
+            for (const auto& rect : dirtyRects_) {
+                minTop = std::min(minTop, rect.top);
+                maxBottom = std::max(maxBottom, rect.bottom);
+            }
+            rowBegin = minTop & ~1u;
+            rowEnd = std::min(frame.height, (maxBottom + 1u) & ~1u);
+            frame.dirtyRowBegin = rowBegin;
+            frame.dirtyRowEnd = rowEnd;
+            frame.changedPixels = std::min<std::uint64_t>(dirtyArea, static_cast<std::uint64_t>(frame.width) * frame.height);
+        }
+        bool consumed = false;
+        if (description.DesktopImageInSystemMemory && !(timing && timing->forceStaging)) {
+            DXGI_MAPPED_RECT mapped{};
+            const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
+            require(duplication->MapDesktopSurface(&mapped), "Map desktop surface");
+            const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
+            Clock::time_point rowsEnded;
+            {
+                MappedDesktop mapping{duplication};
+                if (mapped.Pitch < 0) {
+                    throw std::runtime_error("Invalid desktop row pitch");
+                }
+                const auto pitch = static_cast<std::size_t>(mapped.Pitch);
+                consumed = consumer(std::span<const std::uint8_t>(mapped.pBits, pitch * frame.height), pitch,
+                                    frame.width, frame.height, rowBegin, rowEnd, frame.captureEpoch, frame.sourceSerial, incremental);
+                rowsEnded = timing ? Clock::now() : Clock::time_point{};
+            }
+            if (timing) {
+                timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
+                timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
+                timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
+                timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
+            }
+        } else {
+            auto* target = ensureStaging(device, textureDescription);
+            const bool targetContinuous = stagingSerial_ != 0 && stagingSerial_ + 1 == frame.sourceSerial;
+            const bool stagingIncremental = incremental && targetContinuous && rowBegin < rowEnd;
+            const auto copyStarted = timing ? Clock::now() : Clock::time_point{};
+            if (stagingIncremental) {
+                const D3D11_BOX box{0, rowBegin, 0, frame.width, rowEnd, 1};
+                context->CopySubresourceRegion(target, 0, 0, rowBegin, 0, source.Get(), 0, &box);
+            } else {
+                context->CopyResource(target, source.Get());
+            }
+            stagingSerial_ = frame.sourceSerial;
+            if (releaseBeforeMap) {
+                context->Flush();
+                releaseBeforeMap->release();
+            }
+            const auto mapStarted = timing ? Clock::now() : Clock::time_point{};
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            require(context->Map(target, 0, D3D11_MAP_READ, 0, &mapped), "Map desktop texture");
+            const auto rowsStarted = timing ? Clock::now() : Clock::time_point{};
+            Clock::time_point rowsEnded;
+            {
+                MappedTexture mapping{context, target};
+                const auto pitch = static_cast<std::size_t>(mapped.RowPitch);
+                consumed = consumer(std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(mapped.pData), pitch * frame.height), pitch,
+                                    frame.width, frame.height, stagingIncremental ? rowBegin : 0u, stagingIncremental ? rowEnd : frame.height,
+                                    frame.captureEpoch, frame.sourceSerial, stagingIncremental);
+                rowsEnded = timing ? Clock::now() : Clock::time_point{};
+            }
+            if (timing) {
+                timing->copyDispatchMilliseconds = milliseconds(copyStarted, mapStarted);
+                timing->mapMilliseconds = milliseconds(mapStarted, rowsStarted);
+                timing->rowCopyMilliseconds = milliseconds(rowsStarted, rowsEnded);
+                timing->stages.mapMicroseconds = microseconds(mapStarted, rowsStarted);
+                timing->stages.rowCopyMicroseconds = microseconds(rowsStarted, rowsEnded);
+            }
+        }
+        if (consumed) {
+            lastDirectSerial_ = sourceSerial;
+            lastReadbackSerial_ = 0;
+            lastReadbackData_ = nullptr;
+            frame.bgra.clear();
+        }
+        return consumed;
+    }
+
+    ComPtr<ID3D11Texture2D> staging_;
+    std::uint64_t stagingSerial_ = 0;
+    std::uint64_t lastReadbackSerial_ = 0;
+    std::uint64_t lastDirectSerial_ = 0;
+    const std::uint8_t* lastReadbackData_ = nullptr;
+    std::vector<std::uint8_t> metadataBuffer_;
+    std::vector<CapturePixelRect> dirtyRects_;
 };
+
+class DxgiPointerTracker {
+  public:
+    void setAllowSuppression(bool allow) noexcept { allowCursorSuppression_ = allow; }
+
+    void updateFromFrame(IDXGIOutputDuplication* duplication, const DXGI_OUTDUPL_FRAME_INFO& info) {
+        if (info.LastMouseUpdateTime.QuadPart) {
+            pointerPosition_ = info.PointerPosition;
+        }
+        if (info.PointerShapeBufferSize) {
+            if (info.PointerShapeBufferSize > 4 * 1024 * 1024) {
+                throw std::runtime_error("Pointer shape exceeds limit");
+            }
+            auto nextShape = std::make_shared<std::vector<std::uint8_t>>(info.PointerShapeBufferSize);
+            UINT used = 0;
+            require(duplication->GetFramePointerShape(info.PointerShapeBufferSize, nextShape->data(), &used, &pointerInfo_), "GetFramePointerShape");
+            nextShape->resize(used);
+            pointerShapeRef_ = std::move(nextShape);
+            pointerShapeSerial_ = nextCursorShapeSerial();
+        }
+    }
+
+    void applyToFrame(CapturedFrame& frame, const RECT& bounds) {
+        frame.pointerVisible = pointerPosition_.Visible != FALSE;
+        frame.pointerX = pointerPosition_.Position.x;
+        frame.pointerY = pointerPosition_.Position.y;
+        frame.pointerShape.clear();
+        frame.pointerShapeRef = pointerShapeRef_;
+        frame.pointerShapeSerial = pointerShapeSerial_;
+        frame.pointerType = pointerInfo_.Type;
+        frame.pointerWidth = pointerInfo_.Width;
+        frame.pointerHeight = pointerInfo_.Height;
+        frame.pointerPitch = pointerInfo_.Pitch;
+        frame.hotspotX = pointerInfo_.HotSpot.x;
+        frame.hotspotY = pointerInfo_.HotSpot.y;
+        if (frame.pointerVisible) {
+            cursorSuppression_.restore();
+        } else {
+            cursorSuppression_.applyFallbackCursor(frame, bounds.left, bounds.top, allowCursorSuppression_);
+        }
+    }
+
+    void applyFallbackOnly(CapturedFrame& frame, const RECT& bounds) {
+        cursorSuppression_.applyFallbackCursor(frame, bounds.left, bounds.top, allowCursorSuppression_);
+    }
+
+    std::optional<CapturedFrame> pollCursorOnly(bool pixelsCaptured, std::uint32_t lastWidth, std::uint32_t lastHeight,
+                                                const RECT& bounds, std::uint32_t rotation, std::uint64_t captureEpoch,
+                                                std::uint64_t sourceSerial, const CaptureStageTiming& stages) {
+        if (!cursorSuppression_.active() || !pixelsCaptured || !lastWidth || !lastHeight) {
+            return std::nullopt;
+        }
+        CapturedFrame cursorFrame;
+        cursorFrame.width = lastWidth;
+        cursorFrame.height = lastHeight;
+        cursorFrame.desktopLeft = bounds.left;
+        cursorFrame.desktopTop = bounds.top;
+        cursorFrame.rotation = rotation;
+        cursorFrame.captureEpoch = captureEpoch;
+        cursorFrame.sourceSerial = sourceSerial;
+        if (cursorSuppression_.pollCursorChange(cursorFrame, bounds.left, bounds.top)) {
+            cursorFrame.stageTiming = stages;
+            return cursorFrame;
+        }
+        return std::nullopt;
+    }
+
+  private:
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO pointerInfo_{};
+    DXGI_OUTDUPL_POINTER_POSITION pointerPosition_{};
+    std::shared_ptr<const std::vector<std::uint8_t>> pointerShapeRef_;
+    std::uint64_t pointerShapeSerial_ = 0;
+    SystemCursorSuppression cursorSuppression_;
+    bool allowCursorSuppression_ = true;
+};
+} // namespace
+
+struct DesktopCapture::State {
+    std::optional<DisplayActivity> activity;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIOutputDuplication> duplication;
+    ComPtr<ID3D11Texture2D> latest;
+    std::optional<CapturedFrame> deferred;
+    DXGI_OUTDUPL_DESC description{};
+    RECT bounds{};
+    std::wstring displayName;
+    std::uint64_t desktopGeneration = 0;
+    const std::uint64_t captureEpoch = nextCaptureEpoch.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t sourceSerial = 0;
+    bool pixelsCaptured = false;
+    std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
+    std::unique_ptr<IddSharedCapture> iddCapture;
+    StagingReadback readback;
+    DxgiPointerTracker pointer;
+};
+
 DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopology) : state_(std::make_unique<State>()) {
     ScopedDpiContext dpi;
-    state_->allowCursorSuppression = preferIddTopology;
+    state_->pointer.setAllowSuppression(preferIddTopology);
     state_->desktopGeneration = requireInputDesktop();
     // Idle display power saving can leave DuplicateOutput waiting indefinitely
     // for its first frame. The request lives exactly as long as this capture.
@@ -645,7 +746,7 @@ void DesktopCapture::readTexture(CapturedFrame& frame, CaptureTiming* timing) {
     }
     timing->stages.mapMicroseconds.reset();
     timing->stages.rowCopyMicroseconds.reset();
-    state_->copyStagingPixels(state_->latest, description, frame, timing);
+    state_->readback.copyStagingPixels(state_->device.Get(), state_->context.Get(), state_->latest, description, state_->sourceSerial, frame, timing);
     frame.dirtyRowBegin = 0;
     frame.dirtyRowEnd = frame.height;
     frame.changedPixels = static_cast<std::uint64_t>(frame.width) * frame.height;
@@ -655,8 +756,7 @@ void DesktopCapture::readTexture(CapturedFrame& frame, CaptureTiming* timing) {
     state_->pixelsCaptured = true;
     state_->lastPixelsWidth = frame.width;
     state_->lastPixelsHeight = frame.height;
-    state_->lastReadbackSerial = state_->sourceSerial;
-    state_->lastReadbackData = frame.bgra.data();
+    state_->readback.recordReadback(state_->sourceSerial, frame.bgra);
     if (requireInputDesktop() != state_->desktopGeneration) {
         throw CaptureReset();
     }
@@ -680,23 +780,11 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         timing->verifyWithStaging = verifyWithStaging;
         timing->desktopImageInSystemMemory = inSysMem;
     };
-    auto pollCursorOnly = [&]() -> std::optional<CapturedFrame> {
-        if (!state_->cursorSuppression.active() || !state_->pixelsCaptured || !state_->lastPixelsWidth || !state_->lastPixelsHeight) {
-            return std::nullopt;
-        }
-        CapturedFrame cursorFrame;
-        cursorFrame.width = state_->lastPixelsWidth;
-        cursorFrame.height = state_->lastPixelsHeight;
-        cursorFrame.desktopLeft = state_->bounds.left;
-        cursorFrame.desktopTop = state_->bounds.top;
-        cursorFrame.rotation = static_cast<std::uint32_t>(state_->description.Rotation);
-        cursorFrame.captureEpoch = state_->captureEpoch;
-        cursorFrame.sourceSerial = state_->sourceSerial;
-        if (state_->cursorSuppression.pollCursorChange(cursorFrame, state_->bounds.left, state_->bounds.top)) {
-            cursorFrame.stageTiming = timing->stages;
-            return cursorFrame;
-        }
-        return std::nullopt;
+    auto pollCursorOnly = [&]() {
+        return state_->pointer.pollCursorOnly(
+            state_->pixelsCaptured, state_->lastPixelsWidth, state_->lastPixelsHeight,
+            state_->bounds, static_cast<std::uint32_t>(state_->description.Rotation),
+            state_->captureEpoch, state_->sourceSerial, timing->stages);
     };
     if (state_->iddCapture) {
         resetCaptureTiming(true);
@@ -717,7 +805,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         if (frame.width != expectedW || frame.height != expectedH) {
             throw CaptureReset();
         }
-        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top, state_->allowCursorSuppression);
+        state_->pointer.applyFallbackOnly(frame, state_->bounds);
         state_->pixelsCaptured = true;
         state_->lastPixelsWidth = frame.width;
         state_->lastPixelsHeight = frame.height;
@@ -747,15 +835,14 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             frame.bgra.resize(static_cast<std::size_t>(frame.width) * frame.height * 4);
             D3D11_TEXTURE2D_DESC description{};
             state_->latest->GetDesc(&description);
-            state_->copyStagingPixels(state_->latest, description, frame, timing);
+            state_->readback.copyStagingPixels(state_->device.Get(), state_->context.Get(), state_->latest, description, state_->sourceSerial, frame, timing);
             frame.dirtyRowBegin = 0;
             frame.dirtyRowEnd = frame.height;
             frame.changedPixels = static_cast<std::uint64_t>(frame.width) * frame.height;
             state_->pixelsCaptured = true;
             state_->lastPixelsWidth = frame.width;
             state_->lastPixelsHeight = frame.height;
-            state_->lastReadbackSerial = state_->sourceSerial;
-            state_->lastReadbackData = frame.bgra.data();
+            state_->readback.recordReadback(state_->sourceSerial, frame.bgra);
             if (requireInputDesktop() != state_->desktopGeneration) {
                 throw CaptureReset();
             }
@@ -802,8 +889,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         }
         if (!state_->latest || previous.Width != description.Width || previous.Height != description.Height) {
             state_->latest.Reset();
-            state_->staging.Reset();
-            state_->stagingSerial = 0;
+            state_->readback.resetStaging();
             auto latestDescription = description;
             latestDescription.Usage = D3D11_USAGE_DEFAULT;
             latestDescription.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -813,44 +899,17 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         }
         state_->context->CopyResource(state_->latest.Get(), source.Get());
     }
-    if (info.LastMouseUpdateTime.QuadPart) {
-        state_->pointerPosition = info.PointerPosition;
-    }
-    if (info.PointerShapeBufferSize) {
-        if (info.PointerShapeBufferSize > 4 * 1024 * 1024) {
-            throw std::runtime_error("Pointer shape exceeds limit");
-        }
-        auto nextShape = std::make_shared<std::vector<std::uint8_t>>(info.PointerShapeBufferSize);
-        UINT used = 0;
-        require(state_->duplication->GetFramePointerShape(info.PointerShapeBufferSize, nextShape->data(), &used, &state_->pointerInfo), "GetFramePointerShape");
-        nextShape->resize(used);
-        state_->pointerShapeRef = std::move(nextShape);
-        state_->pointerShapeSerial = nextCursorShapeSerial();
-    }
-    frame.pointerVisible = state_->pointerPosition.Visible != FALSE;
-    frame.pointerX = state_->pointerPosition.Position.x;
-    frame.pointerY = state_->pointerPosition.Position.y;
-    frame.pointerShape.clear();
-    frame.pointerShapeRef = state_->pointerShapeRef;
-    frame.pointerShapeSerial = state_->pointerShapeSerial;
-    frame.pointerType = state_->pointerInfo.Type;
-    frame.pointerWidth = state_->pointerInfo.Width;
-    frame.pointerHeight = state_->pointerInfo.Height;
-    frame.pointerPitch = state_->pointerInfo.Pitch;
-    frame.hotspotX = state_->pointerInfo.HotSpot.x;
-    frame.hotspotY = state_->pointerInfo.HotSpot.y;
-    if (frame.pointerVisible) {
-        state_->cursorSuppression.restore();
-    } else {
-        state_->cursorSuppression.applyFallbackCursor(frame, state_->bounds.left, state_->bounds.top, state_->allowCursorSuppression);
-    }
+    state_->pointer.updateFromFrame(state_->duplication.Get(), info);
+    state_->pointer.applyToFrame(frame, state_->bounds);
     if (readPixels && (desktopUpdated || state_->deferred)) {
         const bool hadDeferred = state_->deferred.has_value();
         if (hadDeferred && !frame.captureTicks) {
             frame.captureTicks = state_->deferred->captureTicks;
         }
-        const DirectPixelConsumer* activeDirect = (directConsumer && *directConsumer && !DesktopCursor::requiresBackground(frame)) ? directConsumer : nullptr;
-        state_->copyPixels(source, &info, desktopUpdated && !hadDeferred && !geometryChanged, frame, reusablePixels, timing, &acquired, activeDirect);
+        const DesktopCapture::DirectPixelConsumer* activeDirect = (directConsumer && *directConsumer && !DesktopCursor::requiresBackground(frame)) ? directConsumer : nullptr;
+        state_->readback.copyPixels(state_->device.Get(), state_->context.Get(), state_->duplication.Get(), state_->description,
+                                    source, &info, desktopUpdated && !hadDeferred && !geometryChanged, state_->sourceSerial,
+                                    frame, reusablePixels, timing, &acquired, activeDirect);
         state_->deferred.reset();
         state_->pixelsCaptured = true;
         state_->lastPixelsWidth = frame.width;
@@ -859,9 +918,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         // ReleaseFrame invalidates the acquired resource. Own exactly one GPU
         // snapshot before releasing it; replace raw pixels, never encoded AVC.
         state_->pixelsCaptured = false;
-        state_->lastReadbackSerial = 0;
-        state_->lastDirectSerial = 0;
-        state_->lastReadbackData = nullptr;
+        state_->readback.resetTracking();
     }
     if (!readPixels && (desktopUpdated || state_->deferred)) {
         const auto present = frame.captureTicks ? frame.captureTicks : state_->deferred ? state_->deferred->captureTicks
