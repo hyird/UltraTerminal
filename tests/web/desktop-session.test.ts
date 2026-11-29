@@ -18,6 +18,8 @@ function harness(
     manualPerformance?: boolean;
     pixelRatio?: number;
     initialMuted?: boolean;
+    rejectHardwareAcceleration?: boolean;
+    throwOnHardwareConfigure?: boolean;
   } = {},
 ) {
   const globals = new Map<string, PropertyDescriptor | undefined>();
@@ -66,23 +68,37 @@ function harness(
     }
   }
   const decoders: Decoder[] = [];
+  const probedConfigs: VideoDecoderConfig[] = [];
   const codecDetectionReleases: (() => void)[] = [];
   class Decoder {
     static async isConfigSupported(config: VideoDecoderConfig) {
+      probedConfigs.push(config);
       if (options.deferredCodecDetection && config.codedWidth === 4096)
         await new Promise<void>((resolve) =>
           codecDetectionReleases.push(resolve),
         );
       if (config.codec === options.stalledSupportCodec)
         await new Promise<void>(() => {});
+      if (
+        options.rejectHardwareAcceleration &&
+        config.hardwareAcceleration === "prefer-hardware"
+      )
+        return { supported: false, config };
       return { supported: true, config };
     }
     state = "unconfigured";
     chunks: EncodedVideoChunk[] = [];
+    configured: VideoDecoderConfig[] = [];
     constructor(private readonly callbacks: VideoDecoderInit) {
       decoders.push(this);
     }
-    configure() {
+    configure(config: VideoDecoderConfig) {
+      this.configured.push(config);
+      if (
+        options.throwOnHardwareConfigure &&
+        config.hardwareAcceleration === "prefer-hardware"
+      )
+        throw new DOMException("Hardware decoder unavailable");
       this.state = "configured";
     }
     error() {
@@ -364,6 +380,7 @@ function harness(
     activate,
     draws,
     decoders,
+    probedConfigs,
     audioDecoders,
     audioStates,
     modeUpdates,
@@ -458,7 +475,10 @@ test("DesktopSession rejects non-H.264 video configurations and requests reconne
 });
 
 test("DesktopSession fails cleanly when decoder probe stalls", async () => {
-  const h = harness({ fastDecodeTimeout: true, stalledSupportCodec: "avc1.42E033" });
+  const h = harness({
+    fastDecodeTimeout: true,
+    stalledSupportCodec: "avc1.42E033",
+  });
   try {
     h.control.push({ channelReady: { purpose: 2 } });
     h.video.push({ channelReady: { purpose: 3 } });
@@ -795,5 +815,55 @@ test("DesktopSession reports customResolution support from VideoConfig sessionFe
     expect(h.modeUpdates.at(-1)?.customResolution).toBe(true);
   } finally {
     await h.dispose();
+  }
+});
+
+test("DesktopSession prefers hardware VideoDecoder and falls back when probe or configure fails", async () => {
+  const preferred = harness();
+  try {
+    await preferred.ready();
+    expect(preferred.probedConfigs).toHaveLength(1);
+    expect(preferred.probedConfigs[0].hardwareAcceleration).toBe(
+      "prefer-hardware",
+    );
+    expect(preferred.decoders[0].configured).toHaveLength(1);
+    expect(preferred.decoders[0].configured[0].hardwareAcceleration).toBe(
+      "prefer-hardware",
+    );
+  } finally {
+    await preferred.dispose();
+  }
+
+  const probeFallback = harness({ rejectHardwareAcceleration: true });
+  try {
+    await probeFallback.ready();
+    expect(probeFallback.probedConfigs).toHaveLength(2);
+    expect(probeFallback.probedConfigs[0].hardwareAcceleration).toBe(
+      "prefer-hardware",
+    );
+    expect(probeFallback.probedConfigs[1].hardwareAcceleration).toBeUndefined();
+    expect(probeFallback.decoders[0].configured).toHaveLength(1);
+    expect(
+      probeFallback.decoders[0].configured[0].hardwareAcceleration,
+    ).toBeUndefined();
+    expect(probeFallback.draws).toEqual(["video"]);
+  } finally {
+    await probeFallback.dispose();
+  }
+
+  const configureFallback = harness({ throwOnHardwareConfigure: true });
+  try {
+    await configureFallback.ready();
+    expect(configureFallback.probedConfigs).toHaveLength(1);
+    expect(configureFallback.decoders[0].configured).toHaveLength(2);
+    expect(
+      configureFallback.decoders[0].configured[0].hardwareAcceleration,
+    ).toBe("prefer-hardware");
+    expect(
+      configureFallback.decoders[0].configured[1].hardwareAcceleration,
+    ).toBeUndefined();
+    expect(configureFallback.draws).toEqual(["video"]);
+  } finally {
+    await configureFallback.dispose();
   }
 });

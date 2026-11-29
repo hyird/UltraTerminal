@@ -701,18 +701,30 @@ export class DesktopSession {
       this.canvas.dataset.sourceHeight = String(video.height);
       this.sizeDesktop();
       this.cursorController.updateLocal(this.stopped);
-      const configuration: VideoDecoderConfig = {
+      const baseConfiguration: VideoDecoderConfig = {
         codec: video.codec,
         codedWidth: video.width,
         codedHeight: video.height,
         optimizeForLatency: true,
       };
+      const hardwareConfiguration: VideoDecoderConfig = {
+        ...baseConfiguration,
+        hardwareAcceleration: "prefer-hardware",
+      };
       this.status("已收到视频配置，等待检查解码支持…");
       let supportDeadline: ReturnType<typeof setTimeout> | undefined;
-      const supported = await Promise.race([
-        VideoDecoder.isConfigSupported(configuration).catch(() => ({
-          supported: false,
-        })),
+      const probed = await Promise.race([
+        (async (): Promise<VideoDecoderConfig | false> => {
+          const hwSupport = await VideoDecoder.isConfigSupported(
+            hardwareConfiguration,
+          ).catch(() => ({ supported: false }));
+          if (hwSupport.supported) return hardwareConfiguration;
+          if (this.stopped || generationId !== this.generation) return false;
+          const baseSupport = await VideoDecoder.isConfigSupported(
+            baseConfiguration,
+          ).catch(() => ({ supported: false }));
+          return baseSupport.supported ? baseConfiguration : false;
+        })(),
         new Promise<null>((resolve) => {
           this.cancelDecoderProbe = () => resolve(null);
           supportDeadline = setTimeout(() => resolve(null), 4000);
@@ -727,12 +739,12 @@ export class DesktopSession {
         channel.receive.isRetiredGeneration(generationId, this.generation)
       )
         return;
-      if (!supported) {
+      if (probed === null) {
         channel.receive.completeVideoGeneration(generationId);
         this.failDecode(true);
         return;
       }
-      if (!supported.supported) {
+      if (!probed) {
         channel.receive.completeVideoGeneration(generationId);
         this.failDecode();
         return;
@@ -832,9 +844,23 @@ export class DesktopSession {
       });
       this.codec = video.codec;
       this.status("已收到视频配置，等待解码首帧…");
-      try {
-        this.decoder.configure(configuration);
-      } catch {
+      const configured = (() => {
+        try {
+          this.decoder.configure(probed);
+          return true;
+        } catch {
+          if (probed === hardwareConfiguration) {
+            try {
+              this.decoder.configure(baseConfiguration);
+              return true;
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        }
+      })();
+      if (!configured) {
         channel.receive.completeVideoGeneration(generationId);
         this.failDecode();
         return;
