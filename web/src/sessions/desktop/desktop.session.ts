@@ -5,15 +5,7 @@ import {
   DesktopMetricsTracker,
   type DesktopMetricsContext,
 } from "./desktop_metrics.session";
-import {
-  DesktopInput,
-  type VirtualModifierSnapshot,
-  type VirtualModifierState,
-} from "./input.session";
-import {
-  type DesktopViewportTransform,
-  type TouchInteractionMode,
-} from "./touch_gesture.protocol";
+import { DesktopInput } from "./input.session";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
 import { DesktopVideoContract, desktopDuration } from "./desktop.protocol";
@@ -90,20 +82,7 @@ export class DesktopSession {
   private audioMuted: boolean;
   private serverDesktopAudio = false;
   private agentDesktopAudio = false;
-  private agentTextInput = false;
   private lastSentAudioEnabled: boolean | null = null;
-  private touchMode: TouchInteractionMode = "trackpad";
-  private canvasLocked = false;
-  private shouldPreserveFocus: () => boolean = () => false;
-  private onDragHoldChange: (
-    active: boolean,
-    clientX?: number,
-    clientY?: number,
-  ) => void = () => {};
-  private onStickyModifiersChange: (
-    modifiers: VirtualModifierSnapshot,
-  ) => void = () => {};
-  private onTextInputCapability: (supported: boolean) => void = () => {};
 
   constructor(
     private ticket: DesktopTicket,
@@ -142,7 +121,6 @@ export class DesktopSession {
       this.source,
       () => this.cursorController.updateLocal(this.stopped),
       status,
-      (scale) => this.cursorController.setViewportScale(scale),
     );
     try {
       this.viewport.observe(this.visibility.signal);
@@ -309,51 +287,6 @@ export class DesktopSession {
       () => this.canSendResize(),
       (requestId, w, h) => this.sendResize(requestId, w, h),
     );
-  }
-  get supportsTextInput(): boolean {
-    return this.agentTextInput;
-  }
-  setTouchMode(mode: TouchInteractionMode): void {
-    this.touchMode = mode;
-    this.input?.setTouchMode(mode);
-  }
-  setCanvasLocked(locked: boolean): void {
-    this.canvasLocked = locked;
-    this.input?.setCanvasLocked(locked);
-  }
-  resetViewport(): void {
-    this.viewport.resetTransform();
-  }
-  setViewportUiListener(
-    listener: (transform: DesktopViewportTransform) => void,
-  ): void {
-    this.viewport.setTransformListener(listener);
-  }
-  setDragHoldListener(
-    listener: (active: boolean, clientX?: number, clientY?: number) => void,
-  ): void {
-    this.onDragHoldChange = listener;
-  }
-  setStickyModifiersListener(
-    listener: (modifiers: VirtualModifierSnapshot) => void,
-  ): void {
-    this.onStickyModifiersChange = listener;
-  }
-  setTextInputCapabilityListener(listener: (supported: boolean) => void): void {
-    this.onTextInputCapability = listener;
-    listener(this.agentTextInput);
-  }
-  setFocusPreserver(preserver: () => boolean): void {
-    this.shouldPreserveFocus = preserver;
-  }
-  setVirtualModifier(codeName: string, state: VirtualModifierState): void {
-    this.input?.setVirtualModifier(codeName, state);
-  }
-  tapVirtualKey(codeName: string): boolean {
-    return !!this.input?.tapVirtualKey(codeName);
-  }
-  sendText(text: string): boolean {
-    return !!this.input?.sendText(text, this.agentTextInput);
   }
   shortcut(id: string): boolean {
     if (this.stopped || !this.visible || !this.ticket.writeControl)
@@ -634,8 +567,6 @@ export class DesktopSession {
       const sessionFeatures = integer(video.sessionCapabilities?.features ?? 0);
       this.agentDesktopAudio = (sessionFeatures & 2) !== 0;
       const customResolution = (sessionFeatures & 4) !== 0;
-      this.agentTextInput = (sessionFeatures & 8) !== 0;
-      this.onTextInputCapability(this.agentTextInput);
       this.syncAudioControl();
       const modes = video.displayModes.map((mode) =>
         wire.DisplayMode.create(mode),
@@ -996,25 +927,6 @@ export class DesktopSession {
       },
       this.source,
       () => channel.socket.bufferedAmount > 2048,
-      {
-        cursor: {
-          getPosition: () => this.cursorController.getTouchCursorPosition(),
-          setPosition: (x, y) =>
-            this.cursorController.setTouchCursorPosition(x, y),
-          setVisible: (visible) =>
-            this.cursorController.setTouchCursorVisible(visible),
-        },
-        touchMode: this.touchMode,
-        canvasLocked: this.canvasLocked,
-        getViewportTransform: () => this.viewport.getTransform(),
-        setViewportTransform: (next) => this.viewport.applyTransform(next),
-        getViewportMetrics: () => this.viewport.getMetrics(),
-        shouldPreserveFocus: () => this.shouldPreserveFocus(),
-        onDragHoldChange: (active, clientX, clientY) =>
-          this.onDragHoldChange(active, clientX, clientY),
-        onStickyModifiersChange: (modifiers) =>
-          this.onStickyModifiersChange(modifiers),
-      },
     );
   }
   private armLivenessDeadline(): void {

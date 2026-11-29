@@ -1,5 +1,3 @@
-import type { TouchInteractionMode } from "../../sessions/desktop/touch_gesture.protocol";
-
 export interface DesktopPreferences {
   scale: "fit" | "native";
   resolution: { width: number; height: number } | "auto" | null;
@@ -8,34 +6,6 @@ export interface DesktopPreferences {
 
 function storageKey(userId: string, deviceId: string) {
   return `ultraterimal.desktop.v1:${encodeURIComponent(userId)}:${encodeURIComponent(deviceId)}`;
-}
-
-function touchStorageKey(userId: string, deviceId: string) {
-  return `ultraterimal.desktop.touch.v1:${encodeURIComponent(userId)}:${encodeURIComponent(deviceId)}`;
-}
-
-export function loadDesktopTouchMode(
-  userId: string,
-  deviceId: string,
-): TouchInteractionMode {
-  try {
-    const raw = localStorage.getItem(touchStorageKey(userId, deviceId));
-    return raw === "direct" ? "direct" : "trackpad";
-  } catch {
-    return "trackpad";
-  }
-}
-
-export function saveDesktopTouchMode(
-  userId: string,
-  deviceId: string,
-  mode: TouchInteractionMode,
-): void {
-  try {
-    localStorage.setItem(touchStorageKey(userId, deviceId), mode);
-  } catch {
-    // Ignore storage failures.
-  }
 }
 
 export function loadDesktopPreferences(

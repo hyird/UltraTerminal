@@ -1,9 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-  encodeModifiedTerminalInput,
-  encodeTerminalAccessoryKey,
-  resolveTerminalKeyAction,
-} from "../../web/src/sessions/terminal/terminal_input.protocol";
+import { resolveTerminalKeyAction } from "../../web/src/sessions/terminal/terminal_input.protocol";
 
 function keyEvent(
   key: string,
@@ -127,22 +123,4 @@ test("resolveTerminalKeyAction implements Option A with full Vim and browser-con
       hasSelection: false,
     }),
   ).toBe("pass-prevent");
-});
-
-test("encodeModifiedTerminalInput and encodeTerminalAccessoryKey emit valid VT sequences", () => {
-  expect(encodeModifiedTerminalInput("c", true, false)).toBe("\x03");
-  expect(encodeModifiedTerminalInput("v", true, false)).toBe("\x16");
-  expect(encodeModifiedTerminalInput("w", true, false)).toBe("\x17");
-  expect(encodeModifiedTerminalInput("[", true, false)).toBe("\x1b");
-  expect(encodeModifiedTerminalInput("b", false, true)).toBe("\x1bb");
-  expect(encodeModifiedTerminalInput("d", true, true)).toBe("\x1b\x04");
-
-  expect(encodeTerminalAccessoryKey("esc", false, false)).toBe("\x1b");
-  expect(encodeTerminalAccessoryKey("tab", false, false)).toBe("\t");
-  expect(encodeTerminalAccessoryKey("up", false, false)).toBe("\x1b[A");
-  expect(encodeTerminalAccessoryKey("up", true, false)).toBe("\x1b[1;5A");
-  expect(encodeTerminalAccessoryKey("left", false, true)).toBe("\x1b[1;3D");
-  expect(encodeTerminalAccessoryKey("pgdn", true, false)).toBe("\x1b[6;5~");
-  expect(encodeTerminalAccessoryKey("ctrl-v", false, false)).toBe("\x16");
-  expect(encodeTerminalAccessoryKey(":", false, false)).toBe(":");
 });

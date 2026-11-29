@@ -1,8 +1,3 @@
-import {
-  clampViewportTransform,
-  type DesktopViewportTransform,
-} from "./touch_gesture.protocol";
-
 export class DesktopViewport {
   private viewportResize: ResizeObserver | undefined;
   private scaleMode: "native" | "fit" = "fit";
@@ -10,17 +5,12 @@ export class DesktopViewport {
   private resizePending = false;
   private queuedResize: { width: number; height: number } | null = null;
   private resizeDeadline: ReturnType<typeof setTimeout> | undefined;
-  private baseStageSize = { width: 0, height: 0 };
-  private transform: DesktopViewportTransform = { scale: 1, panX: 0, panY: 0 };
-  private onTransformChange: (transform: DesktopViewportTransform) => void =
-    () => {};
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly source: { width: number; height: number },
     private readonly onLayoutChange: () => void,
     private readonly onStatus: (message: string) => void,
-    private readonly onTransformScaleChange: (scale: number) => void = () => {},
   ) {}
 
   observe(signal: AbortSignal): void {
@@ -63,82 +53,6 @@ export class DesktopViewport {
     }
     stage.style.width = `${width}px`;
     stage.style.height = `${height}px`;
-    this.baseStageSize = { width, height };
-    this.applyTransform(this.transform);
-  }
-
-  setTransformListener(
-    listener: (transform: DesktopViewportTransform) => void,
-  ): void {
-    this.onTransformChange = listener;
-    listener(this.transform);
-  }
-
-  getTransform(): DesktopViewportTransform {
-    return this.transform;
-  }
-
-  resetTransform(): void {
-    this.applyTransform({ scale: 1, panX: 0, panY: 0 });
-  }
-
-  getMetrics(): {
-    viewportRect: DOMRect;
-    baseWidth: number;
-    baseHeight: number;
-  } | null {
-    const stage = this.canvas.parentElement;
-    const viewport = stage?.parentElement;
-    if (
-      !viewport ||
-      this.baseStageSize.width <= 0 ||
-      this.baseStageSize.height <= 0
-    ) {
-      return null;
-    }
-    return {
-      viewportRect: viewport.getBoundingClientRect(),
-      baseWidth: this.baseStageSize.width,
-      baseHeight: this.baseStageSize.height,
-    };
-  }
-
-  applyTransform(next: DesktopViewportTransform): void {
-    const stage = this.canvas.parentElement;
-    const viewport = stage?.parentElement;
-    const clamped =
-      stage &&
-      viewport &&
-      viewport.clientWidth > 0 &&
-      viewport.clientHeight > 0 &&
-      this.baseStageSize.width > 0 &&
-      this.baseStageSize.height > 0
-        ? clampViewportTransform(
-            next,
-            viewport.clientWidth,
-            viewport.clientHeight,
-            this.baseStageSize.width,
-            this.baseStageSize.height,
-          )
-        : { scale: 1, panX: 0, panY: 0 };
-    const changed =
-      clamped.scale !== this.transform.scale ||
-      clamped.panX !== this.transform.panX ||
-      clamped.panY !== this.transform.panY;
-    this.transform = clamped;
-    if (stage) {
-      const transformed =
-        clamped.scale > 1.001 || clamped.panX !== 0 || clamped.panY !== 0;
-      if (transformed) {
-        stage.style.transformOrigin = "0 0";
-        stage.style.transform = `translate3d(${clamped.panX.toFixed(2)}px, ${clamped.panY.toFixed(2)}px, 0) scale(${clamped.scale.toFixed(4)})`;
-      } else if (stage.style.transform) {
-        stage.style.transform = "";
-        stage.style.transformOrigin = "";
-      }
-    }
-    this.onTransformScaleChange(clamped.scale);
-    if (changed) this.onTransformChange(clamped);
   }
 
   setScaleMode(mode: "native" | "fit"): void {

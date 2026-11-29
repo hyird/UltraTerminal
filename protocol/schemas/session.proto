@@ -425,22 +425,30 @@ message DesktopBrowserTiming {
 // POINTER_MOVE: output-local physical pixels. BUTTON: 0 left, 1 middle, 2 right,
 // 3 back, 4 forward. KEY: Windows virtual-key code (left/right modifiers),
 // 0x10D for keypad Enter. WHEEL: code 0 vertical / 1 horizontal, delta in 120ths
-// of a detent, positive up/right. TEXT: non-empty valid UTF-8 text (<= 512 bytes,
-// no NUL), all numeric fields zero. Unused fields must be zero. RELEASE_ALL
+// of a detent, positive up/right. Unused fields must be zero. RELEASE_ALL
 // releases only input pressed by this session.
 // For desktop_input_contract=2, all writable input (including RELEASE_ALL) carries
 // the video/input binding generation in the enclosing Envelope, stamped when queued.
 message InputEvent {
-  enum Kind { UNSPECIFIED = 0; POINTER_MOVE = 1; BUTTON = 2; KEY = 3; WHEEL = 4; RELEASE_ALL = 5; SECURE_ATTENTION = 6; TEXT = 7; }
+  enum Kind {
+    UNSPECIFIED = 0;
+    POINTER_MOVE = 1;
+    BUTTON = 2;
+    KEY = 3;
+    WHEEL = 4;
+    RELEASE_ALL = 5;
+    SECURE_ATTENTION = 6;
+    reserved 7;
+    reserved "TEXT";
+  }
   Kind kind = 1;
   sint32 x = 2;
   sint32 y = 3;
   uint32 code = 4;
   bool pressed = 5;
   sint32 wheel_delta = 6;
-  reserved 7;
-  reserved "freshness_nonce";
-  string text = 8;
+  reserved 7, 8;
+  reserved "freshness_nonce", "text";
 }
 // x/y locate the hotspot within the selected display. Draw at x-hotspot_x,
 // y-hotspot_y. Empty rgba retains the previous shape and its hotspot.

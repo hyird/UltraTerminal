@@ -131,7 +131,7 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::
         configuration.set_height(height);
         configuration.set_desktop_optimization_contract(2);
         configuration.set_continuous_frames(continuousFrames);
-        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported, true);
+        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported);
         for (const auto& mode : cachedDisplayModes) {
             auto* advertised = configuration.add_display_modes();
             advertised->set_width(mode.width);
