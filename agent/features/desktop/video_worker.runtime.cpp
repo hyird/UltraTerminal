@@ -56,12 +56,7 @@ void DesktopVideoWorker::discard() {
     encoder.reset();
     retained.reset();
     capture.reset();
-    for (auto& buffer : yuvBuffers) {
-        buffer.epoch = buffer.serial = 0;
-        buffer.width = buffer.height = 0;
-        buffer.hasDirtyBand = false;
-    }
-    activeYuvSlot = 0;
+    yuvCache.clearMetadata();
     cachedDisplayModes.clear();
     cachedCustomModeSupported = false;
     cursor = DesktopCursor{};
@@ -83,54 +78,21 @@ void DesktopVideoWorker::beginGeneration() {
     configurationPending = true;
 }
 bool DesktopVideoWorker::convertRowSlice(std::size_t yuvSlot, std::uint32_t rowBegin, std::uint32_t rowEnd, VideoPixelFormat format) {
-    auto& buffer = yuvBuffers[yuvSlot];
+    auto& buffer = yuvCache.slot(yuvSlot);
     if (!retained || retained->bgra.empty() || buffer.bytes.size() < static_cast<std::size_t>(width) * height * 3 / 2) {
         return false;
     }
     return convertVideoPixelRows(retained->bgra, static_cast<std::size_t>(width) * 4, width, height, rowBegin, rowEnd, format, buffer.bytes);
 }
 DesktopCapture::DirectPixelConsumer DesktopVideoWorker::makeDirectPixelConsumer(std::size_t yuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch, VideoPixelFormat format) {
-    auto& buffer = yuvBuffers[yuvSlot];
-    const auto& other = yuvBuffers[1u - yuvSlot];
-    return [&buffer, &other, expectedWidth, expectedHeight, expectedEpoch, format](std::span<const std::uint8_t> bgra, std::size_t rowPitch,
-                                                                                   std::uint32_t frameW, std::uint32_t frameH,
-                                                                                   std::uint32_t rowBegin, std::uint32_t rowEnd,
-                                                                                   std::uint64_t capEpoch, std::uint64_t serial, bool incremental) -> bool {
+    return [this, yuvSlot, expectedWidth, expectedHeight, expectedEpoch, format](std::span<const std::uint8_t> bgra, std::size_t rowPitch,
+                                                                                 std::uint32_t frameW, std::uint32_t frameH,
+                                                                                 std::uint32_t rowBegin, std::uint32_t rowEnd,
+                                                                                 std::uint64_t capEpoch, std::uint64_t serial, bool incremental) -> bool {
         if (frameW != expectedWidth || frameH != expectedHeight || capEpoch != expectedEpoch) {
             return false;
         }
-        const auto yuvBytes = static_cast<std::size_t>(frameW) * frameH * 3 / 2;
-        const bool hadStorage = buffer.bytes.size() >= yuvBytes;
-        buffer.bytes.resize(yuvBytes);
-        const bool validBand = incremental && rowBegin <= rowEnd && rowEnd <= frameH;
-        const bool slotMatches = hadStorage && buffer.epoch == capEpoch &&
-                                 buffer.width == frameW && buffer.height == frameH &&
-                                 buffer.format == format;
-        std::uint32_t convBegin = 0;
-        std::uint32_t convEnd = frameH;
-        if (slotMatches && validBand && buffer.serial + 1 == serial) {
-            convBegin = rowBegin & ~1u;
-            convEnd = std::min(frameH, (rowEnd + 1u) & ~1u);
-        } else if (slotMatches && validBand && buffer.serial + 2 == serial &&
-                   other.epoch == capEpoch && other.width == frameW && other.height == frameH &&
-                   other.format == format && other.serial + 1 == serial && other.hasDirtyBand) {
-            convBegin = std::min(rowBegin, other.dirtyRowBegin) & ~1u;
-            convEnd = std::min(frameH, (std::max(rowEnd, other.dirtyRowEnd) + 1u) & ~1u);
-        }
-        if (!convertVideoPixelRows(bgra, rowPitch, frameW, frameH, convBegin, convEnd, format, buffer.bytes)) {
-            buffer.epoch = buffer.serial = 0;
-            buffer.hasDirtyBand = false;
-            return false;
-        }
-        buffer.epoch = capEpoch;
-        buffer.serial = serial;
-        buffer.width = frameW;
-        buffer.height = frameH;
-        buffer.format = format;
-        buffer.hasDirtyBand = validBand;
-        buffer.dirtyRowBegin = validBand ? rowBegin : 0;
-        buffer.dirtyRowEnd = validBand ? rowEnd : frameH;
-        return true;
+        return yuvCache.convertDirect(yuvSlot, bgra, rowPitch, frameW, frameH, rowBegin, rowEnd, capEpoch, serial, incremental, format);
     };
 }
 std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
@@ -169,7 +131,7 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::
         configuration.set_height(height);
         configuration.set_desktop_optimization_contract(2);
         configuration.set_continuous_frames(continuousFrames);
-        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported);
+        *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported, true);
         for (const auto& mode : cachedDisplayModes) {
             auto* advertised = configuration.add_display_modes();
             advertised->set_width(mode.width);
@@ -215,7 +177,7 @@ PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot,
     return result;
 }
 PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred, bool preconverted) {
-    auto& buffer = yuvBuffers[deferred.yuvSlot];
+    auto& buffer = yuvCache.slot(deferred.yuvSlot);
     const auto convertStarted = VideoClock::now();
     if (!preconverted) {
         preconverted = convertRowSlice(deferred.yuvSlot, deferred.rowBegin, deferred.rowEnd, deferred.pixelFormat);
@@ -224,18 +186,11 @@ PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred,
         }
     }
     if (preconverted) {
-        buffer.epoch = deferred.sourceEpoch;
-        buffer.serial = deferred.sourceSerial;
-        buffer.width = deferred.width;
-        buffer.height = deferred.height;
-        buffer.format = deferred.pixelFormat;
-        buffer.hasDirtyBand = deferred.rowBegin <= deferred.rowEnd && deferred.rowEnd <= deferred.height;
-        buffer.dirtyRowBegin = deferred.rowBegin;
-        buffer.dirtyRowEnd = deferred.rowEnd;
+        yuvCache.commitMetadata(deferred.yuvSlot, deferred.sourceEpoch, deferred.sourceSerial,
+                                deferred.width, deferred.height, deferred.pixelFormat,
+                                deferred.rowBegin, deferred.rowEnd, true);
     } else {
-        buffer.epoch = buffer.serial = 0;
-        buffer.width = buffer.height = 0;
-        buffer.hasDirtyBand = false;
+        buffer.resetMetadata();
     }
     const auto encodeStarted = VideoClock::now();
     encoder->setRate(deferred.rate.framesPerSecond, deferred.rate.bitrate);
@@ -311,10 +266,8 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             timing = prefetched->timing;
             pixels = std::move(prefetched->frame);
             if (pixels) {
-                const auto& prefetchedYuv = yuvBuffers[prefetched->yuvSlot];
-                if (prefetchedYuv.epoch == pixels->captureEpoch && prefetchedYuv.serial == pixels->sourceSerial &&
-                    prefetchedYuv.width == pixels->width && prefetchedYuv.height == pixels->height) {
-                    activeYuvSlot = prefetched->yuvSlot;
+                if (yuvCache.matchesGeometryAndSerial(prefetched->yuvSlot, pixels->captureEpoch, pixels->sourceSerial, pixels->width, pixels->height)) {
+                    yuvCache.setActiveSlot(prefetched->yuvSlot);
                 }
             }
         } else {
@@ -326,7 +279,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             const bool canDirectPixels = readPixels && preferredFormat && !configurationChanged;
             DesktopCapture::DirectPixelConsumer directConsumer;
             if (canDirectPixels) {
-                directConsumer = makeDirectPixelConsumer(activeYuvSlot, width, height, configuredCaptureEpoch, *preferredFormat);
+                directConsumer = makeDirectPixelConsumer(yuvCache.activeSlot(), width, height, configuredCaptureEpoch, *preferredFormat);
             }
             const bool retainTexture = !encoder || encoder->gpu() || !readPixels;
             const auto wait = allowEncode && !pixelsPending ? std::chrono::milliseconds(16) : std::chrono::milliseconds(0);
@@ -412,12 +365,8 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         }
         const bool gpuEncoding = encoder->gpu();
         const auto directFormat = !gpuEncoding ? encoder->preferredPixelFormat() : std::nullopt;
-        auto& activeBuffer = yuvBuffers[activeYuvSlot];
         const bool alreadyConvertedDirect = directFormat &&
-                                            activeBuffer.bytes.size() >= static_cast<std::size_t>(width) * height * 3 / 2 &&
-                                            activeBuffer.epoch == source.captureEpoch && activeBuffer.serial == source.sourceSerial &&
-                                            activeBuffer.width == width && activeBuffer.height == height &&
-                                            activeBuffer.format == *directFormat;
+                                            yuvCache.matchesFrame(yuvCache.activeSlot(), source.captureEpoch, source.sourceSerial, width, height, *directFormat);
         const auto materialize = [&] {
             if (source.bgra.empty()) {
                 CaptureTiming readbackTiming;
@@ -451,31 +400,13 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         const bool keyRequired = refresh || configurationPending;
         const auto changedArea = source.changedPixels ? source.changedPixels : static_cast<std::uint64_t>(width) * height;
         if (const auto pixelFormat = encoder->preferredPixelFormat(); pixelFormat && !gpuEncoding) {
-            const auto yuvBytes = static_cast<std::size_t>(width) * height * 3 / 2;
-            const bool hadStorage = activeBuffer.bytes.size() >= yuvBytes;
-            activeBuffer.bytes.resize(yuvBytes);
-            const bool sameCachedYuv = hadStorage && activeBuffer.epoch == source.captureEpoch && activeBuffer.width == width &&
-                                       activeBuffer.height == height && activeBuffer.format == *pixelFormat;
-            std::uint32_t rowBegin = 0;
-            std::uint32_t rowEnd = height;
-            if (sameCachedYuv && activeBuffer.serial == source.sourceSerial) {
-                rowBegin = 0;
-                rowEnd = 0;
-            } else if (sameCachedYuv && source.dirtyRowBegin <= source.dirtyRowEnd && source.dirtyRowEnd <= height) {
-                const auto& otherBuffer = yuvBuffers[1u - activeYuvSlot];
-                if (activeBuffer.serial + 1 == source.sourceSerial) {
-                    rowBegin = source.dirtyRowBegin & ~1u;
-                    rowEnd = std::min(height, (source.dirtyRowEnd + 1u) & ~1u);
-                } else if (activeBuffer.serial + 2 == source.sourceSerial &&
-                           otherBuffer.epoch == source.captureEpoch && otherBuffer.width == width && otherBuffer.height == height &&
-                           otherBuffer.format == *pixelFormat && otherBuffer.serial + 1 == source.sourceSerial && otherBuffer.hasDirtyBand) {
-                    rowBegin = std::min(source.dirtyRowBegin, otherBuffer.dirtyRowBegin) & ~1u;
-                    rowEnd = std::min(height, (std::max(source.dirtyRowEnd, otherBuffer.dirtyRowEnd) + 1u) & ~1u);
-                }
-            }
+            const auto activeSlot = yuvCache.activeSlot();
+            const auto range = yuvCache.planConversionRange(activeSlot, source.captureEpoch, source.sourceSerial, width, height,
+                                                            *pixelFormat, source.dirtyRowBegin, source.dirtyRowEnd, true);
+            yuvCache.slot(activeSlot).bytes.resize(static_cast<std::size_t>(width) * height * 3 / 2);
             const bool canPrefetchNext = !configurationPending && !keyRequired && !repeated && !DesktopCursor::requiresBackground(source);
-            DeferredCpuEncode deferred{std::move(update), stages, rate, *pixelFormat, width, height, rowBegin, rowEnd, source.captureEpoch, source.sourceSerial, changedArea, computeStarted, timestamp, activeYuvSlot, keyRequired, repeated, canPrefetchNext};
-            const auto convertHeight = rowEnd > rowBegin ? rowEnd - rowBegin : 0u;
+            DeferredCpuEncode deferred{std::move(update), stages, rate, *pixelFormat, width, height, range.begin, range.end, source.captureEpoch, source.sourceSerial, changedArea, computeStarted, timestamp, activeSlot, keyRequired, repeated, canPrefetchNext};
+            const auto convertHeight = range.height();
             const auto dirtyPixels = static_cast<std::uint64_t>(width) * convertHeight;
             if (!canPrefetchNext && (convertHeight == 0 || dirtyPixels < 640ull * 360)) {
                 return encodeDeferred(std::move(deferred), convertHeight == 0);

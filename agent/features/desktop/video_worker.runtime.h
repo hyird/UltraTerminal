@@ -17,16 +17,9 @@
 #include "video.transport.h"
 #include "video.types.h"
 #include "video_color.protocol.h"
+#include "yuv_cache.protocol.h"
 
 namespace ultraterimal::agent {
-struct YuvFrameBuffer {
-    std::vector<std::uint8_t> bytes;
-    std::uint64_t epoch = 0, serial = 0;
-    std::uint32_t width = 0, height = 0;
-    std::uint32_t dirtyRowBegin = 0, dirtyRowEnd = 0;
-    bool hasDirtyBand = false;
-    VideoPixelFormat format = VideoPixelFormat::kI420;
-};
 struct PrefetchedCapture {
     std::optional<CapturedFrame> frame;
     CaptureTiming timing;
@@ -67,8 +60,7 @@ struct DesktopVideoWorker {
     std::unique_ptr<DesktopCapture> capture;
     std::unique_ptr<VideoEncoder> encoder;
     std::optional<CapturedFrame> retained;
-    std::array<YuvFrameBuffer, 2> yuvBuffers;
-    std::size_t activeYuvSlot = 0;
+    YuvFrameCache yuvCache;
     std::vector<DesktopCapture::DisplayMode> cachedDisplayModes;
     bool cachedCustomModeSupported = false;
     DesktopCursor cursor;

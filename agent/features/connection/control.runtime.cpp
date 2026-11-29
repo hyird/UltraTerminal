@@ -76,6 +76,66 @@ std::string encodeControl(const wire::Envelope& message) {
     }
     return std::move(*bytes);
 }
+
+template <typename Fn>
+void runOnOwnerLoop(ruvia::event_loop ownerLoop, Fn&& fn) {
+    if (ownerLoop.worker().is_current()) {
+        fn();
+    } else {
+        (void)ownerLoop.defer_cleanup(std::forward<Fn>(fn));
+    }
+}
+
+class ControlSendQueue {
+  public:
+    explicit ControlSendQueue(const asio::any_io_executor& executor) : writeReady_(executor) {}
+
+    void resetConnection() noexcept { outgoingSequence_ = 1; }
+    void clear() noexcept {
+        outbound_.clear();
+        queuedBytes_ = 0;
+    }
+    void cancel() noexcept { writeReady_.cancel(); }
+    bool empty() const noexcept { return outbound_.empty(); }
+
+    void enqueue(wire::Envelope message) {
+        if (outgoingSequence_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::runtime_error("Control sequence exhausted");
+        }
+        message.set_protocol_version(protocol::kVersion);
+        message.set_sequence(++outgoingSequence_);
+        auto bytes = encodeControl(message);
+        // The in-flight write owns at most one additional control message.
+        if (outbound_.size() >= 32 || queuedBytes_ + bytes.size() > 256 * 1024) {
+            throw std::runtime_error("Control send queue exhausted");
+        }
+        queuedBytes_ += bytes.size();
+        outbound_.push_back(std::move(bytes));
+        writeReady_.cancel();
+    }
+
+    asio::awaitable<std::optional<std::string>> next(const bool& ended) {
+        while (!ended) {
+            if (outbound_.empty()) {
+                writeReady_.expires_at(std::chrono::steady_clock::time_point::max());
+                std::error_code error;
+                co_await writeReady_.async_wait(asio::redirect_error(asio::use_awaitable, error));
+                continue;
+            }
+            auto bytes = std::move(outbound_.front());
+            outbound_.pop_front();
+            queuedBytes_ -= bytes.size();
+            co_return bytes;
+        }
+        co_return std::nullopt;
+    }
+
+  private:
+    asio::steady_timer writeReady_;
+    std::deque<std::string> outbound_;
+    std::size_t queuedBytes_ = 0;
+    std::uint64_t outgoingSequence_ = 1;
+};
 } // namespace
 
 asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, const ConnectionConfig& config) {
@@ -122,7 +182,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     ruvia::stop_source stopSource;
     asio::any_io_executor executor;
     ConnectionConfig config;
-    asio::steady_timer writeReady, heartbeatTimer, deadline, backoff, sessionsDone, logTimer;
+    ControlSendQueue sendQueue;
+    asio::steady_timer heartbeatTimer, deadline, backoff, sessionsDone, logTimer;
     std::filesystem::path desktopExecutable;
     ConsoleSessionEvents* consoleEvents;
     struct SessionEntry {
@@ -137,9 +198,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     std::map<std::string, std::shared_ptr<TerminalSession>> terminalSessions;
     std::string credential;
     std::unique_ptr<DeviceTransport> transport;
-    std::deque<std::string> outbound;
-    std::size_t queuedBytes = 0;
-    std::uint64_t outgoingSequence = 1, incomingSequence = 0, deadlineGeneration = 0, connectionGeneration = 0;
+    std::uint64_t incomingSequence = 0, deadlineGeneration = 0, connectionGeneration = 0;
     unsigned activeExecCommands = 0, activeDesktopTools = 0, activeDesktopToolRejections = 0, activeFileOps = 0, activeFileTransfers = 0, activeSystemOps = 0, activeSessionTasks = 0;
     ControlStatistics statistics;
     std::mt19937 random{std::random_device{}()};
@@ -150,7 +209,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     unsigned heartbeatSeconds = 0;
 
     State(ruvia::event_loop owner, ConnectionConfig settings, std::filesystem::path executable, ConsoleSessionEvents* events, ruvia::event_loop_pool* pool)
-        : loop(owner), loopPool(pool), executor(owner.executor()), config(std::move(settings)), writeReady(executor), heartbeatTimer(executor), deadline(executor), backoff(executor),
+        : loop(owner), loopPool(pool), executor(owner.executor()), config(std::move(settings)), sendQueue(executor), heartbeatTimer(executor), deadline(executor), backoff(executor),
           sessionsDone(executor), logTimer(executor), desktopExecutable(std::move(executable)), consoleEvents(events) {
         if (!desktopExecutable.empty() && !desktopExecutable.is_absolute()) {
             throw std::invalid_argument("Desktop executable must be absolute");
@@ -173,7 +232,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         statistics.connected = false;
         ++deadlineGeneration;
         deadline.cancel();
-        writeReady.cancel();
+        sendQueue.cancel();
         heartbeatTimer.cancel();
         logTimer.cancel();
         if (transport) {
@@ -203,17 +262,12 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 targetLoop.executor(),
                 factory(),
                 [self, ownerLoop = loop, activeCounter](std::exception_ptr) mutable {
-                    auto finish = [self = std::move(self), activeCounter] {
+                    runOnOwnerLoop(ownerLoop, [self = std::move(self), activeCounter] {
                         if (self.get()->*activeCounter > 0) {
                             --(self.get()->*activeCounter);
                         }
                         self->sessionsDone.cancel();
-                    };
-                    if (ownerLoop.worker().is_current()) {
-                        finish();
-                    } else {
-                        (void)ownerLoop.defer_cleanup(std::move(finish));
-                    }
+                    });
                 });
         } catch (...) {
             if (this->*activeCounter > 0) {
@@ -280,37 +334,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             }
         });
     }
-    void enqueue(wire::Envelope message) {
-        if (outgoingSequence == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::runtime_error("Control sequence exhausted");
-        }
-        message.set_protocol_version(protocol::kVersion);
-        message.set_sequence(++outgoingSequence);
-        auto bytes = encodeControl(message);
-        // The in-flight write owns at most one additional control message.
-        if (outbound.size() >= 32 || queuedBytes + bytes.size() > 256 * 1024) {
-            throw std::runtime_error("Control send queue exhausted");
-        }
-        queuedBytes += bytes.size();
-        outbound.push_back(std::move(bytes));
-        writeReady.cancel();
-    }
+    void enqueue(wire::Envelope message) { sendQueue.enqueue(std::move(message)); }
     ruvia::task<void> waitForStop(const ruvia::worker_ref& worker) {
         (void)co_await ruvia::sleep_for(worker, std::chrono::hours(24), stopSource.token());
     }
     asio::awaitable<void> writeLoop() {
         try {
-            while (!ended) {
-                if (outbound.empty()) {
-                    writeReady.expires_at(std::chrono::steady_clock::time_point::max());
-                    std::error_code error;
-                    co_await writeReady.async_wait(asio::redirect_error(asio::use_awaitable, error));
-                    continue;
-                }
-                auto bytes = std::move(outbound.front());
-                outbound.pop_front();
-                queuedBytes -= bytes.size();
-                co_await transport->send(std::move(bytes));
+            while (auto bytes = co_await sendQueue.next(ended)) {
+                co_await transport->send(std::move(*bytes));
             }
         } catch (...) {
             connectionFailure(wire::AgentLog::WRITE_FAILED);
@@ -333,7 +364,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 }
             }
             // Never fill the control queue with diagnostics. One acknowledged batch at a time.
-            if (logsSupported && !logPending && outbound.empty()) {
+            if (logsSupported && !logPending && sendQueue.empty()) {
                 if (const auto* batch = logs.next()) {
                     wire::Envelope message;
                     *message.mutable_agent_logs() = *batch;
@@ -365,6 +396,265 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
+    asio::awaitable<bool> handleUpdateAndLogs(wire::Envelope& message) {
+        if (message.has_agent_update()) {
+            if (!updating) {
+                bool launched = false;
+                try {
+                    launched = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [path = desktopExecutable, update = message.agent_update()] { return launchAgentUpdate(path, update); }))).take_value());
+                } catch (const std::exception&) {
+                }
+                updating = launched;
+                log(launched ? wire::AgentLog::UPDATE_STARTED : wire::AgentLog::UPDATE_FAILED);
+            }
+            co_return true;
+        }
+        if (message.has_agent_log_ack()) {
+            if (!logsSupported || !logPending || !logs.acknowledge(message.agent_log_ack().sequence())) {
+                throw std::runtime_error("Unexpected log acknowledgment");
+            }
+            logPending = false;
+            co_return true;
+        }
+        co_return false;
+    }
+    bool handleSystemRpc(wire::Envelope& message) {
+        if (message.has_windows_login_request()) {
+#ifdef _WIN32
+            auto req = std::move(*message.mutable_windows_login_request());
+            const auto requestId = req.request_id();
+            dispatchBlockingRpc(
+                &State::activeSystemOps, 4,
+                [path = config.credentialFile.parent_path() / "windows_login.credential", req = std::move(req)]() mutable {
+                    return windowsLoginSettings(path, std::move(req));
+                },
+                [](wire::WindowsLoginResult result) {
+                    wire::Envelope response;
+                    *response.mutable_windows_login_result() = std::move(result);
+                    return response;
+                },
+                [requestId](bool) {
+                    wire::Envelope response;
+                    response.mutable_windows_login_result()->set_request_id(requestId);
+                    response.mutable_windows_login_result()->set_success(false);
+                    return response;
+                });
+#else
+            wire::Envelope response;
+            response.mutable_windows_login_result()->set_request_id(message.windows_login_request().request_id());
+            response.mutable_windows_login_result()->set_success(false);
+            enqueue(std::move(response));
+#endif
+            return true;
+        }
+        if (message.has_windows_restart_request()) {
+            if (!message.session_id().empty() || !message.channel_id().empty()) {
+                throw std::runtime_error("Restart request is not permitted on a session channel");
+            }
+            auto req = std::move(*message.mutable_windows_restart_request());
+            const auto opId = req.operation_id();
+            dispatchBlockingRpc(
+                &State::activeSystemOps, 4,
+                [deviceId = config.deviceId, req = std::move(req)]() mutable {
+                    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                                    .count());
+                    return handleSystemRestart(deviceId, req, nativeSystemRestartPlatform(), now);
+                },
+                [](wire::WindowsRestartResult result) {
+                    wire::Envelope response;
+                    *response.mutable_windows_restart_result() = std::move(result);
+                    return response;
+                },
+                [opId](bool) {
+                    wire::Envelope response;
+                    response.mutable_windows_restart_result()->set_operation_id(opId);
+                    response.mutable_windows_restart_result()->set_status(wire::WindowsRestartResult::FAILED);
+                    return response;
+                });
+            return true;
+        }
+        return false;
+    }
+    bool handleFileMessage(wire::Envelope& message) {
+        if (message.has_file_list_request()) {
+            auto req = std::move(*message.mutable_file_list_request());
+            const auto requestId = req.request_id();
+            dispatchBlockingRpc(
+                &State::activeFileOps, 8,
+                [req = std::move(req)]() mutable { return listPlatformFiles(req); },
+                [](wire::FileListResult result) {
+                    wire::Envelope response;
+                    *response.mutable_file_list_result() = std::move(result);
+                    return response;
+                },
+                [requestId](bool limited) {
+                    wire::Envelope response;
+                    response.mutable_file_list_result()->set_request_id(requestId);
+                    response.mutable_file_list_result()->set_success(false);
+                    response.mutable_file_list_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
+                    return response;
+                });
+            return true;
+        }
+        if (message.has_file_stat_request()) {
+            auto req = std::move(*message.mutable_file_stat_request());
+            const auto requestId = req.request_id();
+            dispatchBlockingRpc(
+                &State::activeFileOps, 8,
+                [req = std::move(req)]() mutable { return statPlatformFile(req); },
+                [](wire::FileStatResult result) {
+                    wire::Envelope response;
+                    *response.mutable_file_stat_result() = std::move(result);
+                    return response;
+                },
+                [requestId](bool limited) {
+                    wire::Envelope response;
+                    response.mutable_file_stat_result()->set_request_id(requestId);
+                    response.mutable_file_stat_result()->set_success(false);
+                    response.mutable_file_stat_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
+                    return response;
+                });
+            return true;
+        }
+        if (message.has_file_transfer_start()) {
+            if (activeFileTransfers < 8) {
+                auto transferLoop = loopPool ? loopPool->next_loop() : loop;
+                spawnTrackedTask(&State::activeFileTransfers, transferLoop, [transferLoop, cfg = config, req = std::move(*message.mutable_file_transfer_start()), token = stopSource.token()]() mutable {
+                    return runFileTransfer(transferLoop, cfg, std::move(req), std::move(token));
+                });
+            }
+            return true;
+        }
+        return false;
+    }
+    bool handleExecAndDesktopTool(wire::Envelope& message) {
+        if (message.has_exec_command_request()) {
+            auto req = std::move(*message.mutable_exec_command_request());
+            const auto requestId = req.request_id();
+            dispatchBlockingRpc(
+                &State::activeExecCommands, 6,
+                [req = std::move(req)]() mutable { return runPlatformExec(req); },
+                [](wire::ExecCommandResult result) {
+                    wire::Envelope response;
+                    *response.mutable_exec_command_result() = std::move(result);
+                    return response;
+                },
+                [requestId](bool limited) {
+                    wire::Envelope response;
+                    response.mutable_exec_command_result()->set_request_id(requestId);
+                    response.mutable_exec_command_result()->set_success(false);
+                    response.mutable_exec_command_result()->set_error(limited ? wire::EXEC_ERROR_CANCELLED : wire::EXEC_ERROR_SPAWN_FAILED);
+                    response.mutable_exec_command_result()->set_exit_code(-1);
+                    return response;
+                });
+            return true;
+        }
+        if (message.has_desktop_snapshot_start()) {
+#ifdef _WIN32
+            auto req = std::move(*message.mutable_desktop_snapshot_start());
+            if (!desktopExecutable.empty() && activeDesktopTools < 2) {
+                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
+                spawnTrackedTask(&State::activeDesktopTools, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req)]() mutable {
+                    return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req));
+                });
+            } else if (activeDesktopToolRejections < 4) {
+                const auto error = desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY;
+                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
+                spawnTrackedTask(&State::activeDesktopToolRejections, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req), error]() mutable {
+                    return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req), error);
+                });
+            }
+#endif
+            return true;
+        }
+        if (message.has_desktop_action_request()) {
+            auto req = std::move(*message.mutable_desktop_action_request());
+#ifdef _WIN32
+            if (desktopExecutable.empty() || activeDesktopTools >= 2) {
+                wire::Envelope response;
+                response.mutable_desktop_action_result()->set_request_id(req.request_id());
+                response.mutable_desktop_action_result()->set_success(false);
+                response.mutable_desktop_action_result()->set_error(desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY);
+                enqueue(std::move(response));
+            } else {
+                ++activeDesktopTools;
+                const auto generation = connectionGeneration;
+                const auto requestId = req.request_id();
+                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
+                try {
+                    asio::co_spawn(
+                        toolLoop.executor(),
+                        runDesktopAction(toolLoop, desktopExecutable, std::move(req)),
+                        [self = shared_from_this(), ownerLoop = loop, generation, requestId](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
+                            runOnOwnerLoop(ownerLoop, [self = std::move(self), generation, requestId, failure = std::move(failure), result = std::move(result)]() mutable {
+                                if (self->activeDesktopTools > 0) {
+                                    --self->activeDesktopTools;
+                                }
+                                self->sessionsDone.cancel();
+                                if (!self->ended && self->connectionGeneration == generation) {
+                                    try {
+                                        if (failure) {
+                                            result.Clear();
+                                            result.set_request_id(requestId ? requestId : 1);
+                                            result.set_success(false);
+                                            result.set_error(wire::DESKTOP_TOOL_ERROR_UNAVAILABLE);
+                                        }
+                                        wire::Envelope response;
+                                        *response.mutable_desktop_action_result() = std::move(result);
+                                        self->enqueue(std::move(response));
+                                    } catch (...) {
+                                        self->disconnect();
+                                    }
+                                }
+                            });
+                        });
+                } catch (...) {
+                    if (activeDesktopTools > 0) {
+                        --activeDesktopTools;
+                    }
+                    throw;
+                }
+            }
+#else
+            wire::Envelope response;
+            response.mutable_desktop_action_result()->set_request_id(req.request_id());
+            response.mutable_desktop_action_result()->set_success(false);
+            response.mutable_desktop_action_result()->set_error(wire::DESKTOP_TOOL_ERROR_UNSUPPORTED);
+            enqueue(std::move(response));
+#endif
+            return true;
+        }
+        return false;
+    }
+    bool handleSessionControl(const wire::Envelope& message) {
+        if (message.has_heartbeat()) {
+            if (!heartbeatPending || !message.session_id().empty() || !message.channel_id().empty()) {
+                throw std::runtime_error("Unexpected heartbeat acknowledgment");
+            }
+            heartbeatPending = false;
+            ++deadlineGeneration;
+            deadline.cancel();
+            ++statistics.acknowledgments;
+            return true;
+        }
+        if (message.has_session_open()) {
+            openSession(message);
+            return true;
+        }
+        if (message.has_session_close()) {
+#ifdef _WIN32
+            if (auto found = sessions.find(message.session_id()); found != sessions.end()) {
+                found->second.runtime->stop();
+            }
+#endif
+            if (auto found = terminalSessions.find(message.session_id()); found != terminalSessions.end()) {
+                found->second->stop();
+            }
+            return true;
+        }
+        return false;
+    }
     asio::awaitable<void> readLoop() {
         try {
             while (!ended) {
@@ -374,230 +664,11 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                     throw std::runtime_error("Invalid or replayed control message");
                 }
                 incomingSequence = message->sequence();
-                if (message->has_agent_update()) {
-                    if (!updating) {
-                        bool launched = false;
-                        try {
-                            launched = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [path = desktopExecutable, update = message->agent_update()] { return launchAgentUpdate(path, update); }))).take_value());
-                        } catch (const std::exception&) {
-                        }
-                        updating = launched;
-                        log(launched ? wire::AgentLog::UPDATE_STARTED : wire::AgentLog::UPDATE_FAILED);
-                    }
-                } else if (message->has_agent_log_ack()) {
-                    if (!logsSupported || !logPending || !logs.acknowledge(message->agent_log_ack().sequence())) {
-                        throw std::runtime_error("Unexpected log acknowledgment");
-                    }
-                    logPending = false;
-                } else if (message->has_windows_login_request()) {
-#ifdef _WIN32
-                    auto req = std::move(*message->mutable_windows_login_request());
-                    const auto requestId = req.request_id();
-                    dispatchBlockingRpc(
-                        &State::activeSystemOps, 4,
-                        [path = config.credentialFile.parent_path() / "windows_login.credential", req = std::move(req)]() mutable {
-                            return windowsLoginSettings(path, std::move(req));
-                        },
-                        [](wire::WindowsLoginResult result) {
-                            wire::Envelope response;
-                            *response.mutable_windows_login_result() = std::move(result);
-                            return response;
-                        },
-                        [requestId](bool) {
-                            wire::Envelope response;
-                            response.mutable_windows_login_result()->set_request_id(requestId);
-                            response.mutable_windows_login_result()->set_success(false);
-                            return response;
-                        });
-#else
-                    wire::Envelope response;
-                    response.mutable_windows_login_result()->set_request_id(message->windows_login_request().request_id());
-                    response.mutable_windows_login_result()->set_success(false);
-                    enqueue(std::move(response));
-#endif
-                } else if (message->has_windows_restart_request()) {
-                    if (!message->session_id().empty() || !message->channel_id().empty()) {
-                        throw std::runtime_error("Restart request is not permitted on a session channel");
-                    }
-                    auto req = std::move(*message->mutable_windows_restart_request());
-                    const auto opId = req.operation_id();
-                    dispatchBlockingRpc(
-                        &State::activeSystemOps, 4,
-                        [deviceId = config.deviceId, req = std::move(req)]() mutable {
-                            const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                                                                            std::chrono::system_clock::now().time_since_epoch())
-                                                                            .count());
-                            return handleSystemRestart(deviceId, req, nativeSystemRestartPlatform(), now);
-                        },
-                        [](wire::WindowsRestartResult result) {
-                            wire::Envelope response;
-                            *response.mutable_windows_restart_result() = std::move(result);
-                            return response;
-                        },
-                        [opId](bool) {
-                            wire::Envelope response;
-                            response.mutable_windows_restart_result()->set_operation_id(opId);
-                            response.mutable_windows_restart_result()->set_status(wire::WindowsRestartResult::FAILED);
-                            return response;
-                        });
-                } else if (message->has_file_list_request()) {
-                    auto req = std::move(*message->mutable_file_list_request());
-                    const auto requestId = req.request_id();
-                    dispatchBlockingRpc(
-                        &State::activeFileOps, 8,
-                        [req = std::move(req)]() mutable { return listPlatformFiles(req); },
-                        [](wire::FileListResult result) {
-                            wire::Envelope response;
-                            *response.mutable_file_list_result() = std::move(result);
-                            return response;
-                        },
-                        [requestId](bool limited) {
-                            wire::Envelope response;
-                            response.mutable_file_list_result()->set_request_id(requestId);
-                            response.mutable_file_list_result()->set_success(false);
-                            response.mutable_file_list_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
-                            return response;
-                        });
-                } else if (message->has_file_stat_request()) {
-                    auto req = std::move(*message->mutable_file_stat_request());
-                    const auto requestId = req.request_id();
-                    dispatchBlockingRpc(
-                        &State::activeFileOps, 8,
-                        [req = std::move(req)]() mutable { return statPlatformFile(req); },
-                        [](wire::FileStatResult result) {
-                            wire::Envelope response;
-                            *response.mutable_file_stat_result() = std::move(result);
-                            return response;
-                        },
-                        [requestId](bool limited) {
-                            wire::Envelope response;
-                            response.mutable_file_stat_result()->set_request_id(requestId);
-                            response.mutable_file_stat_result()->set_success(false);
-                            response.mutable_file_stat_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
-                            return response;
-                        });
-                } else if (message->has_file_transfer_start()) {
-                    if (activeFileTransfers < 8) {
-                        auto transferLoop = loopPool ? loopPool->next_loop() : loop;
-                        spawnTrackedTask(&State::activeFileTransfers, transferLoop, [transferLoop, cfg = config, req = std::move(*message->mutable_file_transfer_start()), token = stopSource.token()]() mutable {
-                            return runFileTransfer(transferLoop, cfg, std::move(req), std::move(token));
-                        });
-                    }
-                } else if (message->has_exec_command_request()) {
-                    auto req = std::move(*message->mutable_exec_command_request());
-                    const auto requestId = req.request_id();
-                    dispatchBlockingRpc(
-                        &State::activeExecCommands, 6,
-                        [req = std::move(req)]() mutable { return runPlatformExec(req); },
-                        [](wire::ExecCommandResult result) {
-                            wire::Envelope response;
-                            *response.mutable_exec_command_result() = std::move(result);
-                            return response;
-                        },
-                        [requestId](bool limited) {
-                            wire::Envelope response;
-                            response.mutable_exec_command_result()->set_request_id(requestId);
-                            response.mutable_exec_command_result()->set_success(false);
-                            response.mutable_exec_command_result()->set_error(limited ? wire::EXEC_ERROR_CANCELLED : wire::EXEC_ERROR_SPAWN_FAILED);
-                            response.mutable_exec_command_result()->set_exit_code(-1);
-                            return response;
-                        });
-                } else if (message->has_desktop_snapshot_start()) {
-#ifdef _WIN32
-                    auto req = std::move(*message->mutable_desktop_snapshot_start());
-                    if (!desktopExecutable.empty() && activeDesktopTools < 2) {
-                        auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                        spawnTrackedTask(&State::activeDesktopTools, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req)]() mutable {
-                            return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req));
-                        });
-                    } else if (activeDesktopToolRejections < 4) {
-                        const auto error = desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY;
-                        auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                        spawnTrackedTask(&State::activeDesktopToolRejections, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req), error]() mutable {
-                            return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req), error);
-                        });
-                    }
-#endif
-                } else if (message->has_desktop_action_request()) {
-                    auto req = std::move(*message->mutable_desktop_action_request());
-#ifdef _WIN32
-                    if (desktopExecutable.empty() || activeDesktopTools >= 2) {
-                        wire::Envelope response;
-                        response.mutable_desktop_action_result()->set_request_id(req.request_id());
-                        response.mutable_desktop_action_result()->set_success(false);
-                        response.mutable_desktop_action_result()->set_error(desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY);
-                        enqueue(std::move(response));
-                    } else {
-                        ++activeDesktopTools;
-                        const auto generation = connectionGeneration;
-                        const auto requestId = req.request_id();
-                        auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                        try {
-                            asio::co_spawn(
-                                toolLoop.executor(),
-                                runDesktopAction(toolLoop, desktopExecutable, std::move(req)),
-                                [self = shared_from_this(), ownerLoop = loop, generation, requestId](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
-                                    auto deliver = [self = std::move(self), generation, requestId, failure = std::move(failure), result = std::move(result)]() mutable {
-                                        if (self->activeDesktopTools > 0) {
-                                            --self->activeDesktopTools;
-                                        }
-                                        self->sessionsDone.cancel();
-                                        if (!self->ended && self->connectionGeneration == generation) {
-                                            try {
-                                                if (failure) {
-                                                    result.Clear();
-                                                    result.set_request_id(requestId ? requestId : 1);
-                                                    result.set_success(false);
-                                                    result.set_error(wire::DESKTOP_TOOL_ERROR_UNAVAILABLE);
-                                                }
-                                                wire::Envelope response;
-                                                *response.mutable_desktop_action_result() = std::move(result);
-                                                self->enqueue(std::move(response));
-                                            } catch (...) {
-                                                self->disconnect();
-                                            }
-                                        }
-                                    };
-                                    if (ownerLoop.worker().is_current()) {
-                                        deliver();
-                                    } else {
-                                        (void)ownerLoop.defer_cleanup(std::move(deliver));
-                                    }
-                                });
-                        } catch (...) {
-                            if (activeDesktopTools > 0) {
-                                --activeDesktopTools;
-                            }
-                            throw;
-                        }
-                    }
-#else
-                    wire::Envelope response;
-                    response.mutable_desktop_action_result()->set_request_id(req.request_id());
-                    response.mutable_desktop_action_result()->set_success(false);
-                    response.mutable_desktop_action_result()->set_error(wire::DESKTOP_TOOL_ERROR_UNSUPPORTED);
-                    enqueue(std::move(response));
-#endif
-                } else if (message->has_heartbeat()) {
-                    if (!heartbeatPending || !message->session_id().empty() || !message->channel_id().empty()) {
-                        throw std::runtime_error("Unexpected heartbeat acknowledgment");
-                    }
-                    heartbeatPending = false;
-                    ++deadlineGeneration;
-                    deadline.cancel();
-                    ++statistics.acknowledgments;
-                } else if (message->has_session_open()) {
-                    openSession(*message);
-                } else if (message->has_session_close()) {
-#ifdef _WIN32
-                    if (auto found = sessions.find(message->session_id()); found != sessions.end()) {
-                        found->second.runtime->stop();
-                    }
-#endif
-                    if (auto found = terminalSessions.find(message->session_id()); found != terminalSessions.end()) {
-                        found->second->stop();
-                    }
-                } else if (!message->has_session_close()) {
+                if (!(co_await handleUpdateAndLogs(*message)) &&
+                    !handleSystemRpc(*message) &&
+                    !handleFileMessage(*message) &&
+                    !handleExecAndDesktopTool(*message) &&
+                    !handleSessionControl(*message)) {
                     throw std::runtime_error("Unexpected control message type");
                 }
             }
@@ -625,7 +696,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             ++statistics.startedSessions;
             try {
                 asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, TerminalSessionResult result) mutable {
-                    auto deliver = [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
+                    runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                         self->terminalSessions.erase(id);
                         if (self->activeSessionTasks > 0) {
                             --self->activeSessionTasks;
@@ -645,12 +716,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                                 self->disconnect();
                             }
                         }
-                    };
-                    if (ownerLoop.worker().is_current()) {
-                        deliver();
-                    } else {
-                        (void)ownerLoop.defer_cleanup(std::move(deliver));
-                    }
+                    });
                 });
             } catch (...) {
                 terminalSessions.erase(message.session_id());
@@ -694,7 +760,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         log(wire::AgentLog::DESKTOP_STARTED, message.session_id());
         try {
             asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, DesktopSessionResult result) mutable {
-                auto deliver = [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
+                runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                     self->sessions.erase(id);
                     if (self->activeSessionTasks > 0) {
                         --self->activeSessionTasks;
@@ -718,12 +784,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                             self->disconnect();
                         }
                     }
-                };
-                if (ownerLoop.worker().is_current()) {
-                    deliver();
-                } else {
-                    (void)ownerLoop.defer_cleanup(std::move(deliver));
-                }
+                });
             });
         } catch (...) {
             sessions.erase(message.session_id());
@@ -796,7 +857,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         while (!self->stopping) {
             self->ended = false;
             ++self->connectionGeneration;
-            self->outgoingSequence = 1;
+            self->sendQueue.resetConnection();
             self->incomingSequence = 0;
             self->heartbeatPending = false;
             self->logPending = false;
@@ -821,8 +882,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             co_await self->joinSessions();
             // All child tasks have joined before resetting transport and queued storage.
             self->transport.reset();
-            self->outbound.clear();
-            self->queuedBytes = 0;
+            self->sendQueue.clear();
             self->credential.clear();
             if (fatal) {
                 std::rethrow_exception(fatal);
