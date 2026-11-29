@@ -5,6 +5,7 @@
 #include <asio/io_context.hpp>
 #include <blocking_pool.h>
 #include <event_loop.h>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -16,6 +17,7 @@
 #include "platform/platform.transport.h"
 namespace ultraterimal::agent {
 namespace {
+// co_spawn starts this coroutine after the caller's temporary paths are destroyed.
 asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path configPath, std::filesystem::path stagePath, wire::AgentUpdate update, std::string& stage) {
     stage = "load_config";
     auto config = loadConnectionConfig(configPath);
