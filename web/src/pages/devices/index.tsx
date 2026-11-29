@@ -296,18 +296,18 @@ function DeviceList({
                           textValue="桌面"
                           isDisabled={!device.captureAvailable}
                         >
-                          <Dropdown.ItemIndicator />
                           <Icon name="display" className="size-4" />
                           <Label>桌面</Label>
+                          <Dropdown.ItemIndicator />
                         </Dropdown.Item>
                         <Dropdown.Item
                           id="terminal"
                           textValue="终端"
                           isDisabled={!device.terminalAvailable}
                         >
-                          <Dropdown.ItemIndicator />
                           <Icon name="terminal" className="size-4" />
                           <Label>终端</Label>
+                          <Dropdown.ItemIndicator />
                         </Dropdown.Item>
                       </Dropdown.Menu>
                     </Dropdown.Popover>
