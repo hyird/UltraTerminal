@@ -16,9 +16,11 @@
 
 #include <windows.h>
 
+#include <d3d11.h>
 #include <wels/codec_api.h>
 #include <wrl/client.h>
 
+#include "features/desktop/avc.protocol.h"
 #include "features/desktop/video.transport.h"
 #include "features/desktop/video_color.protocol.h"
 #include "platform/windows/media_encoder.transport.h"
@@ -157,6 +159,140 @@ AdapterReport encodeFrames() {
     }
     return report;
 }
+struct GpuAdapterReport {
+    bool d3d11Created = false;
+    bool gpuEnabled = false;
+    bool decoded = false;
+    bool fallbackVerified = false;
+    unsigned framesVerified = 0;
+    unsigned gpuFrames = 0;
+    double meanMs = 0;
+    double maxMs = 0;
+    std::uint64_t outputBytes = 0;
+    std::string error;
+};
+GpuAdapterReport encodeGpuTextureFrames() {
+    using namespace ultraterimal::agent;
+    GpuAdapterReport report;
+    try {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context))) {
+            return report;
+        }
+        report.d3d11Created = true;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = 1280;
+        desc.Height = 720;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+            throw std::runtime_error("Create offscreen D3D11 BGRA texture");
+        }
+        VideoEncoder encoder({1280, 720, 16000000, 60}, device.Get());
+        report.gpuEnabled = encoder.gpu();
+        if (!report.gpuEnabled) {
+            return report;
+        }
+        ISVCDecoder* raw = nullptr;
+        if (WelsCreateDecoder(&raw) != 0 || !raw) {
+            throw std::runtime_error("Create GPU probe decoder");
+        }
+        struct Decoder {
+            ISVCDecoder* value;
+            ~Decoder() {
+                value->Uninitialize();
+                WelsDestroyDecoder(value);
+            }
+        } decoder{raw};
+        SDecodingParam settings{};
+        settings.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_AVC;
+        if (raw->Initialize(&settings) != 0) {
+            throw std::runtime_error("Initialize GPU probe decoder");
+        }
+        std::vector<std::uint8_t> bgra(1280 * 720 * 4), nv12(1280 * 720 * 3 / 2);
+        double total = 0, maximum = 0;
+        std::uint64_t bytes = 0;
+        unsigned gpuFrames = 0;
+        for (unsigned frame = 0; frame < 60; ++frame) {
+            const auto gray = static_cast<std::uint8_t>(32 + frame % 160);
+            std::fill(bgra.begin(), bgra.end(), gray);
+            if (!convertVideoPixels(bgra, 1280 * 4, 1280, 720, VideoPixelFormat::kNv12, nv12)) {
+                throw std::runtime_error("Convert GPU reference pixels");
+            }
+            context->UpdateSubresource(texture.Get(), 0, nullptr, bgra.data(), 1280 * 4, 0);
+            if (frame == 20) {
+                encoder.setRate(30, 8000000);
+            } else if (frame == 40) {
+                encoder.setRate(60, 16000000);
+            }
+            const auto started = std::chrono::steady_clock::now();
+            const bool key = frame % 20 == 0;
+            const auto timestamp = static_cast<std::uint64_t>(frame + 1) * 16667ULL;
+            auto encoded = encoder.encodeTexture(texture.Get(), timestamp, key);
+            if (!encoded || !encoder.gpu()) {
+                throw std::runtime_error("GPU texture encoding failed");
+            }
+            if (encoded->keyFrame && !describeAvcFrame(encoded->annexB, "")) {
+                throw std::runtime_error("GPU key frame is not independently decodable");
+            }
+            unsigned char* planes[3]{};
+            SBufferInfo decoded{};
+            const auto result = raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(encoded->annexB.data()), static_cast<int>(encoded->annexB.size()), planes, &decoded);
+            if (result != dsErrorFree || decoded.iBufferStatus != 1 || decoded.UsrData.sSystemBuffer.iWidth != 1280 ||
+                decoded.UsrData.sSystemBuffer.iHeight != 720 || encoded->timestampMicroseconds != timestamp || (key && !encoded->keyFrame)) {
+                throw std::runtime_error("GPU output geometry, keyframe or timestamp invalid");
+            }
+            for (int plane = 0; plane < 3; ++plane) {
+                if (!planes[plane]) {
+                    throw std::runtime_error("Missing decoded GPU plane");
+                }
+                const int width = plane ? 640 : 1280, height = plane ? 360 : 720;
+                const int expected = plane ? 128 : nv12[0];
+                const int stride = decoded.UsrData.sSystemBuffer.iStride[plane ? 1 : 0];
+                for (int y = 0; y < height; y += 37) {
+                    for (int x = 0; x < width; x += 53) {
+                        if (std::abs(int(planes[plane][y * stride + x]) - expected) > 4) {
+                            throw std::runtime_error("GPU output color or frame order invalid");
+                        }
+                    }
+                }
+            }
+            const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            total += elapsed;
+            maximum = std::max(maximum, elapsed);
+            bytes += encoded->annexB.size();
+            gpuFrames += encoder.gpu() ? 1 : 0;
+            report.framesVerified = frame + 1;
+        }
+        report.decoded = true;
+        report.meanMs = total / 60;
+        report.maxMs = maximum;
+        report.outputBytes = bytes;
+        report.gpuFrames = gpuFrames;
+        const auto unavailable = encoder.encodeTexture(nullptr, 100 * 16667ULL, true);
+        if (unavailable || unavailable.error() != VideoEncodeError::kGpuUnavailable || encoder.gpu() || encoder.hardware()) {
+            throw std::runtime_error("GPU failure did not fall back to embedded software");
+        }
+        const auto fallback = encoder.encode(bgra, 1280 * 4, 100 * 16667ULL, true);
+        unsigned char* planes[3]{};
+        SBufferInfo output{};
+        if (!fallback || !fallback->keyFrame || !fallback->baselineReset ||
+            raw->DecodeFrameNoDelay(reinterpret_cast<const unsigned char*>(fallback->annexB.data()), static_cast<int>(fallback->annexB.size()), planes, &output) != dsErrorFree ||
+            output.iBufferStatus != 1) {
+            throw std::runtime_error("GPU fallback did not rebuild a decodable software baseline");
+        }
+        report.fallbackVerified = true;
+    } catch (const std::exception& error) {
+        report.error = error.what();
+    }
+    return report;
+}
 std::string inspect(MediaRuntime& runtime, const GUID& codec) {
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, codec};
@@ -217,6 +353,7 @@ int main() {
         out << ",\"h264\":" << inspect(runtime, MFVideoFormat_H264);
     }
     const auto adapter = encodeFrames();
+    const auto gpu = encodeGpuTextureFrames();
     out << ",\"adapter\":{\"decoded\":" << (adapter.decoded ? "true" : "false") << ",\"frames_verified\":" << adapter.framesVerified;
     if (adapter.decoded) {
         out << ",\"mean_encode_decode_ms\":" << adapter.meanMs << ",\"max_encode_decode_ms\":" << adapter.maxMs
@@ -229,7 +366,21 @@ int main() {
     if (adapter.hasHresult) {
         out << ",\"hresult\":" << adapter.hresult;
     }
+    out << "},\"gpu_adapter\":{\"d3d11_created\":" << (gpu.d3d11Created ? "true" : "false")
+        << ",\"gpu_enabled\":" << (gpu.gpuEnabled ? "true" : "false")
+        << ",\"decoded\":" << (gpu.decoded ? "true" : "false")
+        << ",\"fallback_verified\":" << (gpu.fallbackVerified ? "true" : "false")
+        << ",\"frames_verified\":" << gpu.framesVerified
+        << ",\"gpu_frames\":" << gpu.gpuFrames;
+    if (gpu.decoded) {
+        out << ",\"mean_encode_decode_ms\":" << gpu.meanMs << ",\"max_encode_decode_ms\":" << gpu.maxMs
+            << ",\"output_bytes\":" << gpu.outputBytes;
+    }
+    if (!gpu.error.empty()) {
+        out << ",\"error\":" << jsonQuote(gpu.error);
+    }
     out << "},\"agent_hardware_path_implemented\":true}";
     std::cout << out.str() << '\n';
-    return adapter.decoded ? 0 : 1;
+    const bool gpuOk = !(gpu.d3d11Created && gpu.gpuEnabled) || (gpu.decoded && gpu.fallbackVerified && gpu.gpuFrames == 60);
+    return (adapter.decoded && gpuOk) ? 0 : 1;
 }

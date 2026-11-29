@@ -12,6 +12,8 @@ struct MediaRuntime {
     decltype(&MFStartup) startup = nullptr;
     decltype(&MFShutdown) shutdown = nullptr;
     decltype(&MFTEnumEx) enumerate = nullptr;
+    decltype(&MFTEnum2) enumerate2 = nullptr;
+    decltype(&MFCreateAttributes) createAttributes = nullptr;
     decltype(&MFCreateMediaType) createType = nullptr;
     decltype(&MFCreateSample) createSample = nullptr;
     decltype(&MFCreateMemoryBuffer) createBuffer = nullptr;
@@ -20,13 +22,16 @@ struct MediaRuntime {
     HMODULE videoSamples = nullptr;
     decltype(&MFCreateVideoSampleFromSurface) createVideoSample = nullptr;
     HRESULT status = E_NOTIMPL;
+    bool ownsCom = false;
     bool started = false;
 
     MediaRuntime(const MediaRuntime&) = delete;
     MediaRuntime& operator=(const MediaRuntime&) = delete;
 
     MediaRuntime() {
-        if (FAILED(com)) {
+        if (SUCCEEDED(com)) {
+            ownsCom = true;
+        } else if (com != RPC_E_CHANGED_MODE) {
             status = com;
             return;
         }
@@ -38,6 +43,8 @@ struct MediaRuntime {
         startup = reinterpret_cast<decltype(startup)>(GetProcAddress(library, "MFStartup"));
         shutdown = reinterpret_cast<decltype(shutdown)>(GetProcAddress(library, "MFShutdown"));
         enumerate = reinterpret_cast<decltype(enumerate)>(GetProcAddress(library, "MFTEnumEx"));
+        enumerate2 = reinterpret_cast<decltype(enumerate2)>(GetProcAddress(library, "MFTEnum2"));
+        createAttributes = reinterpret_cast<decltype(createAttributes)>(GetProcAddress(library, "MFCreateAttributes"));
         createType = reinterpret_cast<decltype(createType)>(GetProcAddress(library, "MFCreateMediaType"));
         createSample = reinterpret_cast<decltype(createSample)>(GetProcAddress(library, "MFCreateSample"));
         createBuffer = reinterpret_cast<decltype(createBuffer)>(GetProcAddress(library, "MFCreateMemoryBuffer"));
@@ -59,7 +66,7 @@ struct MediaRuntime {
         if (videoSamples) {
             FreeLibrary(videoSamples);
         }
-        if (SUCCEEDED(com)) {
+        if (ownsCom) {
             CoUninitialize();
         }
     }

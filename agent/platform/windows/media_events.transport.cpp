@@ -21,9 +21,10 @@ struct MediaEvents::State final : IMFAsyncCallback {
     bool stopped = false;
 
     explicit State(IMFMediaEventGenerator* generator) : source(generator) {
-        if (!generator || !ready || FAILED(source.As(&shutdown))) {
+        if (!generator || !ready) {
             throw std::runtime_error("Cannot create media event wait");
         }
+        (void)source.As(&shutdown);
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** object) noexcept override {
         if (!object) {
@@ -48,10 +49,21 @@ struct MediaEvents::State final : IMFAsyncCallback {
     HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) noexcept override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* completion) noexcept override {
         try {
-            Microsoft::WRL::ComPtr<IMFMediaEvent> completed;
-            const auto status = source->EndGetEvent(completion, &completed);
+            Microsoft::WRL::ComPtr<IMFMediaEventGenerator> localSource;
             {
                 const std::lock_guard lock(mutex);
+                if (stopped || !source) {
+                    return S_OK;
+                }
+                localSource = source;
+            }
+            Microsoft::WRL::ComPtr<IMFMediaEvent> completed;
+            const auto status = localSource->EndGetEvent(completion, &completed);
+            {
+                const std::lock_guard lock(mutex);
+                if (stopped) {
+                    return S_OK;
+                }
                 result = status;
                 event = std::move(completed);
             }
@@ -59,7 +71,13 @@ struct MediaEvents::State final : IMFAsyncCallback {
             return S_OK;
         } catch (...) {
             // Never allow a C++ exception to cross the COM callback boundary.
-            SetEvent(ready.get());
+            try {
+                const std::lock_guard lock(mutex);
+                if (!stopped) {
+                    SetEvent(ready.get());
+                }
+            } catch (...) {
+            }
             return E_FAIL;
         }
     }
@@ -67,7 +85,10 @@ struct MediaEvents::State final : IMFAsyncCallback {
 MediaEvents::MediaEvents(IMFMediaEventGenerator* source) : state_(new State(source)) {
     const auto result = source->BeginGetEvent(state_, nullptr);
     if (FAILED(result)) {
-        state_->result = result;
+        {
+            const std::lock_guard lock(state_->mutex);
+            state_->result = result;
+        }
         SetEvent(state_->ready.get());
     }
 }
@@ -76,16 +97,29 @@ MediaEvents::~MediaEvents() {
     state_->Release();
 }
 void MediaEvents::stop() noexcept {
-    if (state_->stopped) {
-        return;
+    Microsoft::WRL::ComPtr<IMFMediaEventGenerator> oldSource;
+    Microsoft::WRL::ComPtr<IMFShutdown> oldShutdown;
+    {
+        const std::lock_guard lock(state_->mutex);
+        if (state_->stopped) {
+            return;
+        }
+        state_->stopped = true;
+        oldSource = std::move(state_->source);
+        oldShutdown = std::move(state_->shutdown);
+        state_->event.Reset();
     }
-    state_->stopped = true;
-    state_->shutdown->Shutdown();
+    if (oldShutdown) {
+        oldShutdown->Shutdown();
+    }
     SetEvent(state_->ready.get());
 }
 std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(std::chrono::milliseconds timeout) {
-    if (state_->stopped) {
-        return std::unexpected(MF_E_SHUTDOWN);
+    {
+        const std::lock_guard lock(state_->mutex);
+        if (state_->stopped) {
+            return std::unexpected(MF_E_SHUTDOWN);
+        }
     }
     if (timeout.count() < 0 || timeout.count() >= std::numeric_limits<DWORD>::max()) {
         return std::unexpected(E_INVALIDARG);
@@ -97,17 +131,22 @@ std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(
         return std::unexpected(error);
     }
     Microsoft::WRL::ComPtr<IMFMediaEvent> event;
+    Microsoft::WRL::ComPtr<IMFMediaEventGenerator> localSource;
     HRESULT result;
     {
         const std::lock_guard lock(state_->mutex);
+        if (state_->stopped) {
+            return std::unexpected(MF_E_SHUTDOWN);
+        }
         result = state_->result;
         event = std::move(state_->event);
+        localSource = state_->source;
     }
-    if (FAILED(result) || !event) {
+    if (FAILED(result) || !event || !localSource) {
         stop();
         return std::unexpected(FAILED(result) ? result : E_UNEXPECTED);
     }
-    result = state_->source->BeginGetEvent(state_, nullptr);
+    result = localSource->BeginGetEvent(state_, nullptr);
     if (FAILED(result)) {
         stop();
         return std::unexpected(result);

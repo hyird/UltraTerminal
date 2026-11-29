@@ -26,6 +26,12 @@ struct MediaEncodedFrame {
     std::uint64_t timestampMicroseconds;
     bool keyFrame;
 };
+struct MediaRateTargets {
+    std::uint32_t meanBitrate;
+    std::uint32_t maxBitrate;
+    std::uint32_t bufferSizeBytes;
+};
+MediaRateTargets computeMediaRateTargets(std::uint32_t bitrate, std::uint32_t nominalFramesPerSecond, std::uint32_t framesPerSecond) noexcept;
 // Thread-affine H.264 hardware adapter. Call only on an encoding worker.
 // Media Foundation is optional and dynamically loaded. Startup failure throws;
 // frame/rate failures return HRESULT and require recreating the encoder.

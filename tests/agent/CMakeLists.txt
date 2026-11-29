@@ -48,8 +48,13 @@ if(WIN32)
     add_test(NAME agent.video_encoder COMMAND agent-video-encoder-tests)
     set_tests_properties(agent.video_encoder PROPERTIES LABELS unit TIMEOUT 20)
 
+    add_executable(agent-media-events-tests media_events.cpp)
+    target_link_libraries(agent-media-events-tests PRIVATE ultraterimal-agent-core ole32 mfuuid)
+    add_test(NAME agent.media_events COMMAND agent-media-events-tests)
+    set_tests_properties(agent.media_events PROPERTIES LABELS unit TIMEOUT 10)
+
     add_executable(agent-hardware-video-probe hardware_video_probe.cpp)
-    target_link_libraries(agent-hardware-video-probe PRIVATE ultraterimal-agent-core OpenH264::OpenH264 ole32 mfuuid)
+    target_link_libraries(agent-hardware-video-probe PRIVATE ultraterimal-agent-core OpenH264::OpenH264 d3d11 ole32 mfuuid)
     add_test(NAME agent.video_hardware COMMAND agent-hardware-video-probe)
     set_tests_properties(agent.video_hardware PROPERTIES TIMEOUT 30)
 
