@@ -30,4 +30,35 @@ class UniqueHandle {
   private:
     HANDLE handle_ = nullptr;
 };
+
+template <typename T = void>
+class UniqueLocalMem {
+  public:
+    explicit UniqueLocalMem(T* ptr = nullptr) noexcept : ptr_(ptr) {}
+    ~UniqueLocalMem() { reset(); }
+    UniqueLocalMem(const UniqueLocalMem&) = delete;
+    UniqueLocalMem& operator=(const UniqueLocalMem&) = delete;
+    UniqueLocalMem(UniqueLocalMem&& other) noexcept : ptr_(std::exchange(other.ptr_, nullptr)) {}
+    UniqueLocalMem& operator=(UniqueLocalMem&& other) noexcept {
+        if (this != &other) {
+            reset(std::exchange(other.ptr_, nullptr));
+        }
+        return *this;
+    }
+    T* get() const noexcept { return ptr_; }
+    T** put() noexcept {
+        reset();
+        return &ptr_;
+    }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    void reset(T* ptr = nullptr) noexcept {
+        if (ptr_) {
+            LocalFree(ptr_);
+        }
+        ptr_ = ptr;
+    }
+
+  private:
+    T* ptr_ = nullptr;
+};
 } // namespace ultraterimal::agent

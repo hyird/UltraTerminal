@@ -1,5 +1,6 @@
 #include "device.service.h"
 
+#include <limits>
 #include <stdexcept>
 
 #include "common/database.h"
@@ -145,11 +146,11 @@ ruvia::task<bool> DeviceService::rename(ruvia::db_executor db, std::string userI
     }
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query("SELECT d.id FROM devices d WHERE d.id=? AND d.revoked_at IS NULL AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled) FOR UPDATE", deviceId, userId, userId);
-    co_await tx.execute("UPDATE devices d SET name=? WHERE d.id=? AND d.revoked_at IS NULL AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled)", name, deviceId, userId, userId);
     if (rows.empty()) {
         co_await tx.rollback();
         co_return false;
     }
+    co_await tx.execute("UPDATE devices d SET name=? WHERE d.id=? AND d.revoked_at IS NULL AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled)", name, deviceId, userId, userId);
     co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success) VALUES(?,?,'device.rename',true)", userId, deviceId);
     co_await tx.commit();
     co_return true;
@@ -161,18 +162,36 @@ ruvia::task<bool> DeviceService::transferOwner(ruvia::db_executor db, std::strin
         co_await tx.rollback();
         co_return false;
     }
-    const auto actorRows = co_await tx.query("SELECT id FROM users WHERE id=? AND role='admin' AND NOT disabled FOR UPDATE", actorId);
-    if (actorRows.empty()) {
-        co_await tx.rollback();
-        co_return false;
-    }
     const auto oldOwnerId = dbField<std::string>(device[0][0]);
     if (oldOwnerId == targetUserId) {
         co_await tx.rollback();
         co_return false;
     }
-    const auto targetRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", targetUserId);
-    if (targetRows.empty()) {
+    // Lock actor and target users in deterministic ID order to avoid AB-BA deadlocks.
+    const auto userValid = [](const ruvia::db_rows& rows, const bool requireAdmin) -> bool {
+        if (rows.empty() || dbField<bool>(rows[0]["disabled"])) {
+            return false;
+        }
+        return !requireAdmin || dbField<std::string>(rows[0]["role"]) == "admin";
+    };
+    bool actorOk = false;
+    bool targetOk = false;
+    if (actorId == targetUserId) {
+        const auto rows = co_await tx.query("SELECT id,role,disabled FROM users WHERE id=? FOR UPDATE", actorId);
+        actorOk = userValid(rows, true);
+        targetOk = actorOk;
+    } else if (actorId < targetUserId) {
+        const auto actorRows = co_await tx.query("SELECT id,role,disabled FROM users WHERE id=? FOR UPDATE", actorId);
+        const auto targetRows = co_await tx.query("SELECT id,role,disabled FROM users WHERE id=? FOR UPDATE", targetUserId);
+        actorOk = userValid(actorRows, true);
+        targetOk = userValid(targetRows, false);
+    } else {
+        const auto targetRows = co_await tx.query("SELECT id,role,disabled FROM users WHERE id=? FOR UPDATE", targetUserId);
+        const auto actorRows = co_await tx.query("SELECT id,role,disabled FROM users WHERE id=? FOR UPDATE", actorId);
+        targetOk = userValid(targetRows, false);
+        actorOk = userValid(actorRows, true);
+    }
+    if (!actorOk || !targetOk) {
         co_await tx.rollback();
         co_return false;
     }
@@ -189,11 +208,11 @@ ruvia::task<bool> DeviceService::transferOwner(ruvia::db_executor db, std::strin
 ruvia::task<bool> DeviceService::remove(ruvia::db_executor db, std::string userId, std::string deviceId) const {
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query("SELECT d.id FROM devices d WHERE d.id=? AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled) FOR UPDATE", deviceId, userId, userId);
-    co_await tx.execute("UPDATE devices d SET revoked_at=COALESCE(revoked_at,UTC_TIMESTAMP(6)) WHERE d.id=? AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled)", deviceId, userId, userId);
     if (rows.empty()) {
         co_await tx.rollback();
         co_return false;
     }
+    co_await tx.execute("UPDATE devices d SET revoked_at=COALESCE(revoked_at,UTC_TIMESTAMP(6)) WHERE d.id=? AND d.owner_id=? AND EXISTS (SELECT 1 FROM users u WHERE u.id=? AND NOT u.disabled)", deviceId, userId, userId);
     co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success) VALUES(?,?,'device.delete',true)", userId, deviceId);
     co_await tx.commit();
     co_return true;
@@ -216,10 +235,13 @@ ruvia::task<std::optional<RestartOperation>> DeviceService::restartByIdempotency
     co_return RestartOperation{dbField<std::string>(rows[0][0]), dbField<std::string>(rows[0][1]), dbField<std::string>(rows[0][2]), static_cast<std::uint64_t>(dbField<std::int64_t>(rows[0][3])), static_cast<std::uint64_t>(dbField<std::int64_t>(rows[0][4]))};
 }
 ruvia::task<std::optional<RestartOperation>> DeviceService::createRestart(ruvia::db_executor db, std::string userId, std::string deviceId, std::string idempotencyKey, std::uint64_t bootTimeUnixSeconds) const {
-    if (idempotencyKey.empty() || idempotencyKey.size() > 128 || idempotencyKey.find('\0') != std::string_view::npos) {
+    if (idempotencyKey.empty() || idempotencyKey.size() > 128 || idempotencyKey.find('\0') != std::string_view::npos ||
+        bootTimeUnixSeconds > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
         co_return std::nullopt;
     }
     auto tx = co_await db.begin_transaction(kReadCommitted);
+    // Lock devices before users to match SessionService/transferOwner/setGrant lock ordering.
+    const auto device = co_await tx.query("SELECT id FROM devices WHERE id=? AND revoked_at IS NULL FOR UPDATE", deviceId);
     const auto actorLock = co_await tx.query("SELECT id FROM users WHERE id=? FOR UPDATE", userId);
     if (actorLock.empty()) {
         co_await tx.rollback();
@@ -235,7 +257,6 @@ ruvia::task<std::optional<RestartOperation>> DeviceService::createRestart(ruvia:
         co_await tx.commit();
         co_return result;
     }
-    const auto device = co_await tx.query("SELECT id FROM devices WHERE id=? AND revoked_at IS NULL FOR UPDATE", deviceId);
     if (device.empty()) {
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) SELECT id,NULL,'device.system_restart.request',false,'denied' FROM users WHERE id=?", userId);
         co_await tx.commit();
@@ -257,8 +278,8 @@ ruvia::task<std::optional<RestartOperation>> DeviceService::createRestart(ruvia:
 ruvia::task<std::optional<RestartOperation>> DeviceService::restart(ruvia::db_executor db, std::string userId, std::string operationId) const {
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto expired = co_await tx.query("SELECT user_id,device_id FROM restart_operations WHERE operation_id=? AND user_id=? AND status='PENDING' AND expires_at<=UTC_TIMESTAMP(6) FOR UPDATE", operationId, userId);
-    co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE operation_id=? AND user_id=? AND status='PENDING' AND expires_at<=UTC_TIMESTAMP(6)", operationId, userId);
     if (!expired.empty()) {
+        co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE operation_id=? AND user_id=? AND status='PENDING' AND expires_at<=UTC_TIMESTAMP(6)", operationId, userId);
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',false,'pending_expired')", dbField<std::string>(expired[0][0]), dbField<std::string>(expired[0][1]));
     }
     const auto rows = co_await tx.query("SELECT r.operation_id,r.device_id,r.status,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',r.expires_at),COALESCE(r.boot_time_unix_seconds,0) FROM restart_operations r JOIN users u ON u.id=r.user_id WHERE r.operation_id=? AND r.user_id=? AND NOT u.disabled", operationId, userId);
@@ -280,8 +301,8 @@ ruvia::task<bool> DeviceService::applyRestartResult(ruvia::db_executor db, Devic
     const auto win32Error = result.status() == wire::WindowsRestartResult::FAILED ? ruvia::db_value(static_cast<std::int64_t>(result.win32_error())) : ruvia::db_value(nullptr);
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query("SELECT r.user_id,r.device_id FROM restart_operations r JOIN devices d ON d.id=r.device_id WHERE r.operation_id=? AND r.device_id=? AND d.credential_hash=? AND d.revoked_at IS NULL AND r.status IN ('PENDING','UNKNOWN') AND NOT (r.status='UNKNOWN' AND ?='UNKNOWN') FOR UPDATE", result.operation_id(), device.id, device.credentialHash, status);
-    co_await tx.execute("UPDATE restart_operations r JOIN devices d ON d.id=r.device_id SET r.status=?,r.result_status=?,r.win32_error=?,r.updated_at=UTC_TIMESTAMP(6) WHERE r.operation_id=? AND r.device_id=? AND d.credential_hash=? AND d.revoked_at IS NULL AND r.status IN ('PENDING','UNKNOWN') AND NOT (r.status='UNKNOWN' AND ?='UNKNOWN')", status, status, win32Error, result.operation_id(), device.id, device.credentialHash, status);
     if (!rows.empty()) {
+        co_await tx.execute("UPDATE restart_operations r JOIN devices d ON d.id=r.device_id SET r.status=?,r.result_status=?,r.win32_error=?,r.updated_at=UTC_TIMESTAMP(6) WHERE r.operation_id=? AND r.device_id=? AND d.credential_hash=? AND d.revoked_at IS NULL AND r.status IN ('PENDING','UNKNOWN') AND NOT (r.status='UNKNOWN' AND ?='UNKNOWN')", status, status, win32Error, result.operation_id(), device.id, device.credentialHash, status);
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',?,?)", dbField<std::string>(rows[0][0]), dbField<std::string>(rows[0][1]), status == "ACCEPTED", status);
     }
     co_await tx.commit();
@@ -292,8 +313,8 @@ ruvia::task<void> DeviceService::updateRestart(ruvia::db_executor db, std::strin
     const auto win32Value = win32Error ? ruvia::db_value(static_cast<std::int64_t>(*win32Error)) : ruvia::db_value(nullptr);
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query("SELECT user_id,device_id FROM restart_operations WHERE operation_id=? AND status='PENDING' AND ?='FAILED' FOR UPDATE", operationId, status);
-    co_await tx.execute("UPDATE restart_operations SET status=?,result_status=?,win32_error=?,updated_at=UTC_TIMESTAMP(6) WHERE operation_id=? AND status='PENDING' AND ?='FAILED'", status, resultStatus, win32Value, operationId, status);
     if (!rows.empty()) {
+        co_await tx.execute("UPDATE restart_operations SET status=?,result_status=?,win32_error=?,updated_at=UTC_TIMESTAMP(6) WHERE operation_id=? AND status='PENDING' AND ?='FAILED'", status, resultStatus, win32Value, operationId, status);
         co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',?,?)", dbField<std::string>(rows[0][0]), dbField<std::string>(rows[0][1]), status == "ACCEPTED", status);
     }
     co_await tx.commit();
@@ -301,9 +322,11 @@ ruvia::task<void> DeviceService::updateRestart(ruvia::db_executor db, std::strin
 ruvia::task<void> DeviceService::recoverRestarts(ruvia::db_executor db) const {
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await tx.query("SELECT user_id,device_id FROM restart_operations WHERE status='PENDING' FOR UPDATE");
-    co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE status='PENDING'");
-    for (const auto& row : rows) {
-        co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',false,'gateway_restarted')", dbField<std::string>(row[0]), dbField<std::string>(row[1]));
+    if (!rows.empty()) {
+        co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE status='PENDING'");
+        for (const auto& row : rows) {
+            co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',false,'gateway_restarted')", dbField<std::string>(row[0]), dbField<std::string>(row[1]));
+        }
     }
     co_await tx.commit();
 }

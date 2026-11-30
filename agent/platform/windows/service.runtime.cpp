@@ -189,6 +189,12 @@ void installService() {
         DeleteService(service.get());
         throw std::system_error(static_cast<int>(error), std::system_category(), "ChangeServiceConfig2W");
     }
+    SERVICE_SID_INFO sidInfo{SERVICE_SID_TYPE_UNRESTRICTED};
+    if (!ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo)) {
+        const auto error = GetLastError();
+        DeleteService(service.get());
+        throw std::system_error(static_cast<int>(error), std::system_category(), "ChangeServiceConfig2W service SID");
+    }
     try {
         installWindowsLoginProvider(agentExecutablePath().parent_path() / L"ultraterimal_login.dll");
     } catch (...) {
@@ -219,9 +225,19 @@ void uninstallService() {
 }
 void startService() {
     ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-    ServiceHandle service(OpenServiceW(manager.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS));
+    auto rawService = OpenServiceW(manager.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
+    bool canConfigure = rawService != nullptr;
+    if (!rawService) {
+        rawService = OpenServiceW(manager.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS);
+    }
+    ServiceHandle service(rawService);
     if (query(service.get()).dwCurrentState == SERVICE_RUNNING) {
         return;
+    }
+    if (canConfigure) {
+        // Ensure upgraded installations acquire NT SERVICE\UltraterimalAgent SID on restart.
+        SERVICE_SID_INFO sidInfo{SERVICE_SID_TYPE_UNRESTRICTED};
+        (void)ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo);
     }
     if (!StartServiceW(service.get(), 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
         check(FALSE, "StartServiceW");

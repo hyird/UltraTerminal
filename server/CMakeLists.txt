@@ -75,6 +75,6 @@ endif()
 target_link_options(ultraterimal-server PRIVATE
     "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>>:-Wl,--gc-sections,-s>"
     "$<$<AND:$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<CONFIG:Release>,$<BOOL:${ULTRATERIMAL_LINKER_SUPPORTS_ICF}>>:-Wl,--icf=safe>")
-target_link_libraries(ultraterimal-server PRIVATE ultraterimal-server-core ultraterimal-control-runtime ultraterimal-desktop-runtime ultraterimal-terminal-runtime ruvia::web)
+target_link_libraries(ultraterimal-server PRIVATE ultraterimal-server-core ultraterimal-control-runtime ultraterimal-desktop-runtime ultraterimal-terminal-runtime OpenSSL::SSL OpenSSL::Crypto)
 
 install(TARGETS ultraterimal-server RUNTIME DESTINATION bin)

@@ -63,6 +63,16 @@ int main() {
         const auto unionRange = dual.planConversionRange(0, 7, 3, kWidth, kHeight, VideoPixelFormat::kNv12, 10, 14, true);
         require(unionRange.begin == 4 && unionRange.end == 14, "Cross-slot serial + 2 must plan union [4, 14)");
 
+        // 4b. Direct-converted frame returning empty planConversionRange must keep its true dirty band
+        // so the alternate slot computes the full cross-slot union rather than [0, 0).
+        const auto noopRange = dual.planConversionRange(1, 7, 2, kWidth, kHeight, VideoPixelFormat::kNv12, 4, 8, true);
+        require(noopRange.empty(), "Already direct-converted slot 1 must plan empty range");
+        require(dual.slot(1).hasDirtyBand && dual.slot(1).dirtyRowBegin == 4 && dual.slot(1).dirtyRowEnd == 8,
+                "Direct-converted slot 1 must retain its dirty band [4, 8)");
+        const auto preservedUnion = dual.planConversionRange(0, 7, 3, kWidth, kHeight, VideoPixelFormat::kNv12, 10, 14, true);
+        require(preservedUnion.begin == 4 && preservedUnion.end == 14,
+                "Alternate slot must observe preserved dirty band from direct-converted slot");
+
         // 5. Epoch, geometry, format mismatch or skipped serial falls back to full frame.
         require(dual.planConversionRange(0, 8, 2, kWidth, kHeight, VideoPixelFormat::kNv12, 4, 8, true).height() == kHeight,
                 "Epoch change must trigger full frame");

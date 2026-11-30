@@ -6,8 +6,6 @@
 #include <optional>
 
 #include <google/protobuf/io/coded_stream.h>
-#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
-#include <google/protobuf/wire_format_lite.h>
 
 #include "ultraterimal/protocol/automation.protocol.h"
 #include "ultraterimal/protocol/desktop_failure.protocol.h"
@@ -36,6 +34,10 @@ bool restartDeviceId(std::string_view value) {
 }
 bool dimensions(std::uint32_t width, std::uint32_t height) {
     return width > 0 && height > 0 && width <= 16384 && height <= 16384;
+}
+bool printableToken(std::string_view value, std::size_t maxLength) noexcept {
+    return !value.empty() && value.size() <= maxLength &&
+           std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 0x20 && c != 0x7f; });
 }
 constexpr std::uint32_t kMaximumDurationMicroseconds = 60000000;
 bool flowSample(const wire::DesktopFlowSample& sample) {
@@ -148,12 +150,13 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
     if (!sessionScoped && !noHeaderMeta()) {
         return invalid();
     }
-    if (sessionScoped && !identifier(m.session_id())) {
+    if (sessionScoped && m.session_id().empty()) {
         return invalid();
     }
     switch (m.body_case()) {
     case wire::Envelope::kHello:
-        if (!identifier(m.hello().device_id()) || m.hello().agent_version().empty() || m.hello().agent_version().size() > 64 || m.hello().capabilities().desktop_input_contract() > 2 ||
+        if (!identifier(m.hello().device_id()) || !printableToken(m.hello().agent_version(), 64) || m.hello().capabilities().desktop_input_contract() > 2 ||
+            m.hello().capabilities().boot_time_unix_seconds() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             (!m.hello().capabilities().platform().empty() && !validPlatform(m.hello().capabilities().platform()))) {
             return invalid();
         }
@@ -247,7 +250,10 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         break;
     case wire::Envelope::kSessionOpen:
-        if (!wire::SessionKind_IsValid(m.session_open().kind()) || m.session_open().kind() == wire::SESSION_UNSPECIFIED || m.session_open().channels_size() != (m.session_open().kind() == wire::DESKTOP ? 2 : 1) ||
+        if (!m.channel_id().empty() || !noFrameMeta() ||
+            !wire::SessionKind_IsValid(m.session_open().kind()) || m.session_open().kind() == wire::SESSION_UNSPECIFIED ||
+            m.session_open().channels_size() != (m.session_open().kind() == wire::DESKTOP ? 2 : 1) ||
+            (m.session_open().kind() == wire::SSH && !m.session_open().write_control()) ||
             ((m.session_open().kind() == wire::DESKTOP && m.session_open().write_control()) ? m.session_open().desktop_input_contract() != 2 : m.session_open().desktop_input_contract() != 0)) {
             return invalid();
         }
@@ -265,25 +271,25 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         break;
     case wire::Envelope::kChannelOpen:
-        if (!identifier(m.channel_id()) || !noFrameMeta() ||
+        if (m.channel_id().empty() || m.sequence() != 1 || !noFrameMeta() ||
             !wire::ChannelPurpose_IsValid(m.channel_open().purpose()) || m.channel_open().purpose() == wire::CHANNEL_UNSPECIFIED ||
             m.channel_open().ticket().empty() || m.channel_open().ticket().size() > 4096) {
             return invalid();
         }
         break;
     case wire::Envelope::kDesktopProbe:
-        if (!identifier(m.channel_id()) || !noFrameMeta() ||
+        if (m.channel_id().empty() || !noFrameMeta() ||
             !m.desktop_probe().nonce() || m.desktop_probe().accepted_response_nonce() >= m.desktop_probe().nonce()) {
             return invalid();
         }
         break;
     case wire::Envelope::kRequestRefresh:
-        if (!identifier(m.channel_id()) || m.frame_id() || m.base_frame_id()) {
+        if (m.channel_id().empty() || m.frame_id() || m.base_frame_id()) {
             return invalid();
         }
         break;
     case wire::Envelope::kChannelReady:
-        if (!identifier(m.channel_id()) || m.sequence() != 1 || !noFrameMeta() ||
+        if (m.channel_id().empty() || m.sequence() != 1 || !noFrameMeta() ||
             (m.channel_ready().continuous_frames() && m.channel_ready().desktop_optimization_contract() != 2)) {
             return invalid();
         }
@@ -299,6 +305,9 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         break;
     case wire::Envelope::kVideoConfig:
+        if (m.channel_id().empty() || m.frame_id() || m.base_frame_id()) {
+            return invalid();
+        }
         if (m.video_config().has_session_capabilities() && !validDesktopSessionCapabilities(m.video_config().session_capabilities())) {
             return invalid();
         }
@@ -312,14 +321,16 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         if (!m.generation() || !dimensions(m.video_config().width(), m.video_config().height()) ||
             static_cast<std::uint64_t>(m.video_config().width()) * m.video_config().height() > 33554432ULL ||
-            m.video_config().codec().empty() || m.video_config().codec().size() > 128) {
+            !printableToken(m.video_config().codec(), 128)) {
             return invalid();
         }
         break;
     case wire::Envelope::kVideoFrame: {
         const auto& frame = m.video_frame();
         const std::size_t dataSize = omittedPayloadBytes.value_or(frame.data().size());
-        if (!m.generation() || !m.frame_id() || dataSize == 0 || (frame.gpu_encoding() && !frame.hardware_encoding()) ||
+        if (m.channel_id().empty() || !m.generation() || !m.frame_id() || dataSize == 0 ||
+            frame.encode_microseconds() > kMaximumDurationMicroseconds ||
+            (frame.gpu_encoding() && !frame.hardware_encoding()) ||
             (frame.repeated() ? !m.base_frame_id() || m.base_frame_id() >= m.frame_id() : m.base_frame_id() != 0) ||
             !stageTiming(frame.stage_timing()) ||
             (frame.has_target_frames_per_second() != frame.has_target_bitrate()) ||
@@ -332,7 +343,9 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
     }
     case wire::Envelope::kQualityFeedback: {
         const auto& feedback = m.quality_feedback();
-        if (feedback.maximum_pending_video_frames() > 128 ||
+        if (m.channel_id().empty() || !noFrameMeta() ||
+            feedback.decode_microseconds() > kMaximumDurationMicroseconds ||
+            feedback.maximum_pending_video_frames() > 128 ||
             !browserTiming(feedback.browser_timing()) || (feedback.has_browser_timing() && (!feedback.displayed_generation() || !feedback.displayed_frame()))) {
             return invalid();
         }
@@ -350,7 +363,7 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
     }
     case wire::Envelope::kDesktopPipelineReport: {
         const auto& report = m.desktop_pipeline_report();
-        if (!identifier(m.channel_id()) || !noFrameMeta() || report.samples_size() > 32 ||
+        if (m.channel_id().empty() || !noFrameMeta() || report.samples_size() > 32 ||
             (!report.samples_size() && !report.dropped_samples())) {
             return invalid();
         }
@@ -366,35 +379,38 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         break;
     }
     case wire::Envelope::kDesktopVideoCapabilities:
-        if (!noFrameMeta()) {
+        if (m.channel_id().empty() || !noFrameMeta()) {
             return invalid();
         }
         break;
     case wire::Envelope::kInputEvent:
-        if (!m.generation() || m.frame_id() || m.base_frame_id() || !validateInputEvent(m.input_event())) {
+        if (m.channel_id().empty() || !m.generation() || m.frame_id() || m.base_frame_id() || !validateInputEvent(m.input_event())) {
             return invalid();
         }
         break;
     case wire::Envelope::kDesktopResize:
-        if (!m.desktop_resize().request_id() || m.desktop_resize().width() < 16 || m.desktop_resize().height() < 16 ||
+        if (m.channel_id().empty() || !m.desktop_resize().request_id() || m.desktop_resize().width() < 16 || m.desktop_resize().height() < 16 ||
             m.desktop_resize().width() > 4096 || m.desktop_resize().height() > 2160 ||
             m.desktop_resize().width() % 2 || m.desktop_resize().height() % 2 || !noFrameMeta()) {
             return invalid();
         }
         break;
     case wire::Envelope::kDesktopResizeResult:
-        if (!m.desktop_resize_result().request_id() || !noFrameMeta()) {
+        if (m.channel_id().empty() || !m.desktop_resize_result().request_id() || !noFrameMeta()) {
             return invalid();
         }
         break;
     case wire::Envelope::kDesktopSecureAttentionResult:
-        if (!noFrameMeta()) {
+        if (m.channel_id().empty() || !noFrameMeta()) {
             return invalid();
         }
         break;
     case wire::Envelope::kCursorUpdate: {
         const auto& cursor = m.cursor_update();
         const std::size_t rgbaSize = omittedPayloadBytes.value_or(cursor.rgba().size());
+        if (m.channel_id().empty() || !noFrameMeta()) {
+            return invalid();
+        }
         if (rgbaSize == 0) {
             if (cursor.width() || cursor.height() || cursor.hotspot_x() || cursor.hotspot_y()) {
                 return invalid();
@@ -407,18 +423,18 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         break;
     }
     case wire::Envelope::kTerminalData:
-        if (!identifier(m.channel_id()) || !noFrameMeta() || m.terminal_data().data().size() > 64 * 1024) {
+        if (m.channel_id().empty() || !noFrameMeta() || m.terminal_data().data().size() > 64 * 1024) {
             return invalid();
         }
         break;
     case wire::Envelope::kTerminalResize:
-        if (!identifier(m.channel_id()) || !noFrameMeta() || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) ||
+        if (m.channel_id().empty() || !noFrameMeta() || !dimensions(m.terminal_resize().columns(), m.terminal_resize().rows()) ||
             m.terminal_resize().columns() > kMaximumTerminalColumns || m.terminal_resize().rows() > kMaximumTerminalRows) {
             return invalid();
         }
         break;
     case wire::Envelope::kTerminalExit:
-        if (!identifier(m.channel_id()) || !noFrameMeta()) {
+        if (m.channel_id().empty() || !noFrameMeta()) {
             return invalid();
         }
         break;
@@ -441,7 +457,9 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         break;
     case wire::Envelope::kFileListResult: {
         const auto& result = m.file_list_result();
-        if (!result.request_id() || !wire::FileErrorCode_IsValid(result.error()) || !validFilePathText(result.normalized_path(), true) || !validFilePathText(result.parent_path(), true) ||
+        if (!result.request_id() || !wire::FileErrorCode_IsValid(result.error()) ||
+            (result.success() && result.error() != wire::FILE_ERROR_NONE) ||
+            !validFilePathText(result.normalized_path(), true) || !validFilePathText(result.parent_path(), true) ||
             static_cast<std::size_t>(result.entries_size()) > kMaximumFileListEntries) {
             return invalid();
         }
@@ -459,7 +477,9 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         break;
     case wire::Envelope::kFileStatResult: {
         const auto& result = m.file_stat_result();
-        if (!result.request_id() || !wire::FileErrorCode_IsValid(result.error()) || result.name().size() > 512 || result.name().find('\0') != std::string::npos) {
+        if (!result.request_id() || !wire::FileErrorCode_IsValid(result.error()) ||
+            (result.success() && result.error() != wire::FILE_ERROR_NONE) ||
+            result.name().size() > 512 || result.name().find('\0') != std::string::npos) {
             return invalid();
         }
         break;
@@ -498,13 +518,13 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         break;
     case wire::Envelope::kAudioControl:
-        if (!identifier(m.channel_id()) || !noFrameMeta()) {
+        if (m.channel_id().empty() || !noFrameMeta()) {
             return invalid();
         }
         break;
     case wire::Envelope::kAudioConfig: {
         const auto& config = m.audio_config();
-        if (!identifier(m.channel_id()) || !noFrameMeta()) {
+        if (m.channel_id().empty() || !noFrameMeta()) {
             return invalid();
         }
         if (config.available()) {
@@ -518,7 +538,7 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
     }
     case wire::Envelope::kAudioFrame: {
         const std::size_t dataSize = omittedPayloadBytes.value_or(m.audio_frame().data().size());
-        if (!identifier(m.channel_id()) || !noFrameMeta() || dataSize == 0 || dataSize > 4096) {
+        if (m.channel_id().empty() || !noFrameMeta() || dataSize == 0 || dataSize > 4096) {
             return invalid();
         }
         break;
@@ -528,70 +548,156 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
     }
     return {};
 }
-template <typename Message>
-bool mergeRawTagField(google::protobuf::io::CodedInputStream& input, std::uint32_t tag, Message& target, std::string& scratch) {
-    using WireFormatLite = google::protobuf::internal::WireFormatLite;
-    const auto wireType = WireFormatLite::GetTagWireType(tag);
-    scratch.clear();
-    if (wireType == WireFormatLite::WIRETYPE_LENGTH_DELIMITED) {
-        std::uint32_t fieldLength = 0;
-        if (!input.ReadVarint32(&fieldLength) || fieldLength > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
-            return false;
-        }
-        {
-            google::protobuf::io::StringOutputStream out(&scratch);
-            google::protobuf::io::CodedOutputStream codedOut(&out);
-            codedOut.WriteTag(tag);
-            codedOut.WriteVarint32(fieldLength);
-        }
-        const std::size_t prefixSize = scratch.size();
-        bool ok = false;
-        scratch.resize_and_overwrite(prefixSize + fieldLength, [&](char* dst, std::size_t) {
-            ok = input.ReadRaw(dst + prefixSize, static_cast<int>(fieldLength));
-            return ok ? prefixSize + fieldLength : 0;
-        });
-        if (!ok) {
-            return false;
-        }
-    } else {
-        google::protobuf::io::StringOutputStream out(&scratch);
-        google::protobuf::io::CodedOutputStream codedOut(&out);
-        if (!WireFormatLite::SkipField(&input, tag, &codedOut)) {
-            return false;
-        }
-    }
-    google::protobuf::io::CodedInputStream fieldInput(reinterpret_cast<const std::uint8_t*>(scratch.data()), static_cast<int>(scratch.size()));
-    return target.MergePartialFromCodedStream(&fieldInput) && fieldInput.ConsumedEntireMessage();
-}
-template <typename SubMessage>
-bool parseSubMessageSkippingBytesField(google::protobuf::io::CodedInputStream& input, SubMessage* target, int skippedFieldNumber, std::size_t& skippedBytesSize, std::string& scratch) {
-    using WireFormatLite = google::protobuf::internal::WireFormatLite;
-    std::uint32_t length = 0;
-    if (!input.ReadVarint32(&length) || length > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
-        return false;
-    }
-    const auto limit = input.PushLimit(static_cast<int>(length));
-    // Re-read bytes payload sizes only for fields inside this length-delimited submessage.
-    while (const auto tag = input.ReadTag()) {
-        const int fieldNumber = WireFormatLite::GetTagFieldNumber(tag);
-        if (fieldNumber == skippedFieldNumber && WireFormatLite::GetTagWireType(tag) == WireFormatLite::WIRETYPE_LENGTH_DELIMITED) {
-            std::uint32_t fieldLength = 0;
-            if (!input.ReadVarint32(&fieldLength) || fieldLength > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
-                !input.Skip(static_cast<int>(fieldLength))) {
+struct WireCursor {
+    const std::uint8_t* ptr = nullptr;
+    const std::uint8_t* end = nullptr;
+
+    std::size_t remaining() const noexcept { return static_cast<std::size_t>(end - ptr); }
+    bool empty() const noexcept { return ptr == end; }
+
+    bool readVarint64(std::uint64_t& value) noexcept {
+        value = 0;
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            if (ptr == end) {
                 return false;
             }
-            skippedBytesSize = fieldLength;
+            const std::uint8_t byte = *ptr++;
+            if (shift == 63) {
+                if ((byte & 0x80u) != 0) {
+                    return false;
+                }
+                value |= static_cast<std::uint64_t>(byte & 1u) << 63;
+                return true;
+            }
+            value |= static_cast<std::uint64_t>(byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool readTag(std::uint32_t& tag) noexcept {
+        std::uint64_t raw = 0;
+        if (!readVarint64(raw) || raw == 0 || raw > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        const auto parsed = static_cast<std::uint32_t>(raw);
+        if ((parsed >> 3) == 0) {
+            return false;
+        }
+        tag = parsed;
+        return true;
+    }
+};
+
+constexpr std::uint32_t kWireVarint = 0;
+constexpr std::uint32_t kWireFixed64 = 1;
+constexpr std::uint32_t kWireLengthDelimited = 2;
+constexpr std::uint32_t kWireStartGroup = 3;
+constexpr std::uint32_t kWireEndGroup = 4;
+constexpr std::uint32_t kWireFixed32 = 5;
+
+bool skipWireValue(WireCursor& cursor, std::uint32_t tag, int depth) noexcept {
+    switch (tag & 7u) {
+    case kWireVarint: {
+        std::uint64_t ignored = 0;
+        return cursor.readVarint64(ignored);
+    }
+    case kWireFixed64:
+        if (cursor.remaining() < 8) {
+            return false;
+        }
+        cursor.ptr += 8;
+        return true;
+    case kWireLengthDelimited: {
+        std::uint64_t length = 0;
+        if (!cursor.readVarint64(length) || length > cursor.remaining()) {
+            return false;
+        }
+        cursor.ptr += static_cast<std::size_t>(length);
+        return true;
+    }
+    case kWireStartGroup: {
+        if (depth >= kMaximumProtoRecursionDepth) {
+            return false;
+        }
+        const std::uint32_t endTag = (tag & ~7u) | kWireEndGroup;
+        while (!cursor.empty()) {
+            std::uint32_t innerTag = 0;
+            if (!cursor.readTag(innerTag)) {
+                return false;
+            }
+            if (innerTag == endTag) {
+                return true;
+            }
+            if ((innerTag & 7u) == kWireEndGroup) {
+                return false;
+            }
+            if (!skipWireValue(cursor, innerTag, depth + 1)) {
+                return false;
+            }
+        }
+        return false;
+    }
+    case kWireEndGroup:
+        return false;
+    case kWireFixed32:
+        if (cursor.remaining() < 4) {
+            return false;
+        }
+        cursor.ptr += 4;
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <typename Message>
+bool mergeBoundedSlice(Message& target, const std::uint8_t* begin, const std::uint8_t* end, int recursionLimit) {
+    if (begin == end) {
+        return true;
+    }
+    const auto length = static_cast<std::size_t>(end - begin);
+    if (length > kMaximumMessageBytes || recursionLimit <= 0) {
+        return false;
+    }
+    google::protobuf::io::CodedInputStream slice(begin, static_cast<int>(length));
+    slice.SetTotalBytesLimit(static_cast<int>(kMaximumMessageBytes));
+    slice.SetRecursionLimit(recursionLimit);
+    return target.MergePartialFromCodedStream(&slice) && slice.ConsumedEntireMessage();
+}
+
+template <typename SubMessage>
+bool parseSubMessageSkippingBytesField(const std::uint8_t* subBegin, const std::uint8_t* subEnd, SubMessage* target, int skippedFieldNumber, std::size_t& skippedBytesSize) {
+    WireCursor cursor{subBegin, subEnd};
+    const std::uint8_t* pending = subBegin;
+    while (!cursor.empty()) {
+        const std::uint8_t* fieldStart = cursor.ptr;
+        std::uint32_t tag = 0;
+        if (!cursor.readTag(tag)) {
+            return false;
+        }
+        const int fieldNumber = static_cast<int>(tag >> 3);
+        const std::uint32_t wireType = tag & 7u;
+        if (fieldNumber == skippedFieldNumber && wireType == kWireLengthDelimited) {
+            if (!mergeBoundedSlice(*target, pending, fieldStart, kMaximumProtoRecursionDepth - 1)) {
+                return false;
+            }
+            std::uint64_t fieldLength = 0;
+            if (!cursor.readVarint64(fieldLength) || fieldLength > cursor.remaining()) {
+                return false;
+            }
+            cursor.ptr += static_cast<std::size_t>(fieldLength);
+            skippedBytesSize = static_cast<std::size_t>(fieldLength);
+            pending = cursor.ptr;
             continue;
         }
-        if (!mergeRawTagField(input, tag, *target, scratch)) {
+        if (!skipWireValue(cursor, tag, 1)) {
             return false;
         }
     }
-    if (!input.ConsumedEntireMessage()) {
-        return false;
-    }
-    input.PopLimit(limit);
-    return true;
+    return mergeBoundedSlice(*target, pending, subEnd, kMaximumProtoRecursionDepth - 1);
 }
 } // namespace
 std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
@@ -614,53 +720,72 @@ std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_vie
     if (bytes.size() > kMaximumMessageBytes) {
         return std::unexpected(MessageError::kTooLarge);
     }
-    google::protobuf::io::CodedInputStream input(reinterpret_cast<const std::uint8_t*>(bytes.data()), static_cast<int>(bytes.size()));
-    input.SetTotalBytesLimit(static_cast<int>(kMaximumMessageBytes));
-    input.SetRecursionLimit(kMaximumProtoRecursionDepth);
+    const auto* begin = reinterpret_cast<const std::uint8_t*>(bytes.data());
+    const auto* end = begin + bytes.size();
+    WireCursor cursor{begin, end};
+    const std::uint8_t* pending = begin;
+    bool sawMedia = false;
     RelayEnvelope out;
-    std::string scratch;
-    using WireFormatLite = google::protobuf::internal::WireFormatLite;
-    while (const auto tag = input.ReadTag()) {
-        const int fieldNumber = WireFormatLite::GetTagFieldNumber(tag);
-        const auto wireType = WireFormatLite::GetTagWireType(tag);
-        if (wireType == WireFormatLite::WIRETYPE_LENGTH_DELIMITED &&
+    while (!cursor.empty()) {
+        const std::uint8_t* fieldStart = cursor.ptr;
+        std::uint32_t tag = 0;
+        if (!cursor.readTag(tag)) {
+            return std::unexpected(MessageError::kMalformed);
+        }
+        const int fieldNumber = static_cast<int>(tag >> 3);
+        const std::uint32_t wireType = tag & 7u;
+        if (wireType == kWireLengthDelimited &&
             (fieldNumber == wire::Envelope::kVideoFrameFieldNumber ||
              fieldNumber == wire::Envelope::kCursorUpdateFieldNumber ||
              fieldNumber == wire::Envelope::kAudioFrameFieldNumber)) {
+            sawMedia = true;
+            if (!mergeBoundedSlice(out.message, pending, fieldStart, kMaximumProtoRecursionDepth)) {
+                return std::unexpected(MessageError::kMalformed);
+            }
+            std::uint64_t length = 0;
+            if (!cursor.readVarint64(length) || length > cursor.remaining()) {
+                return std::unexpected(MessageError::kMalformed);
+            }
+            const std::uint8_t* subBegin = cursor.ptr;
+            const std::uint8_t* subEnd = subBegin + static_cast<std::size_t>(length);
+            cursor.ptr = subEnd;
             if (fieldNumber == wire::Envelope::kVideoFrameFieldNumber) {
                 if (out.message.body_case() != wire::Envelope::kVideoFrame) {
                     out.omittedPayloadBytes = 0;
                 }
-                if (!parseSubMessageSkippingBytesField(input, out.message.mutable_video_frame(), wire::VideoFrame::kDataFieldNumber, out.omittedPayloadBytes, scratch)) {
+                if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_video_frame(), wire::VideoFrame::kDataFieldNumber, out.omittedPayloadBytes)) {
                     return std::unexpected(MessageError::kMalformed);
                 }
             } else if (fieldNumber == wire::Envelope::kCursorUpdateFieldNumber) {
                 if (out.message.body_case() != wire::Envelope::kCursorUpdate) {
                     out.omittedPayloadBytes = 0;
                 }
-                if (!parseSubMessageSkippingBytesField(input, out.message.mutable_cursor_update(), wire::CursorUpdate::kRgbaFieldNumber, out.omittedPayloadBytes, scratch)) {
+                if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_cursor_update(), wire::CursorUpdate::kRgbaFieldNumber, out.omittedPayloadBytes)) {
                     return std::unexpected(MessageError::kMalformed);
                 }
             } else {
                 if (out.message.body_case() != wire::Envelope::kAudioFrame) {
                     out.omittedPayloadBytes = 0;
                 }
-                if (!parseSubMessageSkippingBytesField(input, out.message.mutable_audio_frame(), wire::AudioFrame::kDataFieldNumber, out.omittedPayloadBytes, scratch)) {
+                if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_audio_frame(), wire::AudioFrame::kDataFieldNumber, out.omittedPayloadBytes)) {
                     return std::unexpected(MessageError::kMalformed);
                 }
             }
+            pending = cursor.ptr;
             continue;
         }
-        if (!mergeRawTagField(input, tag, out.message, scratch)) {
+        if (!skipWireValue(cursor, tag, 0)) {
             return std::unexpected(MessageError::kMalformed);
         }
     }
-    if (!input.ConsumedEntireMessage()) {
+    if (!mergeBoundedSlice(out.message, sawMedia ? pending : begin, end, kMaximumProtoRecursionDepth)) {
         return std::unexpected(MessageError::kMalformed);
     }
     std::optional<std::size_t> omitted;
     if (out.message.has_video_frame() || out.message.has_cursor_update() || out.message.has_audio_frame()) {
         omitted = out.omittedPayloadBytes;
+    } else {
+        out.omittedPayloadBytes = 0;
     }
     if (auto result = validateEnvelopeFields(out.message, omitted); !result) {
         return std::unexpected(result.error());
@@ -672,15 +797,16 @@ std::expected<std::string, MessageError> encodeMessageValidated(const wire::Enve
     if (size > kMaximumMessageBytes) {
         return std::unexpected(MessageError::kTooLarge);
     }
+    if (size == 0 || !message.IsInitialized()) {
+        return std::unexpected(MessageError::kMalformed);
+    }
     std::string bytes;
-    bool serialized = true;
+    bool serialized = false;
     bytes.resize_and_overwrite(size, [&](char* data, std::size_t n) noexcept {
-        if (!message.IsInitialized()) {
-            serialized = false;
-            return std::size_t{0};
-        }
-        (void)message.SerializeWithCachedSizesToArray(reinterpret_cast<std::uint8_t*>(data));
-        return n;
+        auto* start = reinterpret_cast<std::uint8_t*>(data);
+        auto* end = message.SerializeWithCachedSizesToArray(start);
+        serialized = end == start + n;
+        return serialized ? n : std::size_t{0};
     });
     if (!serialized) {
         return std::unexpected(MessageError::kMalformed);
@@ -693,18 +819,19 @@ std::expected<std::string, MessageError> encodeFramedMessageValidated(const wire
     if (!header) {
         return std::unexpected(header.error());
     }
+    if (!message.IsInitialized()) {
+        return std::unexpected(MessageError::kMalformed);
+    }
     std::string bytes;
-    bool serialized = true;
+    bool serialized = false;
     bytes.resize_and_overwrite(kStreamHeaderBytes + size, [&](char* data, std::size_t n) noexcept {
-        if (!message.IsInitialized()) {
-            serialized = false;
-            return std::size_t{0};
-        }
         for (std::size_t i = 0; i < kStreamHeaderBytes; ++i) {
             data[i] = static_cast<char>((*header)[i]);
         }
-        (void)message.SerializeWithCachedSizesToArray(reinterpret_cast<std::uint8_t*>(data + kStreamHeaderBytes));
-        return n;
+        auto* start = reinterpret_cast<std::uint8_t*>(data + kStreamHeaderBytes);
+        auto* end = message.SerializeWithCachedSizesToArray(start);
+        serialized = end == start + size;
+        return serialized ? n : std::size_t{0};
     });
     if (!serialized) {
         return std::unexpected(MessageError::kMalformed);

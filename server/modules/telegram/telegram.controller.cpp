@@ -1,5 +1,6 @@
 #include "telegram.controller.h"
 
+#include "common/log.h"
 #include "modules/identity/security.protocol.h"
 #include "telegram.transport.h"
 
@@ -48,7 +49,9 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
             req.set<"drop_pending_updates">(true);
             const auto removed = co_await telegramCall(context, previous->token, "deleteWebhook", req);
             if (!removed || *removed != "true") {
-                co_return rejected(context);
+                // Best-effort webhook teardown: a revoked bot token or transient Telegram
+                // outage must never trap the administrator from disabling Telegram locally.
+                log::warn("telegram_delete_webhook_failed stage=disable");
             }
         }
         const bool disabled = co_await runtime.telegram.disable(db, user);
@@ -58,6 +61,7 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
         publishClusterStatus(runtime, "u:*");
         co_return jsonResponse(context, okResponse());
     }
+    const auto previous = co_await runtime.telegram.configuration(db);
     const auto token = optionalTextValue(body.get<"token">());
     if (token.empty()) {
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid request field"});
@@ -93,6 +97,14 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
     const bool saved = co_await runtime.telegram.configure(db, user, config);
     if (!saved) {
         co_return rejected(context);
+    }
+    if (previous && previous->token != config.token) {
+        TelegramDeleteWebhookRequest req;
+        req.set<"drop_pending_updates">(true);
+        const auto removed = co_await telegramCall(context, previous->token, "deleteWebhook", req);
+        if (!removed || *removed != "true") {
+            log::warn("telegram_delete_webhook_failed stage=replace");
+        }
     }
     publishClusterStatus(runtime, "u:*");
     co_return jsonResponse(context, okResponse());

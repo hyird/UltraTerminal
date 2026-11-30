@@ -113,13 +113,11 @@ struct HandshakeTracker {
         if (total.load(std::memory_order_relaxed) >= kMaxTotalHandshakes) {
             return false;
         }
-        if (!ip.empty() && byIp[ip] >= kMaxHandshakesPerIp) {
+        if (byIp[ip] >= kMaxHandshakesPerIp) {
             return false;
         }
         total.fetch_add(1, std::memory_order_relaxed);
-        if (!ip.empty()) {
-            ++byIp[ip];
-        }
+        ++byIp[ip];
         return true;
     }
 
@@ -128,11 +126,9 @@ struct HandshakeTracker {
         if (total.load(std::memory_order_relaxed) > 0) {
             total.fetch_sub(1, std::memory_order_relaxed);
         }
-        if (!ip.empty()) {
-            if (const auto it = byIp.find(ip); it != byIp.end()) {
-                if (--(it->second) == 0) {
-                    byIp.erase(it);
-                }
+        if (const auto it = byIp.find(ip); it != byIp.end()) {
+            if (--(it->second) == 0) {
+                byIp.erase(it);
             }
         }
     }
@@ -146,6 +142,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     std::shared_ptr<HandshakeTracker> handshaking;
     std::string peerAddress;
     std::size_t maximum = protocol::kMaximumNativeHandshakeBytes;
+    std::uint64_t authTimerGeneration = 0, readTimerGeneration = 0, writeTimerGeneration = 0;
     bool handshakeAccounted = true;
     bool stopped = false;
 
@@ -181,16 +178,21 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             return;
         }
         stopped = true;
-        authDeadline.cancel();
-        readDeadline.cancel();
-        writeDeadline.cancel();
+        disarm(authDeadline, authTimerGeneration);
+        disarm(readDeadline, readTimerGeneration);
+        disarm(writeDeadline, writeTimerGeneration);
         channel->closeQueues();
         stream->cancel();
     }
-    void arm(asio::steady_timer& timer, NativeCloseCause cause) {
+    void disarm(asio::steady_timer& timer, std::uint64_t& generation) {
+        ++generation;
+        timer.cancel();
+    }
+    void arm(asio::steady_timer& timer, std::uint64_t& generation, NativeCloseCause cause) {
+        const auto expected = ++generation;
         timer.expires_after(std::chrono::seconds(10));
-        timer.async_wait([self = shared_from_this(), cause](const asio::error_code& error) {
-            if (!error) {
+        timer.async_wait([self = shared_from_this(), &generation, expected, cause](const asio::error_code& error) {
+            if (!error && generation == expected && !self->stopped) {
                 self->channel->recordCloseCause(cause);
                 self->stop();
             }
@@ -204,9 +206,9 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             throw std::runtime_error("Native record exceeds limit");
         }
         auto payload = std::make_shared<NativePayload>(*size, budget);
-        arm(readDeadline, NativeCloseCause::kReadTimeout);
+        arm(readDeadline, readTimerGeneration, NativeCloseCause::kReadTimeout);
         co_await stream->read(std::as_writable_bytes(std::span(payload->bytes)));
-        readDeadline.cancel();
+        disarm(readDeadline, readTimerGeneration);
         co_return payload;
     }
     asio::awaitable<void> writeRecord(std::string_view bytes) {
@@ -214,9 +216,9 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
         if (!header) {
             throw std::runtime_error("Native write exceeds limit");
         }
-        arm(writeDeadline, NativeCloseCause::kWriteTimeout);
+        arm(writeDeadline, writeTimerGeneration, NativeCloseCause::kWriteTimeout);
         co_await stream->writeRecord(*header, std::as_bytes(std::span(bytes)));
-        writeDeadline.cancel();
+        disarm(writeDeadline, writeTimerGeneration);
     }
     asio::awaitable<void> read() {
         try {
@@ -265,7 +267,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
         bool handshaken = false;
         try {
             self->bind();
-            self->arm(self->authDeadline, NativeCloseCause::kAuthorizationTimeout);
+            self->arm(self->authDeadline, self->authTimerGeneration, NativeCloseCause::kAuthorizationTimeout);
             co_await self->stream->handshake();
             handshaken = true;
             auto first = co_await self->readRecord();
@@ -336,7 +338,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                             : purpose == wire::NativeConnect::FILE_TRANSFER    ? protocol::kMaximumFileTransferFrameBytes
                             : purpose == wire::NativeConnect::DESKTOP_SNAPSHOT ? protocol::kMaximumSnapshotBytes + 4096
                                                                                : protocol::kMaximumMessageBytes;
-            self->authDeadline.cancel();
+            self->disarm(self->authDeadline, self->authTimerGeneration);
             self->releaseHandshakeSlot();
             auto device = *outcome.device;
             // Pin CONTROL by deviceId; shard DESKTOP/TERMINAL channels with WebSocket sessionId when applicable,
@@ -377,7 +379,6 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
     std::shared_ptr<HandshakeTracker> handshaking = std::make_shared<HandshakeTracker>();
     std::map<std::uint64_t, std::shared_ptr<NativePeer>> peers;
     ruvia::event_loop_stop_registration stopping;
-    std::string alpn;
     std::uint64_t sequence = 0;
     asio::steady_timer peersDone{acceptLoop.executor()};
     bool started = false, draining = false;
@@ -387,16 +388,13 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         }
         tls.use_certificate_chain_file(config.nativeCertificateFile.string());
         tls.use_private_key_file(config.nativeKeyFile.string(), asio::ssl::context::pem);
-        alpn.assign(1, static_cast<char>(sizeof(protocol::kNativeAlpn) - 1));
-        alpn += protocol::kNativeAlpn;
-        SSL_CTX_set_alpn_select_cb(tls.native_handle(), [](SSL*, const unsigned char** output, unsigned char* size, const unsigned char* input, unsigned inputSize, void* argument) -> int {
-            const auto& protocols = static_cast<State*>(argument)->alpn;
+        SSL_CTX_set_alpn_select_cb(tls.native_handle(), [](SSL*, const unsigned char** output, unsigned char* size, const unsigned char* input, unsigned inputSize, void*) -> int {
             unsigned char* selected = nullptr;
-            if (SSL_select_next_proto(&selected, size, reinterpret_cast<const unsigned char*>(protocols.data()), static_cast<unsigned>(protocols.size()), input, inputSize) != OPENSSL_NPN_NEGOTIATED) {
+            if (SSL_select_next_proto(&selected, size, protocol::kNativeAlpnWire.data(), static_cast<unsigned>(protocol::kNativeAlpnWire.size()), input, inputSize) != OPENSSL_NPN_NEGOTIATED) {
                 return SSL_TLSEXT_ERR_ALERT_FATAL;
             }
             *output = selected;
-            return SSL_TLSEXT_ERR_OK; }, this);
+            return SSL_TLSEXT_ERR_OK; }, nullptr);
         const asio::ip::tcp::endpoint endpoint(asio::ip::make_address(config.nativeAddress), config.nativePort);
         acceptor.open(endpoint.protocol());
         acceptor.set_option(asio::socket_base::reuse_address(true));

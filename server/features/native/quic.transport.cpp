@@ -34,7 +34,6 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     };
     std::vector<Waiter> waiters;
     std::vector<SSL*> connections;
-    std::string alpn;
     bool stopped = false;
 
     State(ruvia::event_loop owner, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept)
@@ -43,16 +42,13 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         if (!context || SSL_CTX_use_certificate_chain_file(context.get(), config.nativeCertificateFile.string().c_str()) != 1 || SSL_CTX_use_PrivateKey_file(context.get(), config.nativeKeyFile.string().c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(context.get()) != 1) {
             throw std::runtime_error("Native QUIC server identity unavailable");
         }
-        alpn.assign(1, static_cast<char>(sizeof(protocol::kNativeAlpn) - 1));
-        alpn += protocol::kNativeAlpn;
-        SSL_CTX_set_alpn_select_cb(context.get(), [](SSL*, const unsigned char** output, unsigned char* length, const unsigned char* input, unsigned inputLength, void* argument) -> int {
-            const auto& protocols = static_cast<State*>(argument)->alpn;
+        SSL_CTX_set_alpn_select_cb(context.get(), [](SSL*, const unsigned char** output, unsigned char* length, const unsigned char* input, unsigned inputLength, void*) -> int {
             unsigned char* selected = nullptr;
-            if (SSL_select_next_proto(&selected, length, reinterpret_cast<const unsigned char*>(protocols.data()), static_cast<unsigned>(protocols.size()), input, inputLength) != OPENSSL_NPN_NEGOTIATED) {
+            if (SSL_select_next_proto(&selected, length, protocol::kNativeAlpnWire.data(), static_cast<unsigned>(protocol::kNativeAlpnWire.size()), input, inputLength) != OPENSSL_NPN_NEGOTIATED) {
                 return SSL_TLSEXT_ERR_ALERT_FATAL;
             }
             *output = selected;
-            return SSL_TLSEXT_ERR_OK; }, this);
+            return SSL_TLSEXT_ERR_OK; }, nullptr);
         const asio::ip::udp::endpoint endpoint(asio::ip::make_address(config.nativeAddress), config.nativePort);
         socket.open(endpoint.protocol());
         {
@@ -81,13 +77,6 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         if (it != connections.end()) {
             *it = connections.back();
             connections.pop_back();
-        }
-    }
-    void wakeConnection(SSL* connection) {
-        for (const auto& entry : waiters) {
-            if (entry.connection == connection) {
-                entry.timer->cancel();
-            }
         }
     }
     void wakeReadyWaiters() {
@@ -145,8 +134,8 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     }
     class Stream final : public NativeStream {
       public:
-        Stream(std::shared_ptr<State> owner, SSL* connection)
-            : owner_(std::move(owner)), connection_(connection, SSL_free), readWake_(owner_->loop.executor()), writeWake_(owner_->loop.executor()) {
+        Stream(std::shared_ptr<State> owner, std::unique_ptr<SSL, decltype(&SSL_free)> connection)
+            : owner_(std::move(owner)), connection_(std::move(connection)), readWake_(owner_->loop.executor()), writeWake_(owner_->loop.executor()) {
             // Only the listener pump advances network state and then wakes all
             // pending operations. An implicit tick inside one stream's I/O can
             // consume events belonging to another sleeping operation.
@@ -154,9 +143,18 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 SSL_set_event_handling_mode(connection_.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
                 throw std::runtime_error("Cannot configure nonblocking QUIC stream");
             }
-            if (BIO* rbio = SSL_get_rbio(connection_.get())) {
-                std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> addr(BIO_ADDR_new(), BIO_ADDR_free);
-                if (addr && BIO_dgram_get_peer(rbio, addr.get()) > 0) {
+            std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> addr(BIO_ADDR_new(), BIO_ADDR_free);
+            if (addr) {
+                bool gotPeer = false;
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+                gotPeer = SSL_get_peer_addr(connection_.get(), addr.get()) == 1;
+#endif
+                if (!gotPeer) {
+                    if (BIO* rbio = SSL_get_rbio(connection_.get())) {
+                        gotPeer = BIO_dgram_get_peer(rbio, addr.get()) > 0;
+                    }
+                }
+                if (gotPeer) {
                     if (char* host = BIO_ADDR_hostname_string(addr.get(), 1)) {
                         peerAddress_.assign(host);
                         OPENSSL_free(host);
@@ -229,13 +227,12 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             }
         }
         asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
-            if (header.size() + payload.size() <= 4096) {
-                std::array<std::byte, 4096> combined;
-                std::memcpy(combined.data(), header.data(), header.size());
+            if (header.size() + payload.size() <= writeBuffer_.size()) {
+                std::memcpy(writeBuffer_.data(), header.data(), header.size());
                 if (!payload.empty()) {
-                    std::memcpy(combined.data() + header.size(), payload.data(), payload.size());
+                    std::memcpy(writeBuffer_.data() + header.size(), payload.data(), payload.size());
                 }
-                co_await write(std::span<const std::byte>(combined.data(), header.size() + payload.size()));
+                co_await write(std::span<const std::byte>(writeBuffer_.data(), header.size() + payload.size()));
                 co_return;
             }
             co_await write(header);
@@ -286,7 +283,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             (void)SSL_shutdown_ex(connection_.get(), SSL_SHUTDOWN_FLAG_NO_BLOCK | SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH, nullptr, 0);
             (void)SSL_handle_events(connection_.get());
             // This tick can process other connections on the shared socket.
-            owner_->wakeConnection(connection_.get());
+            owner_->wakeReadyWaiters();
         }
         void requireOpen() const {
             if (closed_ || owner_->stopped) {
@@ -327,6 +324,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         std::shared_ptr<State> owner_;
         std::unique_ptr<SSL, decltype(&SSL_free)> connection_;
         asio::steady_timer readWake_, writeWake_;
+        std::array<std::byte, 4096> writeBuffer_{};
         std::string peerAddress_;
         bool closed_ = false;
     };
@@ -337,11 +335,11 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 if (SSL_handle_events(self->listener.get()) != 1) {
                     throw std::runtime_error("Native QUIC listener failed");
                 }
-                while (auto* connection = SSL_accept_connection(self->listener.get(), SSL_ACCEPT_CONNECTION_NO_BLOCK)) {
+                while (auto* rawConnection = SSL_accept_connection(self->listener.get(), SSL_ACCEPT_CONNECTION_NO_BLOCK)) {
+                    std::unique_ptr<SSL, decltype(&SSL_free)> connection(rawConnection, SSL_free);
                     try {
-                        self->accepted(std::make_unique<Stream>(self, connection));
+                        self->accepted(std::make_unique<Stream>(self, std::move(connection)));
                     } catch (const std::exception&) {
-                        SSL_free(connection);
                     }
                 }
                 for (auto* connection : self->connections) {

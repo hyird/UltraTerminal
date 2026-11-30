@@ -271,6 +271,23 @@ void cliffLinkAvoidsPeriodicSawtooth() {
     require(flow.rate().bitrate >= 8000000u && flow.rate().bitrate <= 15500000u, "Cliff link did not stabilize below the cliff");
 }
 
+void midRttNarrowLinkAgeStallBackoff() {
+    // On a 150ms RTT narrow link starting at 16 Mbps (optimistic BDP = 300 KB),
+    // two ordinary frames totaling 120 KB stall past maximumFrameAge before flight
+    // reaches 300 KB. Age-stalled flight must still trigger bitrate backoff.
+    DesktopFrameFlow flow;
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(150ms, now);
+    flow.sent(1, 1, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, 1, 1000, 0, now + 152ms, false, 128), "Mid-RTT baseline ACK failed");
+    now += 200ms;
+    const auto before = flow.rate().bitrate;
+    flow.sent(1, 2, now, 60000, FrameType::kVideo);
+    flow.sent(1, 3, now + 33ms, 60000, FrameType::kVideo);
+    require(flow.acknowledge(1, 2, 1000, 0, now + 700ms, false, 128), "Mid-RTT age-stalled ACK failed");
+    require(flow.rate().bitrate < before, "Age-stalled mid-RTT narrow link failed to back off bitrate");
+}
+
 } // namespace
 int main() {
     try {
@@ -282,6 +299,7 @@ int main() {
         ackCompressionDoesNotInflateDeliveryRate();
         singleStallWaveDoesNotTripleSlash();
         cliffLinkAvoidsPeriodicSawtooth();
+        midRttNarrowLinkAgeStallBackoff();
         auto now = DesktopFrameFlow::Clock::time_point{1s};
         DesktopFrameFlow flow;
         DesktopFrameFlow motionCredit;

@@ -63,16 +63,26 @@ export function DesktopFilesPanel({
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const activeUpload = useRef<ActiveUploadHandle | null>(null);
+  const directoryAbort = useRef<AbortController | null>(null);
+  const statAbort = useRef<AbortController | null>(null);
   const mounted = useRef(true);
   const loadSeq = useRef(0);
 
   const loadDirectory = useCallback(
     async (targetPath: string) => {
+      directoryAbort.current?.abort();
+      const controller = new AbortController();
+      directoryAbort.current = controller;
       const seq = ++loadSeq.current;
       setLoading(true);
       setError("");
       try {
-        const result = await listDeviceFiles(deviceId, sessionId, targetPath);
+        const result = await listDeviceFiles(
+          deviceId,
+          sessionId,
+          targetPath,
+          controller.signal,
+        );
         if (!mounted.current || seq !== loadSeq.current) return;
         setCurrentPath(result.normalizedPath);
         setPathInput(result.normalizedPath);
@@ -81,7 +91,12 @@ export function DesktopFilesPanel({
         setTruncated(result.truncated);
         setInitialized(true);
       } catch (err) {
-        if (!mounted.current || seq !== loadSeq.current) return;
+        if (
+          !mounted.current ||
+          seq !== loadSeq.current ||
+          controller.signal.aborted
+        )
+          return;
         setError(err instanceof Error ? err.message : "读取目录失败");
       } finally {
         if (mounted.current && seq === loadSeq.current) setLoading(false);
@@ -105,6 +120,8 @@ export function DesktopFilesPanel({
     return () => {
       mounted.current = false;
       unmountingRef.current = true;
+      directoryAbort.current?.abort();
+      statAbort.current?.abort();
       overwritePromptRef.current?.resolve(false);
       activeUpload.current?.abort();
     };
@@ -141,27 +158,36 @@ export function DesktopFilesPanel({
     uploadLockRef.current = true;
     setUploadBusy(true);
     let uploadedAny = false;
+    let batchAborted = false;
     try {
       for (const file of list) {
-        if (!mounted.current) break;
+        if (!mounted.current || batchAborted) break;
         const targetPath = joinRemotePath(targetDir, file.name, platform);
         let overwrite = false;
         try {
-          const info = await statDeviceFile(deviceId, sessionId, targetPath);
-          if (!mounted.current) break;
+          statAbort.current?.abort();
+          const controller = new AbortController();
+          statAbort.current = controller;
+          const info = await statDeviceFile(
+            deviceId,
+            sessionId,
+            targetPath,
+            controller.signal,
+          );
+          if (!mounted.current || batchAborted) break;
           if (info.exists) {
             if (info.directory) {
               toast.danger(`目标路径“${file.name}”是同名目录，无法覆盖为文件`);
               continue;
             }
             const confirmed = await askOverwrite(file, targetPath);
-            if (!mounted.current || !confirmed) {
+            if (!mounted.current || batchAborted || !confirmed) {
               continue;
             }
             overwrite = true;
           }
         } catch (err) {
-          if (mounted.current) {
+          if (mounted.current && !unmountingRef.current) {
             toast.danger(
               err instanceof Error ? err.message : "检查目标文件失败",
             );
@@ -190,6 +216,7 @@ export function DesktopFilesPanel({
           promise: handle.promise,
           abort: () => {
             abortedByUser = true;
+            batchAborted = true;
             handle.abort();
           },
         };
@@ -210,6 +237,7 @@ export function DesktopFilesPanel({
           activeUpload.current = null;
           if (mounted.current) setUploading(null);
         }
+        if (batchAborted) break;
       }
       if (uploadedAny && mounted.current) {
         void loadDirectory(currentPathRef.current);
@@ -327,7 +355,7 @@ export function DesktopFilesPanel({
               <Button
                 size="sm"
                 variant="primary"
-                isDisabled={!currentPath || Boolean(uploading)}
+                isDisabled={!currentPath || uploadBusy || Boolean(uploading)}
                 onPress={() => fileInput.current?.click()}
               >
                 上传文件

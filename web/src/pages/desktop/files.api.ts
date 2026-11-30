@@ -1,7 +1,9 @@
 import {
   ApiError,
   authEvents,
+  boolField,
   jsonRequest,
+  numberField,
   record,
   text,
   xsrfToken,
@@ -39,24 +41,11 @@ export interface ActiveUploadHandle {
   abort: () => void;
 }
 
-function numberField(value: unknown): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error("服务器响应字段错误");
-  }
-  return value;
-}
-
-function boolField(value: unknown): boolean {
-  if (typeof value !== "boolean") {
-    throw new Error("服务器响应字段错误");
-  }
-  return value;
-}
-
 export async function listDeviceFiles(
   deviceId: string,
   sessionId: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<DeviceFileList> {
   const query = new URLSearchParams({
     device_id: deviceId,
@@ -64,20 +53,26 @@ export async function listDeviceFiles(
     path,
   });
   const raw = record(
-    await jsonRequest(`/api/devices/files/list?${query.toString()}`),
+    await jsonRequest(
+      `/api/devices/files/list?${query.toString()}`,
+      undefined,
+      signal,
+    ),
   );
-  const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+  if (!Array.isArray(raw.entries)) {
+    throw new Error("服务器目录格式错误");
+  }
   return {
     normalizedPath: text(raw.normalized_path),
     parentPath: text(raw.parent_path),
     truncated: boolField(raw.truncated),
-    entries: rawEntries.map((item) => {
+    entries: raw.entries.map((item) => {
       const entry = record(item);
       return {
         name: text(entry.name),
         directory: boolField(entry.directory),
-        size: numberField(entry.size),
-        modifiedUnixSeconds: numberField(entry.modified_unix_seconds),
+        size: numberField(entry.size, false),
+        modifiedUnixSeconds: numberField(entry.modified_unix_seconds, false),
       };
     }),
   };
@@ -87,6 +82,7 @@ export async function statDeviceFile(
   deviceId: string,
   sessionId: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<DeviceFileStat> {
   const query = new URLSearchParams({
     device_id: deviceId,
@@ -94,12 +90,16 @@ export async function statDeviceFile(
     path,
   });
   const raw = record(
-    await jsonRequest(`/api/devices/files/stat?${query.toString()}`),
+    await jsonRequest(
+      `/api/devices/files/stat?${query.toString()}`,
+      undefined,
+      signal,
+    ),
   );
   return {
     exists: boolField(raw.exists),
     directory: boolField(raw.directory),
-    size: numberField(raw.size),
+    size: numberField(raw.size, false),
     name: text(raw.name),
   };
 }

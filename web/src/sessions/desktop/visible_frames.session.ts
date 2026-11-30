@@ -33,7 +33,7 @@ export class DesktopVisibleFrameGaps {
   } {
     let longGaps = 0;
     for (let i = 0; i < this.count; i++) {
-      if (this.gaps[i] >= 100) longGaps++;
+      if ((this.gaps[i] ?? 0) >= 100) longGaps++;
     }
     if (this.count < 20)
       return {
@@ -47,8 +47,8 @@ export class DesktopVisibleFrameGaps {
     view.sort();
     return {
       samples: this.count,
-      p95Milliseconds: view[Math.ceil(this.count * 0.95) - 1],
-      p99Milliseconds: view[Math.ceil(this.count * 0.99) - 1],
+      p95Milliseconds: view[Math.ceil(this.count * 0.95) - 1] ?? null,
+      p99Milliseconds: view[Math.ceil(this.count * 0.99) - 1] ?? null,
       gapsAtLeast100Milliseconds: longGaps,
     };
   }

@@ -20,7 +20,6 @@ export const identityApi = {
       write_control: writeControl,
     }),
   cancelApproval: (id: string) => jsonRequest("/api/approvals/cancel", { id }),
-  approvals: () => jsonRequest("/api/approvals"),
   tokens: () => jsonRequest("/api/tokens"),
   createToken: (body: {
     name: string;

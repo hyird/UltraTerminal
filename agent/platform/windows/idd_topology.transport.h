@@ -43,6 +43,7 @@ class DesktopDisplayTopologyLease {
 
   private:
     std::uint32_t pid_ = 0;
+    void* mapping_ = nullptr;
     bool acquired_ = false;
 };
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/ip/address.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
@@ -10,13 +11,28 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include "ultraterimal/protocol/stream.protocol.h"
 
 namespace ultraterimal::agent {
+namespace {
+bool isQuicNetworkFallbackError(int sslError, unsigned long errCode) noexcept {
+    if (sslError == SSL_ERROR_SYSCALL) {
+        return true;
+    }
+    if (sslError == SSL_ERROR_SSL && ERR_GET_LIB(errCode) == ERR_LIB_SSL) {
+        const int reason = ERR_GET_REASON(errCode);
+        return reason == SSL_R_QUIC_NETWORK_ERROR;
+    }
+    return false;
+}
+} // namespace
+
 struct QuicTransport::State : std::enable_shared_from_this<State> {
     using Clock = std::chrono::steady_clock;
     ConnectionConfig config;
@@ -78,6 +94,40 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         socket.cancel(ignored);
         socket.close(ignored);
     }
+    void wakeReadyWaiters() noexcept {
+        if (!connection || (!readWaiter && !writeWaiter)) {
+            return;
+        }
+        std::uint64_t interest = 0;
+        if (readWaiter) {
+            interest |= SSL_POLL_EVENT_RE | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ECD | SSL_POLL_EVENT_F;
+        }
+        if (writeWaiter) {
+            interest |= SSL_POLL_EVENT_WE | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ECD | SSL_POLL_EVENT_F;
+        }
+        SSL_POLL_ITEM item{SSL_as_poll_descriptor(connection.get()), interest, 0};
+        timeval zeroTimeout{0, 0};
+        std::size_t readyCount = 0;
+        if (SSL_poll(&item, 1, sizeof(item), &zeroTimeout, SSL_POLL_FLAG_NO_HANDLE_EVENTS, &readyCount) != 1) {
+            if (readWaiter) {
+                readWaiter->cancel();
+            }
+            if (writeWaiter) {
+                writeWaiter->cancel();
+            }
+            return;
+        }
+        if (readyCount == 0) {
+            return;
+        }
+        constexpr std::uint64_t kConnTerm = SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ECD | SSL_POLL_EVENT_F;
+        if (readWaiter && (item.revents & (SSL_POLL_EVENT_RE | kConnTerm))) {
+            readWaiter->cancel();
+        }
+        if (writeWaiter && (item.revents & (SSL_POLL_EVENT_WE | kConnTerm))) {
+            writeWaiter->cancel();
+        }
+    }
     void scheduleEvents() {
         if (!connected || cancelled) {
             return;
@@ -121,12 +171,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                 self->cancel();
                 return;
             }
-            if (self->readWaiter) {
-                self->readWaiter->cancel();
-            }
-            if (self->writeWaiter) {
-                self->writeWaiter->cancel();
-            }
+            self->wakeReadyWaiters();
             try {
                 self->scheduleEvents();
             } catch (...) {
@@ -204,26 +249,49 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                 self->cancel();
                 co_return false;
             }
-            auto selected = endpoints.begin();
-            for (auto candidate = endpoints.begin(); candidate != endpoints.end(); ++candidate) {
-                if (candidate->endpoint().address().is_v4()) {
-                    selected = candidate;
-                    break;
+            // Prefer IPv4 endpoints first, falling back to IPv6 when IPv4 fails to open/connect.
+            std::vector<asio::ip::udp::endpoint> ordered;
+            for (const auto& entry : endpoints) {
+                if (entry.endpoint().address().is_v4()) {
+                    ordered.push_back(entry.endpoint());
                 }
             }
-            const auto endpoint = selected->endpoint();
-            self->socket.open(endpoint.protocol());
-            {
-                asio::error_code bufferError;
-                self->socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
-                self->socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+            for (const auto& entry : endpoints) {
+                if (!entry.endpoint().address().is_v4()) {
+                    ordered.push_back(entry.endpoint());
+                }
             }
-            self->socket.connect(endpoint, error);
-            if (error) {
+            asio::ip::udp::endpoint endpoint;
+            bool socketReady = false;
+            for (const auto& candidate : ordered) {
+                asio::error_code ec;
+                self->socket.close(ec);
+                ec.clear();
+                self->socket.open(candidate.protocol(), ec);
+                if (ec) {
+                    continue;
+                }
+                {
+                    asio::error_code bufferError;
+                    self->socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
+                    self->socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+                }
+                self->socket.connect(candidate, ec);
+                if (ec) {
+                    continue;
+                }
+                self->socket.non_blocking(true, ec);
+                if (ec) {
+                    continue;
+                }
+                endpoint = candidate;
+                socketReady = true;
+                break;
+            }
+            if (!socketReady) {
                 self->cancel();
                 co_return false;
             }
-            self->socket.non_blocking(true);
             const auto descriptor = self->socket.native_handle();
             if (descriptor > static_cast<decltype(descriptor)>(std::numeric_limits<int>::max())) {
                 throw std::runtime_error("QUIC socket descriptor overflow");
@@ -241,12 +309,19 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             const auto v4 = endpoint.address().is_v4();
             const auto ipv4 = v4 ? endpoint.address().to_v4().to_bytes() : asio::ip::address_v4::bytes_type{};
             const auto ipv6 = v4 ? asio::ip::address_v6::bytes_type{} : endpoint.address().to_v6().to_bytes();
-            if (!address || BIO_ADDR_rawmake(address.get(), v4 ? AF_INET : AF_INET6, v4 ? ipv4.data() : ipv6.data(), v4 ? ipv4.size() : ipv6.size(), htons(endpoint.port())) != 1 || SSL_set1_initial_peer_addr(self->connection.get(), address.get()) != 1 || SSL_set_blocking_mode(self->connection.get(), 0) != 1 || SSL_set1_host(self->connection.get(), self->config.host.c_str()) != 1 || SSL_set_tlsext_host_name(self->connection.get(), self->config.host.c_str()) != 1) {
+            if (!address || BIO_ADDR_rawmake(address.get(), v4 ? AF_INET : AF_INET6, v4 ? ipv4.data() : ipv6.data(), v4 ? ipv4.size() : ipv6.size(), htons(endpoint.port())) != 1 || SSL_set1_initial_peer_addr(self->connection.get(), address.get()) != 1 || SSL_set_blocking_mode(self->connection.get(), 0) != 1) {
                 throw std::runtime_error("QUIC endpoint configuration failed");
             }
-            std::string alpn(1, static_cast<char>(sizeof(protocol::kNativeAlpn) - 1));
-            alpn += protocol::kNativeAlpn;
-            if (SSL_set_alpn_protos(self->connection.get(), reinterpret_cast<const unsigned char*>(alpn.data()), static_cast<unsigned>(alpn.size())) != 0) {
+            asio::error_code ipEc;
+            (void)asio::ip::make_address(self->config.host, ipEc);
+            if (!ipEc) {
+                if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(self->connection.get()), self->config.host.c_str()) != 1) {
+                    throw std::runtime_error("QUIC IP verification configuration failed");
+                }
+            } else if (SSL_set1_host(self->connection.get(), self->config.host.c_str()) != 1 || SSL_set_tlsext_host_name(self->connection.get(), self->config.host.c_str()) != 1) {
+                throw std::runtime_error("QUIC host verification configuration failed");
+            }
+            if (SSL_set_alpn_protos(self->connection.get(), protocol::kNativeAlpnWire.data(), static_cast<unsigned>(protocol::kNativeAlpnWire.size())) != 0) {
                 throw std::runtime_error("QUIC ALPN configuration failed");
             }
             for (;;) {
@@ -260,11 +335,12 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                     break;
                 }
                 const int reason = SSL_get_error(self->connection.get(), result);
+                const unsigned long errCode = ERR_peek_error();
                 if (SSL_get_verify_result(self->connection.get()) != X509_V_OK) {
                     throw std::runtime_error("QUIC certificate verification failed");
                 }
                 if (reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) {
-                    if (reason == SSL_ERROR_SYSCALL) {
+                    if (isQuicNetworkFallbackError(reason, errCode)) {
                         self->cancel();
                         co_return false;
                     }
@@ -282,6 +358,9 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             SSL_get0_alpn_selected(self->connection.get(), &selectedAlpn, &length);
             if (length != sizeof(protocol::kNativeAlpn) - 1 || std::string_view(reinterpret_cast<const char*>(selectedAlpn), length) != protocol::kNativeAlpn) {
                 throw std::runtime_error("QUIC ALPN mismatch");
+            }
+            if (SSL_set_event_handling_mode(self->connection.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
+                throw std::runtime_error("Cannot enable explicit QUIC event handling");
             }
             self->connected = true;
             self->scheduleEvents();
@@ -305,25 +384,41 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             const int result = write ? SSL_write_ex(connection.get(), data, size, &transferred) : SSL_read_ex(connection.get(), data, size, &transferred);
             const int reason = result == 1 ? SSL_ERROR_NONE : SSL_get_error(connection.get(), result);
             if (result == 1 && transferred > 0) {
-                // Only wake the opposite direction if buffered progress is actually ready for it.
-                if (write) {
-                    if (readWaiter && SSL_pending(connection.get()) > 0) {
-                        readWaiter->cancel();
-                    }
-                } else if (writeWaiter) {
-                    writeWaiter->cancel();
-                }
                 data += transferred;
                 size -= transferred;
                 idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(10));
                 continue;
             }
+            if (reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) {
+                throw std::runtime_error("QUIC stream closed or timed out");
+            }
+            ERR_clear_error();
+            if (SSL_handle_events(connection.get()) != 1) {
+                throw std::runtime_error("QUIC event processing failed");
+            }
+            wakeReadyWaiters();
             scheduleEvents();
-            if ((reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) || !(co_await wait(idleDeadline, write))) {
+            // Re-check once after explicit SSL_handle_events before sleeping on wait().
+            ERR_clear_error();
+            transferred = 0;
+            const int retry = write ? SSL_write_ex(connection.get(), data, size, &transferred) : SSL_read_ex(connection.get(), data, size, &transferred);
+            if (retry == 1 && transferred > 0) {
+                data += transferred;
+                size -= transferred;
+                idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(10));
+                continue;
+            }
+            const int retryReason = retry == 1 ? SSL_ERROR_NONE : SSL_get_error(connection.get(), retry);
+            if ((retryReason != SSL_ERROR_WANT_READ && retryReason != SSL_ERROR_WANT_WRITE) || !(co_await wait(idleDeadline, write))) {
                 throw std::runtime_error("QUIC stream closed or timed out");
             }
         }
         if (flushEvents) {
+            ERR_clear_error();
+            if (SSL_handle_events(connection.get()) != 1) {
+                throw std::runtime_error("QUIC event processing failed");
+            }
+            wakeReadyWaiters();
             scheduleEvents();
         }
     }
@@ -348,6 +443,8 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                         break;
                     }
                 }
+                ERR_clear_error();
+                (void)SSL_handle_events(self->connection.get());
                 self->scheduleEvents();
                 if (!(co_await self->wait(deadline))) {
                     break;

@@ -126,6 +126,26 @@ std::optional<std::uint64_t> parseContentLength(std::string_view value) {
     }
     return parsed;
 }
+
+ruvia::http_response fileOpenErrorResponse(ruvia::context& context, const FileSessionOpenResult& opened) {
+    switch (opened.status) {
+    case FileSessionOpenStatus::kTooManyTransfers:
+        return context.error({.status_ = ruvia::http_status::too_many_requests, .code_ = "too_many_transfers", .message_ = "并发文件传输数已达上限"});
+    case FileSessionOpenStatus::kDeviceUnavailable:
+        return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
+    case FileSessionOpenStatus::kTimeout:
+        return context.error({.status_ = ruvia::http_status::gateway_timeout, .code_ = "transfer_timeout", .message_ = "等待设备建立文件传输连接超时"});
+    case FileSessionOpenStatus::kAborted:
+        return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "设备连接中断"});
+    case FileSessionOpenStatus::kProtocolError:
+        return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
+    case FileSessionOpenStatus::kAgentError:
+        return context.error({.status_ = fileErrorStatus(opened.agentError), .code_ = protocol::fileErrorCodeName(opened.agentError), .message_ = fileErrorMessage(opened.agentError)});
+    case FileSessionOpenStatus::kOk:
+        break;
+    }
+    return context.error({.status_ = ruvia::http_status::internal_server_error, .code_ = "transfer_failed", .message_ = "文件传输启动失败"});
+}
 } // namespace
 
 ruvia::task<ruvia::http_response> FileController::list(ruvia::context& context) {
@@ -216,28 +236,7 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
 
     auto opened = co_await openFileTransferSession(context.worker(), runtime, deviceId, wire::FileTransferStart::DOWNLOAD, path, false, context.stop_token(), std::chrono::seconds(30));
     if (opened.status != FileSessionOpenStatus::kOk) {
-        switch (opened.status) {
-        case FileSessionOpenStatus::kTooManyTransfers:
-            context.respond(context.error({.status_ = ruvia::http_status::too_many_requests, .code_ = "too_many_transfers", .message_ = "并发文件传输数已达上限"}));
-            break;
-        case FileSessionOpenStatus::kDeviceUnavailable:
-            context.respond(context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"}));
-            break;
-        case FileSessionOpenStatus::kTimeout:
-            context.respond(context.error({.status_ = ruvia::http_status::gateway_timeout, .code_ = "transfer_timeout", .message_ = "等待设备建立文件传输连接超时"}));
-            break;
-        case FileSessionOpenStatus::kAborted:
-            context.respond(context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "设备连接中断"}));
-            break;
-        case FileSessionOpenStatus::kProtocolError:
-            context.respond(context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"}));
-            break;
-        case FileSessionOpenStatus::kAgentError:
-            context.respond(context.error({.status_ = fileErrorStatus(opened.agentError), .code_ = protocol::fileErrorCodeName(opened.agentError), .message_ = fileErrorMessage(opened.agentError)}));
-            break;
-        case FileSessionOpenStatus::kOk:
-            break;
-        }
+        context.respond(fileOpenErrorResponse(context, opened));
         co_return;
     }
 
@@ -326,22 +325,7 @@ ruvia::task<ruvia::http_response> FileController::upload(ruvia::context& context
     auto opened = co_await openFileTransferSession(context.worker(), runtime, deviceId, wire::FileTransferStart::UPLOAD, path, overwrite, context.stop_token(), std::chrono::seconds(15));
     if (opened.status != FileSessionOpenStatus::kOk) {
         co_await discardRejectedBody(context);
-        switch (opened.status) {
-        case FileSessionOpenStatus::kTooManyTransfers:
-            co_return context.error({.status_ = ruvia::http_status::too_many_requests, .code_ = "too_many_transfers", .message_ = "并发文件传输数已达上限"});
-        case FileSessionOpenStatus::kDeviceUnavailable:
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
-        case FileSessionOpenStatus::kTimeout:
-            co_return context.error({.status_ = ruvia::http_status::gateway_timeout, .code_ = "transfer_timeout", .message_ = "等待设备建立文件传输连接超时"});
-        case FileSessionOpenStatus::kAborted:
-            co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "设备连接中断"});
-        case FileSessionOpenStatus::kProtocolError:
-            co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
-        case FileSessionOpenStatus::kAgentError:
-            co_return context.error({.status_ = fileErrorStatus(opened.agentError), .code_ = protocol::fileErrorCodeName(opened.agentError), .message_ = fileErrorMessage(opened.agentError)});
-        case FileSessionOpenStatus::kOk:
-            break;
-        }
+        co_return fileOpenErrorResponse(context, opened);
     }
     auto lease = std::move(opened.lease);
     const auto bridge = lease.bridge;

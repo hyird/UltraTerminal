@@ -50,11 +50,10 @@ function createSocketHarness() {
         sequence: ++this.serverSequence,
         ...body,
       }).finish();
+      const copy = new Uint8Array(encoded.byteLength);
+      copy.set(encoded);
       this.onmessage?.({
-        data: encoded.buffer.slice(
-          encoded.byteOffset,
-          encoded.byteOffset + encoded.byteLength,
-        ),
+        data: copy.buffer,
       });
     }
   }
@@ -172,8 +171,8 @@ test("TerminalSession handles open, ready, resize, chunked input, output and exi
     const largeInput = "x".repeat(65 * 1024);
     session.sendInput(largeInput);
     expect(socket.sent.length).toBe(4);
-    expect(socket.sent[2]!.terminalData?.data.length).toBe(64 * 1024);
-    expect(socket.sent[3]!.terminalData?.data.length).toBe(1024);
+    expect(socket.sent[2]!.terminalData?.data?.length).toBe(64 * 1024);
+    expect(socket.sent[3]!.terminalData?.data?.length).toBe(1024);
 
     socket.emitServer({
       terminalData: { data: new TextEncoder().encode("hello\r\n") },
@@ -185,6 +184,48 @@ test("TerminalSession handles open, ready, resize, chunked input, output and exi
     expect(statuses[statuses.length - 1]).toBe("exited");
     expect(socket.closed).toBe(true);
     expect(errors).toEqual([]);
+  } finally {
+    env.restore();
+  }
+});
+
+test("TerminalSession handles send errors, unexpected messages, and re-entrant fail safely", () => {
+  const env = createSocketHarness();
+  try {
+    const statuses: TerminalStatus[] = [];
+    const errors: string[] = [];
+    let session: TerminalSession | null = null;
+
+    session = new TerminalSession(
+      {
+        id: "session-1",
+        channel: { id: "chan-1", purpose: 5, ticket: "ticket-secret" },
+      },
+      {
+        onStatus: (status) => statuses.push(status),
+        onData: () => {},
+        onExit: () => {},
+        onError: (msg) => {
+          errors.push(msg);
+          // Re-entrant sendInput/close inside error callback must not recurse.
+          session?.sendInput("ignored");
+          session?.close(true);
+        },
+      },
+    );
+
+    const socket = env.sockets[0]!;
+    socket.onopen?.();
+    socket.emitServer({
+      channelReady: { purpose: wire.ChannelPurpose.SSH_STREAM },
+    });
+    // Unexpected message body on terminal channel must fail cleanly once.
+    socket.emitServer({
+      desktopProbe: { nonce: 1 },
+    });
+    expect(errors).toEqual(["收到无效的终端协议消息"]);
+    expect(statuses.at(-1)).toBe("disconnected");
+    expect(socket.closed).toBe(true);
   } finally {
     env.restore();
   }

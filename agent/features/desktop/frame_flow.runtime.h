@@ -71,7 +71,6 @@ class DesktopFrameFlow {
         if (congestionCeiling_ && *congestionCeiling_ > nextTarget) {
             congestionCeiling_ = nextTarget;
         }
-        scenePixels_.reset();
         videoFrameBytes_ = 0;
         videoPacingActive_ = false;
         updateFrameRate();
@@ -98,7 +97,6 @@ class DesktopFrameFlow {
         clientFrameLimit_ = kLegacyMaximumInFlightFrames;
         receiverFrameRate_ = kMaximumFramesPerSecond;
         decodeMicroseconds_ = 0;
-        scenePixels_.reset();
         congestionSamples_ = 0;
         queueBacklogSamples_ = 0;
         healthySince_.reset();
@@ -125,7 +123,6 @@ class DesktopFrameFlow {
             encodeMicroseconds_ = encodeMicroseconds_ ? (encodeMicroseconds_ * 7 + static_cast<std::uint64_t>(elapsed.count())) / 8 : static_cast<std::uint64_t>(elapsed.count());
         }
         const auto pixels = std::min(changedPixels, static_cast<std::uint64_t>(width_) * height_);
-        scenePixels_ = static_cast<std::uint64_t>(width_) * height_;
         videoPacingActive_ = type == FrameType::kVideo && pixels != 0;
         if (videoPacingActive_) {
             const auto sample = std::min<std::uint64_t>(bytes, 4 * 1024 * 1024);
@@ -247,7 +244,11 @@ class DesktopFrameFlow {
         constexpr std::uint64_t minimumCapacityBytes = 16 * 1024;
         const auto effectiveDelivery = deliveryBytesPerSecond_ ? std::min<std::uint64_t>(deliveryBytesPerSecond_, rate_.bitrate / 8) : rate_.bitrate / 8;
         const auto pathBytes = std::max(minimumCapacityBytes, effectiveDelivery * pathDelay().count() / 1000000);
-        const bool byteSaturated = ordinaryFlightBytes >= pathBytes;
+        // When a narrow mid-RTT link stalls past maximumFrameAge, the age guard stops
+        // additional sends before flight reaches an optimistic initial BDP.
+        const bool ageStalledFlight = ordinaryDelivery && ordinaryFlightBytes >= minimumCapacityBytes &&
+                                      transit > maximumFrameAge() && pending_.size() >= 2;
+        const bool byteSaturated = ordinaryFlightBytes >= pathBytes || ageStalledFlight;
         const bool validDelivery = ordinaryDelivery && !background_ && !background && decodeMicroseconds <= 25000 && queueDepth <= 2;
         if (validDelivery) {
             const auto sinceLastAck = lastAcknowledgedAt_ != Clock::time_point{}
@@ -454,7 +455,7 @@ class DesktopFrameFlow {
         background_ = background;
     }
     std::uint64_t clarityBudgetBitrate() const noexcept {
-        const auto pixels = scenePixels_.value_or(static_cast<std::uint64_t>(width_) * height_);
+        const auto pixels = static_cast<std::uint64_t>(width_) * height_;
         const auto clarityBits = std::max<std::uint64_t>(1024, 3000000ull * pixels / (1920ull * 1080 * 60));
         return clarityBits * kMaximumFramesPerSecond;
     }
@@ -479,7 +480,6 @@ class DesktopFrameFlow {
     std::uint64_t generation_ = 0, acknowledged_ = 0, lastSent_ = 0, backoffAfterFrame_ = 0;
     std::uint64_t lastContentFrame_ = 0;
     std::uint64_t deliveryBytesPerSecond_ = 0, deliveryWindowBytes_ = 0, videoFrameBytes_ = 0, encodeMicroseconds_ = 0, decodeMicroseconds_ = 0;
-    std::optional<std::uint64_t> scenePixels_;
     bool videoPacingActive_ = false, deliveryWindowSaturated_ = false;
     std::deque<Pending> pending_;
     std::size_t pendingBytes_ = 0;

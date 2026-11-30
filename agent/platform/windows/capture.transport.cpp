@@ -539,6 +539,7 @@ struct DesktopCapture::State {
     std::uint64_t desktopGeneration = 0;
     const std::uint64_t captureEpoch = nextCaptureEpoch.fetch_add(1, std::memory_order_relaxed);
     std::uint64_t sourceSerial = 0;
+    std::uint64_t latestSerial = 0;
     bool pixelsCaptured = false;
     std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
     std::unique_ptr<IddSharedCapture> iddCapture;
@@ -728,9 +729,11 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
     return true;
 }
 ID3D11Device* DesktopCapture::device() const { return state_->device.Get(); }
-ID3D11Texture2D* DesktopCapture::texture() const { return state_->latest.Get(); }
+ID3D11Texture2D* DesktopCapture::texture() const {
+    return state_->latest && state_->latestSerial == state_->sourceSerial ? state_->latest.Get() : nullptr;
+}
 void DesktopCapture::readTexture(CapturedFrame& frame, CaptureTiming* timing) {
-    if (!state_->latest || requireInputDesktop() != state_->desktopGeneration) {
+    if (!state_->latest || state_->latestSerial != frame.sourceSerial || requireInputDesktop() != state_->desktopGeneration) {
         throw CaptureReset();
     }
     D3D11_TEXTURE2D_DESC description{};
@@ -789,7 +792,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
     if (state_->iddCapture) {
         resetCaptureTiming(true);
         if (!readPixels) {
-            return std::nullopt;
+            return pollCursorOnly();
         }
         CapturedFrame frame;
         frame.desktopLeft = state_->bounds.left;
@@ -889,6 +892,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
         }
         if (!state_->latest || previous.Width != description.Width || previous.Height != description.Height) {
             state_->latest.Reset();
+            state_->latestSerial = 0;
             state_->readback.resetStaging();
             auto latestDescription = description;
             latestDescription.Usage = D3D11_USAGE_DEFAULT;
@@ -898,6 +902,9 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             require(state_->device->CreateTexture2D(&latestDescription, nullptr, &state_->latest), "Create latest desktop texture");
         }
         state_->context->CopyResource(state_->latest.Get(), source.Get());
+        state_->latestSerial = state_->sourceSerial;
+    } else if (desktopUpdated) {
+        state_->latestSerial = 0;
     }
     state_->pointer.updateFromFrame(state_->duplication.Get(), info);
     state_->pointer.applyToFrame(frame, state_->bounds);

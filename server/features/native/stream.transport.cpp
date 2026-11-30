@@ -41,13 +41,12 @@ class TlsStream final : public NativeStream {
         co_await asio::async_write(socket_, asio::buffer(bytes.data(), bytes.size()), asio::use_awaitable);
     }
     asio::awaitable<void> writeRecord(std::span<const std::byte> header, std::span<const std::byte> payload) override {
-        if (header.size() + payload.size() <= 16384) {
-            std::array<std::byte, 16384> combined;
-            std::memcpy(combined.data(), header.data(), header.size());
+        if (header.size() + payload.size() <= writeBuffer_.size()) {
+            std::memcpy(writeBuffer_.data(), header.data(), header.size());
             if (!payload.empty()) {
-                std::memcpy(combined.data() + header.size(), payload.data(), payload.size());
+                std::memcpy(writeBuffer_.data() + header.size(), payload.data(), payload.size());
             }
-            co_await write(std::span<const std::byte>(combined.data(), header.size() + payload.size()));
+            co_await write(std::span<const std::byte>(writeBuffer_.data(), header.size() + payload.size()));
             co_return;
         }
         const std::array<asio::const_buffer, 2> buffers{
@@ -65,6 +64,7 @@ class TlsStream final : public NativeStream {
 
   private:
     asio::ssl::stream<asio::ip::tcp::socket> socket_;
+    std::array<std::byte, 16384> writeBuffer_{};
     std::string peerAddress_;
 };
 } // namespace

@@ -14,6 +14,10 @@ import {
 } from "../../lib/http";
 import { deviceApi } from "./device.api";
 import type { Device, DeviceGrant, DevicePlatform } from "./device.types";
+import type {
+  DesktopGrant,
+  DesktopTicket,
+} from "../../sessions/desktop/desktop.types";
 import type { TerminalTicket } from "../../sessions/terminal/terminal.types";
 export async function updateAgent(
   id: string,
@@ -48,8 +52,7 @@ function restartStatus(value: unknown): RestartStatus {
 
 export async function restartPermission(deviceId: string): Promise<boolean> {
   const item = record(await deviceApi.restartPermission(deviceId));
-  if (typeof item.allowed !== "boolean") throw new Error("重启权限格式错误");
-  return item.allowed;
+  return boolField(item.allowed);
 }
 export async function requestRestart(
   deviceId: string,
@@ -64,18 +67,12 @@ export async function windowsLogin(
   account?: { username: string; domain: string; password: string },
 ): Promise<{ saved: boolean; username: string; domain: string }> {
   const result = record(await deviceApi.windowsLogin(id, action, account));
-  if (typeof result.saved !== "boolean")
-    throw new Error("Windows 凭据状态格式错误");
   return {
-    saved: result.saved,
+    saved: boolField(result.saved),
     username: text(result.username),
     domain: text(result.domain),
   };
 }
-import type {
-  DesktopGrant,
-  DesktopTicket,
-} from "../../sessions/desktop/desktop.types";
 function verificationMethod(value: unknown): "direct" | "telegram" | "totp" {
   if (value !== "direct" && value !== "telegram" && value !== "totp")
     throw new Error("连接验证方式错误");

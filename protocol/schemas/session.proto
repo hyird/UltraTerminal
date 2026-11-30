@@ -27,7 +27,7 @@ message Capabilities {
   bool windows_login_settings = 9;
   bool system_restart = 10;
   uint64 boot_time_unix_seconds = 11;
-  // Contract 1: each writable desktop InputEvent carries its input binding's Envelope.generation.
+  // Contract 2: each writable desktop InputEvent (including RELEASE_ALL) carries its input binding's Envelope.generation.
   uint32 desktop_input_contract = 12;
   bool agent_update = 13;
   bool file_transfer = 14;
@@ -368,8 +368,8 @@ message VideoFrame {
   bytes data = 1;
   bool key_frame = 2;
   uint64 timestamp_microseconds = 3;
-  // Agent wall time for update preparation and encoding, including rejected
-  // region/PNG attempts. Excludes capture, pacing, transport and browser decode.
+  // Agent wall time for video frame preparation and encoding.
+  // Excludes capture, pacing, transport and browser decode.
   // Zero means unavailable (older Agent); stage_timing preserves measured zero.
   uint32 encode_microseconds = 4;
   // Meaningful only when encode_microseconds is nonzero.

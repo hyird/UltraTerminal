@@ -69,9 +69,8 @@ std::int64_t fileTimeToUnixSeconds(const FILETIME& ft) {
 }
 
 void fileTimeToDosDateTime(const FILETIME& ft, std::uint16_t& dosTime, std::uint16_t& dosDate) {
-    FILETIME local{};
     SYSTEMTIME st{};
-    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) {
+    if (!FileTimeToSystemTime(&ft, &st)) {
         dosTime = 0;
         dosDate = (1 << 5) | 1;
         return;
@@ -245,6 +244,14 @@ wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
                 break;
             }
         } while (FindNextFileW(finder.handle, &data));
+        if (!result.truncated()) {
+            const DWORD lastErr = GetLastError();
+            if (lastErr != ERROR_NO_MORE_FILES) {
+                result.set_success(false);
+                result.set_error(mapWin32Error(lastErr));
+                return result;
+            }
+        }
     }
 
     std::sort(entries.begin(), entries.end(), [](const RawEntry& a, const RawEntry& b) {
@@ -382,7 +389,7 @@ struct FileDownloadStream::State {
             }
             child.fullPath.append(nameView);
             child.archiveName = dirTask.archiveName.empty() ? utf8Name : (dirTask.archiveName + "/" + utf8Name);
-            if (child.archiveName.size() > 65530) {
+            if (child.archiveName.size() > 65500u) {
                 return wire::FILE_ERROR_LIMIT_EXCEEDED;
             }
             child.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -393,6 +400,9 @@ struct FileDownloadStream::State {
             }
             children.push_back(std::move(child));
         } while (FindNextFileW(finder.handle, &data));
+        if (const DWORD lastErr = GetLastError(); lastErr != ERROR_NO_MORE_FILES) {
+            return mapWin32Error(lastErr);
+        }
 
         std::sort(children.begin(), children.end(), [](const PendingZipTask& a, const PendingZipTask& b) {
             return a.archiveName < b.archiveName;
@@ -460,19 +470,26 @@ struct FileDownloadStream::State {
                 continue;
             }
 
-            // Open file strictly; locked or unreadable files immediately abort archiving.
-            HANDLE raw = CreateFileW(extendedPath(task.fullPath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-            if (raw == INVALID_HANDLE_VALUE) {
+            // Open strictly without following reparse points (prevents TOCTOU symlink swaps).
+            UniqueHandle opened(CreateFileW(extendedPath(task.fullPath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!opened) {
                 return mapWin32Error(GetLastError());
+            }
+            BY_HANDLE_FILE_INFORMATION fileInfo{};
+            if (!GetFileInformationByHandle(opened.get(), &fileInfo)) {
+                return mapWin32Error(GetLastError());
+            }
+            if ((fileInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+                continue;
             }
             std::uint16_t dosTime = 0, dosDate = 0;
             fileTimeToDosDateTime(task.modified, dosTime, dosDate);
             const auto fileErr = zip.beginFileEntry(std::move(task.archiveName), dosTime, dosDate);
             if (fileErr != wire::FILE_ERROR_NONE) {
-                CloseHandle(raw);
                 return fileErr;
             }
-            activeFile.reset(raw);
+            activeFile = std::move(opened);
             activeFileEof = false;
         }
         return wire::FILE_ERROR_NONE;
@@ -525,17 +542,15 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
         return std::unique_ptr<FileDownloadStream>(new FileDownloadStream(std::move(state)));
     }
 
-    HANDLE raw = CreateFileW(extendedPath(widePath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) {
+    UniqueHandle opened(CreateFileW(extendedPath(widePath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!opened) {
         return std::unexpected(mapWin32Error(GetLastError()));
     }
     LARGE_INTEGER fileSize{};
-    if (!GetFileSizeEx(raw, &fileSize) || fileSize.QuadPart < 0) {
-        const DWORD error = GetLastError();
-        CloseHandle(raw);
-        return std::unexpected(mapWin32Error(error));
+    if (!GetFileSizeEx(opened.get(), &fileSize) || fileSize.QuadPart < 0) {
+        return std::unexpected(mapWin32Error(GetLastError()));
     }
-    state->singleFile.reset(raw);
+    state->singleFile = std::move(opened);
     state->filename = std::move(leaf);
     state->declaredSize = static_cast<std::uint64_t>(fileSize.QuadPart);
     state->archiveZip = false;
@@ -635,18 +650,28 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
     }
 
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
-    const std::wstring tempPath = widePath + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(nonce) + L".utpart";
-    HANDLE raw = CreateFileW(extendedPath(tempPath).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) {
+    const std::wstring tempPath = parentPath + (parentPath.back() == L'\\' ? L"" : L"\\") + L".utpart." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(nonce);
+    UniqueHandle opened(CreateFileW(extendedPath(tempPath).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!opened) {
         return std::unexpected(mapWin32Error(GetLastError()));
     }
+    struct TempFileCleanup {
+        HANDLE handle = nullptr;
+        ~TempFileCleanup() {
+            if (handle) {
+                FILE_DISPOSITION_INFO disposition{TRUE};
+                (void)SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+            }
+        }
+    } cleanup{opened.get()};
 
     auto state = std::make_unique<State>();
     state->targetPath = std::move(widePath);
     state->tempPath = tempPath;
     state->filename = wideToUtf8(std::filesystem::path(state->targetPath).filename().wstring());
     state->overwrite = overwrite;
-    state->file.reset(raw);
+    state->file = std::move(opened);
+    cleanup.handle = nullptr;
     return std::unique_ptr<FileUploadSink>(new FileUploadSink(std::move(state)));
 }
 

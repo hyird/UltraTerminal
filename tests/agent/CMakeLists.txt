@@ -1,3 +1,5 @@
+find_package(ZLIB REQUIRED)
+
 add_executable(agent-command-line-tests command_line.cpp)
 target_link_libraries(agent-command-line-tests PRIVATE ultraterimal-agent-core)
 add_test(NAME agent.command_line COMMAND agent-command-line-tests)
@@ -15,7 +17,6 @@ add_executable(agent-terminal-tests terminal.cpp)
 target_link_libraries(agent-terminal-tests PRIVATE ultraterimal-agent-core)
 add_test(NAME agent.terminal COMMAND agent-terminal-tests)
 
-find_package(ZLIB REQUIRED)
 add_executable(agent-zip-tests zip.cpp)
 target_link_libraries(agent-zip-tests PRIVATE ultraterimal-agent-core ZLIB::ZLIB)
 add_test(NAME agent.zip COMMAND agent-zip-tests)
@@ -108,7 +109,6 @@ if(WIN32)
     set_target_properties(agent-login-state-probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
     target_compile_features(agent-login-state-probe PRIVATE cxx_std_23)
     target_compile_definitions(agent-login-state-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_compile_options(agent-login-state-probe PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
     target_link_libraries(agent-login-state-probe PRIVATE wtsapi32 user32)
     target_link_libraries(agent-login-install-tests PRIVATE ultraterimal-agent-core)
     add_dependencies(agent-login-install-tests ultraterimal-login-provider)
@@ -238,3 +238,11 @@ else()
     set_tests_properties(agent.terminal PROPERTIES LABELS unit TIMEOUT 20)
     set_tests_properties(agent.command_line agent.connection_config agent.probe agent.service_console_rejected PROPERTIES LABELS unit)
 endif()
+
+get_property(_agent_test_targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_target IN LISTS _agent_test_targets)
+    set_target_properties(${_target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(${_target} PRIVATE
+        "$<$<CXX_COMPILER_ID:MSVC>:/W4;/WX;/permissive-;/utf-8;/EHsc>"
+        "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic;-Werror>")
+endforeach()

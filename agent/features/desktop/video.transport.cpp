@@ -289,6 +289,9 @@ void VideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate)
     if (!framesPerSecond || framesPerSecond > 120 || bitrate < 64000 || bitrate > 100000000) {
         throw std::invalid_argument("Invalid adaptive video rate");
     }
+    if (state_->config.framesPerSecond == framesPerSecond && state_->config.bitrate == bitrate) {
+        return;
+    }
     state_->config.framesPerSecond = framesPerSecond;
     state_->config.bitrate = bitrate;
     if (state_->hardware() && !state_->active->setRate(framesPerSecond, bitrate)) {
@@ -303,7 +306,8 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
     auto& state = *state_;
     const auto pixels = static_cast<std::size_t>(state.config.width) * state.config.height;
     const auto yuvBytes = pixels * 3 / 2;
-    const bool directYuvOnly = bgra.empty() && ((state.hardware() && format == VideoPixelFormat::kNv12) || (!state.hardware() && format == VideoPixelFormat::kI420));
+    const bool directYuvOnly = bgra.empty() && (state.hardware() ? format == VideoPixelFormat::kNv12
+                                                                 : (format == VideoPixelFormat::kI420 || format == VideoPixelFormat::kNv12));
     if (yuv.size() < yuvBytes ||
         (!directYuvOnly && (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height))) {
         return std::unexpected(VideoEncodeError::kInvalidPixels);

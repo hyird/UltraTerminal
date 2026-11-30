@@ -3,6 +3,7 @@ import { loadTelegram, securityInfo, verifyTelegram } from "./identity.service";
 import { useEffect, useRef, useState } from "react";
 import { LoadingSkeleton } from "../../components/loading";
 import { Choice, Field, Notice, failureText } from "../../components/form";
+import { useTelegram } from "../../store/devices";
 export function ProofFields({
   password,
   code,
@@ -22,8 +23,13 @@ export function ProofFields({
   telegramProof: string;
   onTelegramProof: (value: string) => void;
 }) {
+  const liveTelegram = useTelegram();
   const [totp, setTotp] = useState<boolean | null>(requireCode ?? null);
-  const [telegram, setTelegram] = useState(false);
+  const [fetchedTelegram, setFetchedTelegram] = useState<boolean | null>(null);
+  const telegram =
+    liveTelegram !== null
+      ? !!liveTelegram.botUsername && !!liveTelegram.telegramId
+      : (fetchedTelegram ?? false);
   const [sending, setSending] = useState(false);
   const mounted = useRef(true);
   useEffect(() => {
@@ -33,16 +39,17 @@ export function ProofFields({
     };
   }, []);
   useEffect(() => {
+    if (liveTelegram !== null) return;
     let live = true;
     loadTelegram()
       .then((info) => {
-        if (live) setTelegram(!!info.botUsername && !!info.telegramId);
+        if (live) setFetchedTelegram(!!info.botUsername && !!info.telegramId);
       })
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, []);
+  }, [liveTelegram]);
   async function requestTelegram() {
     setSending(true);
     setError("");

@@ -188,6 +188,51 @@ ruvia::task<std::optional<T>> callAsyncOnWebWorker(const ruvia::worker_ref& call
     co_return std::move(*outcome.value);
 }
 
+template <typename Session, typename Endpoint, typename AttachFn, typename RollbackFn>
+ruvia::task<std::optional<std::tuple<std::shared_ptr<Session>, std::shared_ptr<Endpoint>, bool>>>
+attachSessionOnWebWorker(const ruvia::worker_ref& caller, ServerRuntime& local, const ruvia::web_worker_ref& target, AttachFn&& attachFn, RollbackFn&& rollbackFn) {
+    if (!target.valid() || target.is_current()) {
+        co_return attachFn(local, caller);
+    }
+    using Attached = std::tuple<std::shared_ptr<Session>, std::shared_ptr<Endpoint>, bool>;
+    auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<Attached>>(caller);
+    const auto posted = target.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attach = std::forward<AttachFn>(attachFn), rollback = std::forward<RollbackFn>(rollbackFn)](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
+        WorkerRpcOutcome<Attached> out;
+        std::shared_ptr<Session> createdSession;
+        bool createdOwner = false;
+        try {
+            auto attached = attach(ctx.worker_state<ServerRuntime>(), ctx.worker());
+            createdSession = std::get<0>(attached);
+            createdOwner = std::get<2>(attached);
+            out.value.emplace(std::move(attached));
+        } catch (...) {
+            out.failure = std::current_exception();
+        }
+        if (!guard.answer(std::move(out)) && createdOwner && createdSession) {
+            rollback(ctx.worker_state<ServerRuntime>(), createdSession);
+        }
+        co_return;
+    });
+    if (!posted.accepted()) {
+        co_return std::nullopt;
+    }
+    // Wait without a request stop_token because attach() is synchronous in-memory
+    // map work; cancelling wait() before receiver destruction would race with
+    // guard.answer() and orphan an owned session entry.
+    auto waited = co_await receiver.wait();
+    if (!waited.has_value()) {
+        co_return std::nullopt;
+    }
+    auto outcome = std::move(waited).take_value();
+    if (outcome.failure) {
+        std::rethrow_exception(outcome.failure);
+    }
+    if (outcome.aborted || !outcome.value) {
+        co_return std::nullopt;
+    }
+    co_return std::move(*outcome.value);
+}
+
 template <typename Fn>
 void postToWebWorker(const ruvia::web_worker_ref& target, ServerRuntime& local, Fn&& fn) {
     if (!target.valid() || target.is_current()) {

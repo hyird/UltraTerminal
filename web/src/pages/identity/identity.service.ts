@@ -13,6 +13,7 @@ import type {
   SecurityInfo,
   TelegramInfo,
   Approval,
+  ApprovalState,
   SecurityProof,
   ApiToken,
   CreatedApiToken,
@@ -55,6 +56,22 @@ export function telegramInfo(value: unknown): TelegramInfo {
   };
 }
 
+const APPROVAL_STATES: ReadonlySet<string> = new Set([
+  "pending",
+  "approved",
+  "denied",
+  "consumed",
+  "cancelled",
+  "failed",
+  "expired",
+]);
+
+function approvalState(value: unknown): ApprovalState {
+  const state = text(value);
+  if (!APPROVAL_STATES.has(state)) throw new Error("验证状态错误");
+  return state as ApprovalState;
+}
+
 export function approvalList(value: unknown): Approval[] {
   if (!Array.isArray(value)) throw new Error("验证状态格式错误");
 
@@ -63,24 +80,10 @@ export function approvalList(value: unknown): Approval[] {
     const writeControl = boolField(item.write_control);
     const expiresAt = numberField(item.expires_at, true);
 
-    const state = text(item.state);
-
-    if (
-      ![
-        "pending",
-        "approved",
-        "denied",
-        "consumed",
-        "cancelled",
-        "failed",
-      ].includes(state)
-    )
-      throw new Error("验证状态错误");
-
     return {
       id: text(item.id),
       deviceId: text(item.device_id),
-      state,
+      state: approvalState(item.state),
       writeControl,
       expiresAt,
     };
@@ -90,10 +93,10 @@ export function approvalList(value: unknown): Approval[] {
 export async function securityInfo(): Promise<SecurityInfo> {
   const item = record(await identityApi.security());
 
-  if (typeof item.totp !== "boolean" || typeof item.recovery_codes !== "number")
-    throw new Error("安全状态格式错误");
-
-  return { totp: item.totp, recoveryCodes: item.recovery_codes };
+  return {
+    totp: boolField(item.totp),
+    recoveryCodes: numberField(item.recovery_codes, true),
+  };
 }
 
 export async function changeSecurity(

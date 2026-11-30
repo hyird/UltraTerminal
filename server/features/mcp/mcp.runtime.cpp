@@ -667,7 +667,7 @@ ruvia::task<std::string> runToolDesktopAction(ruvia::context& context, const Aut
     }
     req.set_wheel_horizontal(args.get<"wheel_horizontal">().value_or(false));
     if (const auto& keys = args.get<"keys">()) {
-        if (keys->size() > 16) {
+        if (keys->size() > static_cast<std::size_t>(protocol::kMaximumDesktopActionKeys)) {
             co_return formatMcpToolTextResult("Too many keys in desktop_action", true);
         }
         for (const auto& keyName : *keys) {

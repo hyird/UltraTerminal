@@ -103,9 +103,8 @@ class NativeChannel {
         if (!result.has_value()) {
             co_return std::nullopt;
         }
-        if (!readCredit.first.send(true).accepted()) {
-            throw std::runtime_error("Native read credit rejected");
-        }
+        // Preserve already-received messages even if the network side closed readCredit right after enqueueing.
+        (void)readCredit.first.send(true);
         co_return std::move(result).take_value();
     }
     ruvia::task<void> binary(std::string bytes) {

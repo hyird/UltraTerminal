@@ -280,8 +280,11 @@ bool WindowsAudioCapture::openDefaultEndpoint() {
     if (state_->notifications) {
         LPWSTR rawId = nullptr;
         if (SUCCEEDED(device->GetId(&rawId)) && rawId) {
+            struct IdGuard {
+                LPWSTR ptr;
+                ~IdGuard() { CoTaskMemFree(ptr); }
+            } idGuard{rawId};
             state_->notifications->setWatchedEndpointId(rawId);
-            CoTaskMemFree(rawId);
         }
     }
     state_->resampler.reset();

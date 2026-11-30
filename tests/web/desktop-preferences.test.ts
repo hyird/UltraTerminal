@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   loadDesktopPreferences,
   saveDesktopPreferences,
+  type DesktopPreferences,
 } from "../../web/src/pages/desktop/preferences.service";
 
 function storageFixture() {
@@ -34,7 +35,11 @@ function storageFixture() {
 }
 
 const key = "ultraterimal.desktop.v1:user:device";
-const defaults = { scale: "fit", resolution: "auto", muted: false };
+const defaults: DesktopPreferences = {
+  scale: "fit",
+  resolution: "auto",
+  muted: false,
+};
 
 test("desktop preferences persist scale, resolution and muted state for each user and device", () => {
   const storage = storageFixture();

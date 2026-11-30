@@ -15,8 +15,33 @@ export class StatusSession {
     authEvents.addEventListener("expired", this.expired);
     this.connect();
   }
+  private detachSocket(socket: WebSocket | undefined): void {
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    try {
+      socket.close();
+    } catch {
+      // Ignore socket close failures during teardown or reconnect.
+    }
+  }
+  private reconnectSocket(socket: WebSocket): void {
+    if (this.stopped || this.socket !== socket) return;
+    this.socket = undefined;
+    clearTimeout(this.heartbeat);
+    this.heartbeat = undefined;
+    this.detachSocket(socket);
+    this.scheduleRetry();
+  }
   private connect() {
     if (this.stopped) return;
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    if (this.socket) {
+      this.detachSocket(this.socket);
+      this.socket = undefined;
+    }
     let socket: WebSocket;
     try {
       socket = new WebSocket(
@@ -29,24 +54,30 @@ export class StatusSession {
     this.socket = socket;
     const heartbeat = () => {
       clearTimeout(this.heartbeat);
-      this.heartbeat = setTimeout(() => socket.close(), 45000);
+      this.heartbeat = setTimeout(() => this.reconnectSocket(socket), 45000);
     };
     heartbeat();
     socket.onopen = heartbeat;
     socket.onmessage = (message: MessageEvent<unknown>) => {
+      if (this.stopped || this.socket !== socket) return;
       let event: Record<string, unknown>;
       try {
         if (typeof message.data !== "string" || message.data.length > 1048576)
           throw new Error("状态消息格式错误");
         event = record(JSON.parse(message.data));
-        if (event.type === "ping") {
-          socket.send('{"type":"pong"}');
-          heartbeat();
-          return;
-        }
       } catch {
         this.failed("状态消息格式错误，请重新加载页面");
         this.close();
+        return;
+      }
+      if (event.type === "ping") {
+        this.failures = 0;
+        heartbeat();
+        try {
+          socket.send('{"type":"pong"}');
+        } catch {
+          this.reconnectSocket(socket);
+        }
         return;
       }
       this.failures = 0;
@@ -58,8 +89,10 @@ export class StatusSession {
       }
     };
     socket.onclose = () => {
+      if (this.socket !== socket) return;
       this.socket = undefined;
       clearTimeout(this.heartbeat);
+      this.heartbeat = undefined;
       if (this.stopped) return;
       this.scheduleRetry();
     };
@@ -78,12 +111,11 @@ export class StatusSession {
     this.stopped = true;
     authEvents.removeEventListener("expired", this.expired);
     clearTimeout(this.retry);
+    this.retry = undefined;
     clearTimeout(this.heartbeat);
+    this.heartbeat = undefined;
     if (this.socket) {
-      this.socket.onopen = null;
-      this.socket.onmessage = null;
-      this.socket.onclose = null;
-      this.socket.close();
+      this.detachSocket(this.socket);
       this.socket = undefined;
     }
   }

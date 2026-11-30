@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-#include "ultraterimal/protocol/message.protocol.h"
+#include "schemas/session.pb.h"
 
 namespace ultraterimal::protocol {
 inline constexpr std::uint32_t kDesktopSessionVersion = 1;

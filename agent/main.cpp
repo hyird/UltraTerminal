@@ -8,6 +8,8 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#include <optional>
+#include <stop_token>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -25,6 +27,45 @@
 #include "platform/windows/login_install.transport.h"
 #include "platform/windows/pipe.transport.h"
 #endif
+
+namespace {
+void runControlLoop(const ultraterimal::agent::ConnectionConfig& config, ultraterimal::agent::ConsoleSessionEvents* consoleEvents, std::stop_token serviceStop, bool watchSignals) {
+    using namespace ultraterimal::agent;
+    const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
+    const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
+    const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
+    ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
+    ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
+    auto controlLoop = loopPool.loop_for("control");
+    ControlRuntime runtime(controlLoop, config, agentExecutablePath(), consoleEvents, &loopPool);
+    std::optional<asio::signal_set> signals;
+    if (watchSignals) {
+        signals.emplace(controlLoop.io_context(), SIGINT, SIGTERM);
+        signals->async_wait([&](std::error_code error, int) {
+            if (!error) {
+                runtime.stop();
+            }
+        });
+    }
+    std::stop_callback cancellation(serviceStop, [&] { runtime.stop(); });
+    std::promise<std::exception_ptr> completed;
+    auto doneFuture = completed.get_future();
+    loopPool.start();
+    asio::co_spawn(controlLoop.executor(), runtime.run(), [&](std::exception_ptr error) {
+        if (signals) {
+            signals->cancel();
+        }
+        completed.set_value(std::move(error));
+        loopPool.request_stop();
+    });
+    const auto failure = doneFuture.get();
+    loopPool.join();
+    blockingPool.join();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+} // namespace
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
@@ -170,33 +211,7 @@ int main(int argc, char** argv) {
         }
         case Command::kConnect: {
             const auto config = loadConnectionConfig(options->configPath);
-            const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
-            const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
-            const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
-            ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
-            ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
-            auto controlLoop = loopPool.loop_for("control");
-            ControlRuntime runtime(controlLoop, config, agentExecutablePath(), nullptr, &loopPool);
-            asio::signal_set signals(controlLoop.io_context(), SIGINT, SIGTERM);
-            signals.async_wait([&](std::error_code error, int) {
-                if (!error) {
-                    runtime.stop();
-                }
-            });
-            std::promise<std::exception_ptr> completed;
-            auto doneFuture = completed.get_future();
-            loopPool.start();
-            asio::co_spawn(controlLoop.executor(), runtime.run(), [&](std::exception_ptr error) {
-                signals.cancel();
-                completed.set_value(std::move(error));
-                loopPool.request_stop();
-            });
-            const auto failure = doneFuture.get();
-            loopPool.join();
-            blockingPool.join();
-            if (failure) {
-                std::rethrow_exception(failure);
-            }
+            runControlLoop(config, nullptr, {}, true);
             break;
         }
         case Command::kVersion:
@@ -207,10 +222,15 @@ int main(int argc, char** argv) {
             break;
         case Command::kTerminalCheck: {
             const auto result = checkLocalTerminal();
+#ifdef _WIN32
+            constexpr const char* kTerminalName = "ConPTY";
+#else
+            constexpr const char* kTerminalName = "PTY";
+#endif
             if (result.exitCode || !result.markerReceived) {
-                throw std::runtime_error("ConPTY diagnostic failed");
+                throw std::runtime_error(std::string(kTerminalName) + " diagnostic failed");
             }
-            std::cout << "ConPTY diagnostic passed\n";
+            std::cout << kTerminalName << " diagnostic passed\n";
             break;
         }
         case Command::kStatus:
@@ -219,27 +239,7 @@ int main(int argc, char** argv) {
         case Command::kService:
             dispatchService([](std::stop_token stop, ConsoleSessionEvents& consoleEvents) {
                 const auto config = loadConnectionConfig(serviceConfigPath());
-                const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
-                const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
-                const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
-                ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
-                ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
-                auto controlLoop = loopPool.loop_for("control");
-                ControlRuntime runtime(controlLoop, config, agentExecutablePath(), &consoleEvents, &loopPool);
-                std::stop_callback cancellation(stop, [&] { runtime.stop(); });
-                std::promise<std::exception_ptr> completed;
-                auto doneFuture = completed.get_future();
-                loopPool.start();
-                asio::co_spawn(controlLoop.executor(), runtime.run(), [&](std::exception_ptr error) {
-                    completed.set_value(std::move(error));
-                    loopPool.request_stop();
-                });
-                const auto failure = doneFuture.get();
-                loopPool.join();
-                blockingPool.join();
-                if (failure) {
-                    std::rethrow_exception(failure);
-                }
+                runControlLoop(config, &consoleEvents, std::move(stop), false);
             });
             break;
         case Command::kInstall:

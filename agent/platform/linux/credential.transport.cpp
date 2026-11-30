@@ -6,6 +6,7 @@
 #include <system_error>
 #include <unistd.h>
 
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -13,14 +14,14 @@ void saveCredential(const std::filesystem::path& path, std::string_view value) {
     if (value.empty() || value.size() > 4096) {
         throw std::runtime_error("Invalid credential length");
     }
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
+    UniqueFd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (!fd) {
         throw std::system_error(errno, std::system_category(), "Create device credential");
     }
     try {
         std::size_t written = 0;
         while (written < value.size()) {
-            const ssize_t count = ::write(fd, value.data() + written, value.size() - written);
+            const ssize_t count = ::write(fd.get(), value.data() + written, value.size() - written);
             if (count < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -29,12 +30,15 @@ void saveCredential(const std::filesystem::path& path, std::string_view value) {
             }
             written += static_cast<std::size_t>(count);
         }
-        if (::fsync(fd) != 0) {
+        while (::fsync(fd.get()) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             throw std::system_error(errno, std::system_category(), "Sync device credential");
         }
-        ::close(fd);
+        fd.reset();
     } catch (...) {
-        ::close(fd);
+        fd.reset();
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
         throw;
@@ -42,22 +46,17 @@ void saveCredential(const std::filesystem::path& path, std::string_view value) {
 }
 
 std::string loadCredential(const std::filesystem::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
+    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
         throw std::runtime_error("Cannot open device credential");
     }
-    struct FdGuard {
-        int value;
-        ~FdGuard() {
-            if (value >= 0) {
-                ::close(value);
-            }
-        }
-    } guard{fd};
 
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
         throw std::runtime_error("Invalid device credential file");
+    }
+    if (st.st_uid != ::geteuid()) {
+        throw std::runtime_error("Device credential owner mismatch");
     }
     if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
         throw std::runtime_error("Device credential permissions are too broad");
@@ -68,7 +67,7 @@ std::string loadCredential(const std::filesystem::path& path) {
     std::string out(static_cast<std::size_t>(st.st_size), '\0');
     std::size_t offset = 0;
     while (offset < out.size()) {
-        const ssize_t count = ::read(fd, out.data() + offset, out.size() - offset);
+        const ssize_t count = ::read(fd.get(), out.data() + offset, out.size() - offset);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;

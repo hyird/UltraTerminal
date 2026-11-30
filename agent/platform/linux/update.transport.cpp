@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "config/version.config.h"
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -105,6 +106,7 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
                 ::close(nullFd);
             }
         }
+        closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
         char* const argv[] = {const_cast<char*>(helperStr.c_str()), const_cast<char*>("--apply-update"), nullptr};
         ::execv(helperStr.c_str(), argv);
         ::_exit(127);
@@ -117,7 +119,7 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
 
 struct PlatformAgentUpdate::State {
     std::filesystem::path directory = agentExecutablePath().parent_path();
-    int lockFd = -1;
+    UniqueFd lockFd;
     wire::AgentUpdate request;
 
     State() {
@@ -125,11 +127,9 @@ struct PlatformAgentUpdate::State {
             throw std::runtime_error("Update process unavailable");
         }
         const auto lockPath = directory / "lock";
-        lockFd = ::open(lockPath.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (lockFd < 0 || ::flock(lockFd, LOCK_EX | LOCK_NB) != 0) {
-            if (lockFd >= 0) {
-                ::close(lockFd);
-            }
+        lockFd.reset(::open(lockPath.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!lockFd || ::flock(lockFd.get(), LOCK_EX | LOCK_NB) != 0) {
+            lockFd.reset();
             throw std::runtime_error("Another update is already running");
         }
         std::ifstream input(directory / "request", std::ios::binary);
@@ -137,14 +137,13 @@ struct PlatformAgentUpdate::State {
         input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         bytes.resize(static_cast<std::size_t>(input.gcount()));
         if (bytes.size() > 1024 || !request.ParseFromString(bytes) || !protocol::newerUpdate(request, kAgentVersion)) {
-            ::close(lockFd);
             throw std::runtime_error("Invalid update request");
         }
     }
     ~State() {
-        if (lockFd >= 0) {
-            ::flock(lockFd, LOCK_UN);
-            ::close(lockFd);
+        if (lockFd) {
+            ::flock(lockFd.get(), LOCK_UN);
+            lockFd.reset();
         }
     }
 };
@@ -191,26 +190,36 @@ int PlatformAgentUpdate::install() {
         fsyncFile(staged);
         std::error_code ec;
         std::filesystem::copy_file(target, state_->directory / "agent.bak", std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            throw std::system_error(ec, "backup existing agent binary");
+        }
         if (::rename(staged.c_str(), target.c_str()) != 0) {
             throw std::system_error(errno, std::system_category(), "replace agent binary");
         }
-        if (const int dirFd = ::open(installed.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dirFd >= 0) {
-            while (::fsync(dirFd) != 0 && errno == EINTR) {
+        if (UniqueFd dirFd(::open(installed.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); dirFd) {
+            while (::fsync(dirFd.get()) != 0 && errno == EINTR) {
             }
-            ::close(dirFd);
         }
         writeResult(installed, 0);
-        const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
+        const char* systemctl = findSystemctlPath();
+        if (!systemctl) {
+            return 0;
+        }
         const pid_t pid = ::fork();
         if (pid == 0) {
             sigset_t empty{};
             sigemptyset(&empty);
             (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
             ::setsid();
-            if (::fork() > 0) {
+            const pid_t grandchild = ::fork();
+            if (grandchild < 0) {
+                ::_exit(126);
+            }
+            if (grandchild > 0) {
                 ::_exit(0);
             }
-            ::usleep(200000);
+            closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
+            sleepMilliseconds(200);
             char* const argv[] = {
                 const_cast<char*>(systemctl),
                 const_cast<char*>("restart"),

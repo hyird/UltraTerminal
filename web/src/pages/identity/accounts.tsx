@@ -69,76 +69,88 @@ export function AccountsPage() {
   );
   const pages = Math.max(1, Math.ceil(filtered.length / 12));
   const currentPage = Math.min(page, pages);
-  const columns: DataGridColumn<Account>[] = [
-    {
-      id: "column0",
-      header: "用户",
-      isRowHeader: true,
-      minWidth: 220,
-      cell: (item) => {
-        return (
-          <>
-            <div className="flex items-center gap-3">
-              <Avatar>
-                <Avatar.Fallback>
-                  {item.username.slice(0, 1).toUpperCase()}
-                </Avatar.Fallback>
-              </Avatar>
-              <strong className="break-all font-medium">{item.username}</strong>
-            </div>
-          </>
-        );
+  const pageData = useMemo(
+    () => filtered.slice((currentPage - 1) * 12, currentPage * 12),
+    [filtered, currentPage],
+  );
+  const columns = useMemo<DataGridColumn<Account>[]>(
+    () => [
+      {
+        id: "column0",
+        header: "用户",
+        isRowHeader: true,
+        minWidth: 220,
+        cell: (item) => {
+          return (
+            <>
+              <div className="flex items-center gap-3">
+                <Avatar>
+                  <Avatar.Fallback>
+                    {item.username.slice(0, 1).toUpperCase()}
+                  </Avatar.Fallback>
+                </Avatar>
+                <strong className="break-all font-medium">
+                  {item.username}
+                </strong>
+              </div>
+            </>
+          );
+        },
       },
-    },
-    {
-      id: "column1",
-      header: "平台角色",
-      minWidth: 120,
-      cell: (item) => {
-        return <>{item.role === "admin" ? "管理员" : "普通用户"}</>;
+      {
+        id: "column1",
+        header: "平台角色",
+        minWidth: 120,
+        cell: (item) => {
+          return <>{item.role === "admin" ? "管理员" : "普通用户"}</>;
+        },
       },
-    },
-    {
-      id: "column2",
-      header: "账号状态",
-      minWidth: 120,
-      cell: (item) => {
-        return (
-          <>
-            <Chip variant="soft" color={item.disabled ? "default" : "success"}>
-              {item.disabled ? "已停用" : "正常"}
-            </Chip>
-          </>
-        );
+      {
+        id: "column2",
+        header: "账号状态",
+        minWidth: 120,
+        cell: (item) => {
+          return (
+            <>
+              <Chip
+                variant="soft"
+                color={item.disabled ? "default" : "success"}
+              >
+                {item.disabled ? "已停用" : "正常"}
+              </Chip>
+            </>
+          );
+        },
       },
-    },
-    {
-      id: "column3",
-      header: "双重验证",
-      minWidth: 120,
-      cell: (item) => {
-        return <>{item.totp ? "已开启" : "未开启"}</>;
+      {
+        id: "column3",
+        header: "双重验证",
+        minWidth: 120,
+        cell: (item) => {
+          return <>{item.totp ? "已开启" : "未开启"}</>;
+        },
       },
-    },
-    {
-      id: "column4",
-      header: "操作",
-      minWidth: 120,
-      cell: (item) => {
-        return (
-          <>
-            <Button
-              variant="secondary"
-              onPress={() => setEditing(item)}
-              aria-label={`管理 ${item.username}`}
-            >
-              管理
-            </Button>
-          </>
-        );
+      {
+        id: "column4",
+        header: "操作",
+        minWidth: 120,
+        cell: (item) => {
+          return (
+            <>
+              <Button
+                variant="secondary"
+                onPress={() => setEditing(item)}
+                aria-label={`管理 ${item.username}`}
+              >
+                管理
+              </Button>
+            </>
+          );
+        },
       },
-    },
-  ];
+    ],
+    [],
+  );
   return (
     <Page
       title="用户管理"
@@ -200,7 +212,7 @@ export function AccountsPage() {
           <DataGrid
             aria-label="用户列表"
             columns={columns}
-            data={filtered.slice((currentPage - 1) * 12, currentPage * 12)}
+            data={pageData}
             getRowId={(item) => item.id}
             contentClassName="min-w-[740px]"
           />

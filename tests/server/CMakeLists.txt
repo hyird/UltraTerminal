@@ -1,4 +1,5 @@
 function(ultraterimal_server_test_options target)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     target_compile_options(${target} PRIVATE
         "$<$<CXX_COMPILER_ID:MSVC>:/W4;/WX;/permissive-;/utf-8;/EHsc>"
         "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic;-Werror>")
@@ -22,15 +23,18 @@ set_tests_properties(server.desktop_diagnostics PROPERTIES TIMEOUT 15)
 set_tests_properties(server.control server.desktop server.desktop_diagnostics PROPERTIES LABELS unit)
 add_executable(server-security-tests security.cpp)
 target_link_libraries(server-security-tests PRIVATE ultraterimal-server-core)
+ultraterimal_server_test_options(server-security-tests)
 add_test(NAME server.security COMMAND server-security-tests)
 set_tests_properties(server.security PROPERTIES LABELS unit TIMEOUT 15)
 # Manual only: requires a disposable MariaDB database, never run by CI.
 add_executable(server-access-integration EXCLUDE_FROM_ALL access_integration.cpp)
 target_link_libraries(server-access-integration PRIVATE ultraterimal-server-core)
+ultraterimal_server_test_options(server-access-integration)
 
 # In-memory HTTP contract test: no sockets, database, or external services.
 add_executable(server-http-tests http.cpp)
 target_link_libraries(server-http-tests PRIVATE ultraterimal-server-core ruvia::web)
+ultraterimal_server_test_options(server-http-tests)
 add_test(NAME server.http COMMAND server-http-tests)
 set_tests_properties(server.http PROPERTIES LABELS unit TIMEOUT 15)
 
@@ -47,7 +51,7 @@ add_test(NAME server.mcp COMMAND server-mcp-tests)
 set_tests_properties(server.mcp PROPERTIES LABELS unit TIMEOUT 15)
 
 add_executable(server-update-tests update.cpp)
-target_link_libraries(server-update-tests PRIVATE ultraterimal-server-core)
+target_link_libraries(server-update-tests PRIVATE ultraterimal-server-core OpenSSL::Crypto)
 ultraterimal_server_test_options(server-update-tests)
 add_test(NAME server.update COMMAND server-update-tests)
 set_tests_properties(server.update PROPERTIES LABELS unit TIMEOUT 15)

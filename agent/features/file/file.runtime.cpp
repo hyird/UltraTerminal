@@ -34,11 +34,11 @@ struct OpenUploadResult {
 
 asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig config, wire::FileTransferStart request, ruvia::stop_token cancelToken) {
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumFileTransferFrameBytes, wire::NativeConnect::FILE_TRANSFER);
-    auto cancelRegistration = cancelToken.register_callback([transport, worker = loop.worker()] {
-        if (worker.is_current()) {
+    auto cancelRegistration = cancelToken.register_callback([transport, loop] {
+        if (loop.worker().is_current()) {
             transport->cancel();
         } else {
-            (void)worker.post([transport] { transport->cancel(); });
+            (void)loop.defer_cleanup([transport] { transport->cancel(); });
         }
     });
     if (cancelToken.stop_requested()) {

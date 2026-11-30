@@ -121,6 +121,11 @@ ruvia::task<void> pruneExpiredHistory(ruvia::db_executor db) {
         co_await db.execute("DELETE FROM session_channels WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
         co_await db.execute("DELETE FROM connection_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
         co_await db.execute("DELETE FROM identity_telegram_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+        co_await db.execute("DELETE FROM enrollment_codes WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+        co_await db.execute("DELETE FROM login_sessions WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+        co_await db.execute("DELETE FROM telegram_bindings WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 1 DAY LIMIT 1000");
+        co_await db.execute("DELETE FROM api_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) OR (expires_at IS NOT NULL AND expires_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) LIMIT 1000");
+        co_await db.execute("DELETE FROM restart_operations WHERE status<>'PENDING' AND updated_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY LIMIT 1000");
         co_await db.execute("DELETE FROM remote_sessions WHERE state='closed' AND ended_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY LIMIT 1000");
         co_await db.execute("DELETE FROM audit_events WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL 90 DAY LIMIT 1000");
     } catch (...) {

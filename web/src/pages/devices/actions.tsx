@@ -1,3 +1,4 @@
+import { copyText } from "../../lib/clipboard";
 import { LoadingSkeleton } from "../../components/loading";
 import { useEffect, useState } from "react";
 import { Button, TextArea, toast } from "@heroui/react";
@@ -277,10 +278,10 @@ export function DeviceActionDialog({
                 <Button
                   variant="outline"
                   onPress={() =>
-                    void navigator.clipboard
-                      .writeText(command)
-                      .then(() => toast.success("安装命令已复制"))
-                      .catch(() => setError("复制失败，请手动选择命令"))
+                    void copyText(command).then((ok) => {
+                      if (ok) toast.success("安装命令已复制");
+                      else setError("复制失败，请手动选择命令");
+                    })
                   }
                 >
                   复制命令

@@ -8,18 +8,30 @@ import {
 import { DesktopInput } from "./input.session";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
-import { DesktopVideoContract, desktopDuration } from "./desktop.protocol";
-import { DesktopAudioPlayer, type DesktopAudioState } from "./audio.session";
+import {
+  DesktopVideoContract,
+  desktopDuration,
+  validateAudioConfig,
+  validateAudioFrame,
+  validateDesktopProbe,
+  validateVideoConfig,
+  wireInteger,
+} from "./desktop.protocol";
+import {
+  DesktopAudioPlayer,
+  type DesktopAudioConfiguration,
+  type DesktopAudioState,
+} from "./audio.session";
 import { DesktopVideoDecoder } from "./video_decoder.session";
 import { DesktopViewport } from "./viewport.session";
 import {
   DesktopVideoDecodeTimeoutError,
-  DesktopVideoMessageReservation,
+  type DesktopVideoMessageReservation,
   DesktopVideoReceiveChannel,
   maximumPendingVideoFrames,
   maximumVideoQueueMessages,
   videoDecodeSlotTimeoutMilliseconds,
-} from "./video-queue.session";
+} from "./video_queue.session";
 
 const wire = ultraterimal.wire;
 type Message = ultraterimal.wire.Envelope;
@@ -33,12 +45,6 @@ interface Channel {
   sent: number;
   receive: DesktopVideoReceiveChannel;
 }
-function integer(raw: number | { toString(): string }, minimum = 0): number {
-  const value = typeof raw === "number" ? raw : Number(raw.toString());
-  if (!Number.isSafeInteger(value) || value < minimum)
-    throw new Error("桌面消息计数无效");
-  return value;
-}
 
 export class DesktopSession {
   private channels: Channel[] = [];
@@ -47,7 +53,6 @@ export class DesktopSession {
   private input: DesktopInput | null = null;
   private readonly videoDecoder = new DesktopVideoDecoder();
   private generation = 0;
-  private frame = 0;
   private displayedContentFrame = 0;
   private readonly continuousReadiness = new Set<number>();
   private videoChannel: DesktopVideoReceiveChannel | null = null;
@@ -83,6 +88,7 @@ export class DesktopSession {
   private serverDesktopAudio = false;
   private agentDesktopAudio = false;
   private lastSentAudioEnabled: boolean | null = null;
+  private pendingAudioConfig: DesktopAudioConfiguration | null = null;
 
   constructor(
     private ticket: DesktopTicket,
@@ -99,7 +105,12 @@ export class DesktopSession {
     audioState: (state: DesktopAudioState) => void = () => {},
   ) {
     this.audioMuted = initialMuted;
-    this.audio = new DesktopAudioPlayer(initialMuted, audioState);
+    this.audio = new DesktopAudioPlayer(initialMuted, (state) => {
+      if (state === "unsupported" || state === "unavailable") {
+        this.disableRemoteAudio();
+      }
+      audioState(state);
+    });
     const context = canvas.getContext("2d", {
       alpha: false,
       // Keep whole-frame presentation in the compositor's normal paint cycle.
@@ -192,19 +203,24 @@ export class DesktopSession {
               () => {
                 if (
                   channel.purpose !== 3 ||
-                  channel.receive.decodeWaiterCount === 0
+                  (channel.receive.decodeWaiterCount === 0 &&
+                    !this.videoDecoder.isProbing)
                 )
                   return;
                 try {
                   const candidate = wire.Envelope.decode(new Uint8Array(data));
                   if (candidate.body !== "videoConfig") return;
-                  const candidateGeneration = integer(candidate.generation, 1);
+                  const candidateGeneration = wireInteger(
+                    candidate.generation,
+                    1,
+                  );
                   if (candidateGeneration <= this.generation) return;
                   probedConfiguration = candidate;
                   channel.receive.announceVideoGeneration(
                     candidateGeneration,
                     this.generation,
                   );
+                  this.videoDecoder.cancelPendingProbe();
                 } catch {
                   // The serialized receive path reports malformed messages.
                 }
@@ -239,7 +255,7 @@ export class DesktopSession {
               protocolVersion: 1,
               sessionId: this.ticket.id,
               channelId: channel.id,
-              sequence: integer(++channel.sent, 1),
+              sequence: wireInteger(++channel.sent, 1),
             }).finish(),
           ),
         (reason) => this.fail(`桌面发送拥塞或连接已断开（${reason}）`, true),
@@ -307,18 +323,31 @@ export class DesktopSession {
     if (this.stopped) return;
     void this.audio.unlock();
   }
+  private disableRemoteAudio(): void {
+    if (this.stopped || this.lastSentAudioEnabled !== true) return;
+    const channel = this.readyControlChannel();
+    if (!channel) return;
+    this.lastSentAudioEnabled = false;
+    this.send(channel, { audioControl: { enabled: false } });
+  }
   private syncAudioControl(): void {
     if (this.stopped || !this.serverDesktopAudio || !this.agentDesktopAudio)
       return;
     this.audio.setSupported();
-    if (!this.audio.isSupported) return;
+    if (!this.audio.isSupported) {
+      this.disableRemoteAudio();
+      return;
+    }
+    if (this.pendingAudioConfig) {
+      const cached = this.pendingAudioConfig;
+      this.pendingAudioConfig = null;
+      void this.audio.configure(cached);
+    }
     const active = !this.audioMuted && this.visible && !document.hidden;
     if (!this.audioMuted) {
       this.audio.setMuted(!active);
     }
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
+    const channel = this.readyControlChannel();
     if (!channel) return;
     if (this.lastSentAudioEnabled === active) return;
     this.lastSentAudioEnabled = active;
@@ -402,329 +431,353 @@ export class DesktopSession {
     reservation: DesktopVideoMessageReservation,
     receivedAt: number,
   ): Promise<void> {
-    const sequence = integer(message.sequence);
-    const generationId = integer(message.generation);
-    const frameId = integer(message.frameId);
-    const baseFrameId = integer(message.baseFrameId);
+    const sequence = wireInteger(message.sequence);
+    const generationId = wireInteger(message.generation);
+    const frameId = wireInteger(message.frameId);
+    const baseFrameId = wireInteger(message.baseFrameId);
     if (
       message.protocolVersion !== 1 ||
       message.sessionId !== this.ticket.id ||
       message.channelId !== channel.id ||
-      integer(sequence, 1) <= channel.received
+      wireInteger(sequence, 1) <= channel.received
     )
       throw new Error("Desktop binding mismatch");
     channel.received = sequence;
     if (!channel.ready) {
+      this.handleChannelReady(
+        channel,
+        message,
+        sequence,
+        generationId,
+        frameId,
+        baseFrameId,
+      );
+      return;
+    }
+    if (channel.purpose === 2) {
+      this.handleControlMessage(
+        channel,
+        message,
+        generationId,
+        frameId,
+        baseFrameId,
+      );
+      return;
+    }
+    if (message.body === "videoConfig" && message.videoConfig) {
+      await this.handleVideoConfig(
+        channel,
+        message.videoConfig,
+        generationId,
+        frameId,
+        baseFrameId,
+      );
+      return;
+    }
+    await this.handleVideoFrame(
+      channel,
+      message,
+      reservation,
+      receivedAt,
+      generationId,
+      frameId,
+      baseFrameId,
+    );
+  }
+  private handleChannelReady(
+    channel: Channel,
+    message: Message,
+    sequence: number,
+    generationId: number,
+    frameId: number,
+    baseFrameId: number,
+  ): void {
+    if (
+      sequence !== 1 ||
+      message.body !== "channelReady" ||
+      message.channelReady?.purpose !== channel.purpose ||
+      generationId ||
+      frameId ||
+      baseFrameId
+    )
+      throw new Error("Desktop not ready");
+    channel.ready = true;
+    this.optimization.ready(
+      channel.purpose,
+      message.channelReady.desktopOptimizationContract ?? 0,
+    );
+    if (message.channelReady.continuousFrames)
+      this.continuousReadiness.add(channel.purpose);
+    else this.continuousReadiness.delete(channel.purpose);
+    this.reportCapabilities();
+    if (this.channels.every((entry) => entry.ready) && !this.generation)
+      this.status("通道已配对，等待远端采集与视频首帧…");
+    if (channel.purpose === 2) {
+      this.serverDesktopAudio = !!message.channelReady.desktopAudio;
+      this.syncAudioControl();
+      // The video socket may display a frame before this input socket pairs.
+      // Never advertise writable input while its ordered channel is absent.
+      this.reportDisplay();
+      if (this.stopped) return;
+      this.completeStartup();
+      if (this.generation) {
+        this.flushQueuedResize();
+      }
+      if (this.displayedFrame) {
+        this.bindInput();
+        if (this.input || !this.ticket.writeControl)
+          this.status(
+            `${this.source.width} × ${this.source.height} · ${this.ticket.writeControl ? "可控制" : "只读连接"}`,
+          );
+      }
+    }
+  }
+  private handleControlMessage(
+    channel: Channel,
+    message: Message,
+    generationId: number,
+    frameId: number,
+    baseFrameId: number,
+  ): void {
+    if (message.body === "desktopProbe" && message.desktopProbe) {
+      const probe = validateDesktopProbe(
+        message.desktopProbe,
+        generationId,
+        frameId,
+        baseFrameId,
+        this.lastProbeNonce,
+        this.lastAcceptedResponseNonce,
+      );
+      this.lastProbeNonce = probe.nonce;
+      this.lastAcceptedResponseNonce = probe.acceptedResponseNonce;
+      // Older workers may ask us to release held state. Slow probes never disable input.
+      if (probe.resetInput) this.input?.release();
+      if (this.stopped) return;
+      this.armLivenessDeadline();
+      this.send(channel, { desktopProbe: { nonce: probe.nonce } });
+      return;
+    }
+    if (message.body === "desktopResizeResult" && message.desktopResizeResult) {
+      const result = message.desktopResizeResult;
+      const requestId = wireInteger(result.requestId, 1);
       if (
-        sequence !== 1 ||
-        message.body !== "channelReady" ||
-        message.channelReady?.purpose !== channel.purpose ||
         generationId ||
         frameId ||
-        baseFrameId
+        baseFrameId ||
+        !this.viewport.handleResizeResult(
+          requestId,
+          !!result.applied,
+          () => this.canSendResize(),
+          (nextId, w, h) => this.sendResize(nextId, w, h),
+        )
       )
-        throw new Error("Desktop not ready");
-      channel.ready = true;
-      this.optimization.ready(
-        channel.purpose,
-        message.channelReady?.desktopOptimizationContract ?? 0,
+        throw new Error("Invalid resize result");
+      return;
+    }
+    if (
+      message.body === "desktopSecureAttentionResult" &&
+      message.desktopSecureAttentionResult
+    ) {
+      if (generationId || frameId || baseFrameId)
+        throw new Error("Invalid secure attention result");
+      const error = message.desktopSecureAttentionResult.win32Error ?? 0;
+      this.status(
+        error === 0
+          ? "Ctrl+Alt+Del 已发送"
+          : error === 1260
+            ? "Windows 策略禁止发送 Ctrl+Alt+Del"
+            : error === 1237
+              ? "操作过于频繁，请稍后再试"
+              : `Ctrl+Alt+Del 发送失败（${error}）`,
       );
-      if (message.channelReady.continuousFrames)
-        this.continuousReadiness.add(channel.purpose);
-      else this.continuousReadiness.delete(channel.purpose);
-      this.reportCapabilities();
-      if (this.channels.every((entry) => entry.ready) && !this.generation)
-        this.status("通道已配对，等待远端采集与视频首帧…");
-      if (channel.purpose === 2) {
-        this.serverDesktopAudio = !!message.channelReady.desktopAudio;
-        this.syncAudioControl();
-        // The video socket may display a frame before this input socket pairs.
-        // Never advertise writable input while its ordered channel is absent.
-        this.reportDisplay();
-        if (this.stopped) return;
-        this.completeStartup();
-        if (this.generation) {
-          this.flushQueuedResize();
-        }
-        if (this.displayedFrame) {
-          this.bindInput();
-          if (this.input || !this.ticket.writeControl)
-            this.status(
-              `${this.source.width} × ${this.source.height} · ${this.ticket.writeControl ? "可控制" : "只读连接"}`,
-            );
-        }
+      return;
+    }
+    if (message.body === "audioConfig" && message.audioConfig) {
+      const audioConfig = validateAudioConfig(
+        message.audioConfig,
+        generationId,
+        frameId,
+        baseFrameId,
+      );
+      if (this.audio.isSupported) {
+        this.pendingAudioConfig = null;
+        void this.audio.configure(audioConfig);
+      } else if (!this.serverDesktopAudio || !this.agentDesktopAudio) {
+        this.pendingAudioConfig = audioConfig;
       }
       return;
     }
+    if (message.body === "audioFrame" && message.audioFrame) {
+      const audioFrame = validateAudioFrame(
+        message.audioFrame,
+        generationId,
+        frameId,
+        baseFrameId,
+      );
+      this.audio.decodeFrame(audioFrame.data, audioFrame.timestampMicroseconds);
+      return;
+    }
+    if (message.body !== "cursorUpdate" || !message.cursorUpdate)
+      throw new Error("Invalid cursor channel");
+    this.cursorController.applyUpdate(
+      message.cursorUpdate,
+      this.stopped,
+      wireInteger,
+    );
+  }
+  private async handleVideoConfig(
+    channel: Channel,
+    rawVideoConfig: ultraterimal.wire.IVideoConfig,
+    generationId: number,
+    frameId: number,
+    baseFrameId: number,
+  ): Promise<void> {
+    const video = validateVideoConfig(
+      rawVideoConfig,
+      generationId,
+      this.generation,
+      frameId,
+      baseFrameId,
+    );
+    this.capabilitiesAccepted = video.desktopOptimizationContract === 2;
+    this.agentDesktopAudio = (video.sessionFeatures & 2) !== 0;
+    const customResolution = (video.sessionFeatures & 4) !== 0;
+    this.syncAudioControl();
+    this.displayModes(video.displayModes, customResolution);
+    // A new configuration confirms that the Agent retired the old input
+    // adapter (and released its held state). Drop only unsent old-generation
+    // input; already submitted bytes are filtered by the Agent's binding.
+    const discardRetiredInput = () => {
+      for (const writer of this.writers.values()) {
+        writer.discardObsolete(
+          (body) =>
+            !!body.inputEvent &&
+            wireInteger(body.generation ?? 0) < generationId,
+        );
+      }
+    };
+    discardRetiredInput();
+    this.optimizationV2 = this.optimization.configure(
+      video.desktopOptimizationContract,
+    );
+    this.videoGenerations.set(generationId, {
+      frame: 0,
+      content: 0,
+      continuous:
+        this.optimizationV2 &&
+        video.continuousFrames &&
+        this.continuousReadiness.size === 2,
+      timestamp: -1,
+    });
+    if (this.videoGenerations.size > maximumVideoQueueMessages + 1) {
+      const oldest = this.videoGenerations.keys().next().value;
+      if (oldest !== undefined) this.videoGenerations.delete(oldest);
+    }
+    this.browserTiming = undefined;
+    this.reportCapabilities();
+    channel.receive.beginVideoGeneration(generationId);
+    this.videoDecoder.reset();
+    this.input?.dispose();
+    if (this.stopped) return;
+    // dispose() may enqueue a release tagged with that same retired binding.
+    discardRetiredInput();
+    this.input = null;
+    this.metrics.resetGeneration();
+    this.generation = generationId;
+    this.flushQueuedResize();
+    this.displayedFrame = this.observedFrame = 0;
+    this.displayedContentFrame = 0;
+    this.viewport.applySourceDimensions(
+      video.width,
+      video.height,
+      this.hasDisplayedFrame,
+    );
+    this.status("已收到视频配置，等待检查解码支持…");
+    const probeResult = await this.videoDecoder.configureForGeneration({
+      generation: generationId,
+      codec: video.codec,
+      width: video.width,
+      height: video.height,
+      isCurrent: () =>
+        !this.stopped &&
+        generationId === this.generation &&
+        !channel.receive.isRetiredGeneration(generationId, this.generation),
+      onError: (generation) => {
+        if (generation === this.generation) this.failDecode();
+      },
+      onOutput: (frame, generation) =>
+        this.handleDecodedFrame(frame, generation),
+    });
+    if (
+      probeResult === "aborted" ||
+      this.stopped ||
+      generationId !== this.generation ||
+      channel.receive.isRetiredGeneration(generationId, this.generation)
+    )
+      return;
+    if (probeResult === "timeout") {
+      channel.receive.completeVideoGeneration(generationId);
+      this.failDecode(true);
+      return;
+    }
+    if (probeResult === "unsupported") {
+      channel.receive.completeVideoGeneration(generationId);
+      this.failDecode();
+      return;
+    }
+    this.status("已收到视频配置，等待解码首帧…");
+    channel.receive.completeVideoGeneration(generationId);
+  }
+  private async handleVideoFrame(
+    channel: Channel,
+    message: Message,
+    reservation: DesktopVideoMessageReservation,
+    receivedAt: number,
+    generationId: number,
+    frameId: number,
+    baseFrameId: number,
+  ): Promise<void> {
     const retired =
       generationId < this.generation ||
       channel.receive.isRetiredGeneration(generationId, this.generation);
     const videoGeneration = this.videoGenerations.get(generationId);
-    if (channel.purpose === 2) {
-      if (message.body === "desktopProbe" && message.desktopProbe) {
-        const probe = wire.DesktopProbe.create(message.desktopProbe);
-        const nonce = integer(probe.nonce, 1);
-        const acceptedResponseNonce = integer(probe.acceptedResponseNonce);
-        if (
-          nonce > 0xffffffff ||
-          nonce <= this.lastProbeNonce ||
-          acceptedResponseNonce >= nonce ||
-          acceptedResponseNonce < this.lastAcceptedResponseNonce ||
-          generationId ||
-          frameId ||
-          baseFrameId
-        )
-          throw new Error("Invalid desktop liveness probe");
-        this.lastProbeNonce = nonce;
-        this.lastAcceptedResponseNonce = acceptedResponseNonce;
-        // Older workers may ask us to release held state. Slow probes never disable input.
-        if (probe.resetInput) this.input?.release();
-        if (this.stopped) return;
-        this.armLivenessDeadline();
-        this.send(channel, { desktopProbe: { nonce } });
-        return;
-      }
-      if (
-        message.body === "desktopResizeResult" &&
-        message.desktopResizeResult
-      ) {
-        const result = wire.DesktopResizeResult.create(
-          message.desktopResizeResult,
-        );
-        const requestId = integer(result.requestId, 1);
-        if (
-          generationId ||
-          frameId ||
-          baseFrameId ||
-          !this.viewport.handleResizeResult(
-            requestId,
-            !!result.applied,
-            () => this.canSendResize(),
-            (nextId, w, h) => this.sendResize(nextId, w, h),
-          )
-        )
-          throw new Error("Invalid resize result");
-        return;
-      }
-      if (
-        message.body === "desktopSecureAttentionResult" &&
-        message.desktopSecureAttentionResult
-      ) {
-        if (generationId || frameId || baseFrameId)
-          throw new Error("Invalid secure attention result");
-        const error = message.desktopSecureAttentionResult.win32Error ?? 0;
-        this.status(
-          error === 0
-            ? "Ctrl+Alt+Del 已发送"
-            : error === 1260
-              ? "Windows 策略禁止发送 Ctrl+Alt+Del"
-              : error === 1237
-                ? "操作过于频繁，请稍后再试"
-                : `Ctrl+Alt+Del 发送失败（${error}）`,
-        );
-        return;
-      }
-      if (message.body === "audioConfig" && message.audioConfig) {
-        if (generationId || frameId || baseFrameId)
-          throw new Error("Invalid audio config");
-        const audioConfig = wire.AudioConfig.create(message.audioConfig);
-        if (
-          audioConfig.available &&
-          (audioConfig.codec !== "opus" ||
-            audioConfig.sampleRate !== 48000 ||
-            audioConfig.channels < 1 ||
-            audioConfig.channels > 2)
-        )
-          throw new Error("Unsupported audio config");
-        void this.audio.configure({
-          available: audioConfig.available,
-          codec: audioConfig.codec,
-          sampleRate: audioConfig.sampleRate,
-          channels: audioConfig.channels,
-        });
-        return;
-      }
-      if (message.body === "audioFrame" && message.audioFrame) {
-        if (generationId || frameId || baseFrameId)
-          throw new Error("Invalid audio frame");
-        const audioFrame = wire.AudioFrame.create(message.audioFrame);
-        if (!audioFrame.data.length) throw new Error("Empty audio frame");
-        this.audio.decodeFrame(
-          new Uint8Array(audioFrame.data),
-          integer(audioFrame.timestampMicroseconds),
-        );
-        return;
-      }
-      if (message.body !== "cursorUpdate" || !message.cursorUpdate)
-        throw new Error("Invalid cursor channel");
-      const cursor = wire.CursorUpdate.create(message.cursorUpdate);
-      this.cursorController.applyUpdate(cursor, this.stopped, integer);
-      return;
-    }
-    if (message.body === "videoConfig" && message.videoConfig) {
-      const video = wire.VideoConfig.create(message.videoConfig);
-      this.capabilitiesAccepted = video.desktopOptimizationContract === 2;
-      const sessionFeatures = integer(video.sessionCapabilities?.features ?? 0);
-      this.agentDesktopAudio = (sessionFeatures & 2) !== 0;
-      const customResolution = (sessionFeatures & 4) !== 0;
-      this.syncAudioControl();
-      const modes = video.displayModes.map((mode) =>
-        wire.DisplayMode.create(mode),
-      );
-      if (
-        modes.length > 128 ||
-        modes.some(
-          (mode) =>
-            !Number.isInteger(mode.width) ||
-            !Number.isInteger(mode.height) ||
-            mode.width < 16 ||
-            mode.height < 16 ||
-            mode.width > 4096 ||
-            mode.height > 2160 ||
-            mode.width % 2 ||
-            mode.height % 2,
-        )
-      )
-        throw new Error("Invalid display modes");
-      this.displayModes(
-        modes.map((mode) => ({
-          width: mode.width,
-          height: mode.height,
-        })),
-        customResolution,
-      );
-      if (
-        integer(generationId, 1) <= this.generation ||
-        frameId ||
-        baseFrameId ||
-        integer(video.width, 1) > 16384 ||
-        integer(video.height, 1) > 16384 ||
-        video.width * video.height > 33554432 ||
-        !/^avc1\.[0-9a-f]{6}$/i.test(video.codec)
-      )
-        throw new Error("Invalid video configuration");
-      // A new configuration confirms that the Agent retired the old input
-      // adapter (and released its held state). Drop only unsent old-generation
-      // input; already submitted bytes are filtered by the Agent's binding.
-      const discardRetiredInput = () => {
-        for (const writer of this.writers.values()) {
-          writer.discardObsolete(
-            (body) =>
-              !!body.inputEvent && integer(body.generation ?? 0) < generationId,
-          );
-        }
-      };
-      discardRetiredInput();
-      this.optimizationV2 = this.optimization.configure(
-        video.desktopOptimizationContract,
-      );
-      this.videoGenerations.set(generationId, {
-        frame: 0,
-        content: 0,
-        continuous:
-          this.optimizationV2 &&
-          video.continuousFrames &&
-          this.continuousReadiness.size === 2,
-        timestamp: -1,
-      });
-      if (this.videoGenerations.size > maximumVideoQueueMessages + 1) {
-        const oldest = this.videoGenerations.keys().next().value;
-        if (oldest !== undefined) this.videoGenerations.delete(oldest);
-      }
-      this.browserTiming = undefined;
-      this.reportCapabilities();
-      channel.receive.beginVideoGeneration(generationId);
-      this.videoDecoder.reset();
-      this.input?.dispose();
-      if (this.stopped) return;
-      // dispose() may enqueue a release tagged with that same retired binding.
-      discardRetiredInput();
-      this.input = null;
-      this.metrics.resetGeneration();
-      this.generation = generationId;
-      this.flushQueuedResize();
-      this.displayedFrame = this.observedFrame = 0;
-      this.frame = 0;
-      this.displayedContentFrame = 0;
-      this.viewport.applySourceDimensions(
-        video.width,
-        video.height,
-        this.hasDisplayedFrame,
-      );
-      this.status("已收到视频配置，等待检查解码支持…");
-      const probeResult = await this.videoDecoder.configureForGeneration({
-        generation: generationId,
-        codec: video.codec,
-        width: video.width,
-        height: video.height,
-        isCurrent: () =>
-          !this.stopped &&
-          generationId === this.generation &&
-          !channel.receive.isRetiredGeneration(generationId, this.generation),
-        onError: (generation) => {
-          if (generation === this.generation) this.failDecode();
-        },
-        onOutput: (frame, generation) =>
-          this.handleDecodedFrame(frame, generation),
-      });
-      if (
-        probeResult === "aborted" ||
-        this.stopped ||
-        generationId !== this.generation ||
-        channel.receive.isRetiredGeneration(generationId, this.generation)
-      )
-        return;
-      if (probeResult === "timeout") {
-        channel.receive.completeVideoGeneration(generationId);
-        this.failDecode(true);
-        return;
-      }
-      if (probeResult === "unsupported") {
-        channel.receive.completeVideoGeneration(generationId);
-        this.failDecode();
-        return;
-      }
-      this.status("已收到视频配置，等待解码首帧…");
-      channel.receive.completeVideoGeneration(generationId);
-      return;
-    }
-    const image = message.videoFrame
-      ? wire.VideoFrame.create(message.videoFrame)
-      : null;
+    const image = message.videoFrame;
+    const data = image?.data;
+    const timestamp = image ? wireInteger(image.timestampMicroseconds) : -1;
+    const repeated = !!image?.repeated;
+    const keyFrame = !!image?.keyFrame;
     if (
       message.body !== "videoFrame" ||
       !image ||
+      !data ||
+      !data.length ||
       !videoGeneration ||
       (generationId !== this.generation &&
         !channel.receive.isRetiredGeneration(generationId, this.generation)) ||
       (!retired && !this.videoDecoder.hasDecoder) ||
-      integer(frameId, 1) <= videoGeneration.frame ||
-      (image.repeated
+      wireInteger(frameId, 1) <= videoGeneration.frame ||
+      (repeated
         ? !videoGeneration.continuous ||
           !videoGeneration.content ||
           baseFrameId !== videoGeneration.content
         : !!baseFrameId) ||
-      (!videoGeneration.frame && !image.keyFrame) ||
-      integer(image.timestampMicroseconds) <= videoGeneration.timestamp ||
-      !image.data.length
+      (!videoGeneration.frame && !keyFrame) ||
+      timestamp <= videoGeneration.timestamp
     )
       throw new Error("Invalid video frame");
     // Remember validated wire baselines even if slot admission is interrupted.
     videoGeneration.frame = frameId;
-    if (!image.repeated) videoGeneration.content = frameId;
-    videoGeneration.timestamp = integer(image.timestampMicroseconds);
+    if (!repeated) videoGeneration.content = frameId;
+    videoGeneration.timestamp = timestamp;
     if (retired) return;
     if (!this.videoDecoder.hasDecoder)
       throw new Error("Desktop decoder unavailable");
-    const timestamp = integer(image.timestampMicroseconds);
     const generation = this.generation;
-    this.metrics.recordVideoBytes(image.data.length, () =>
-      this.publishBitrate(),
-    );
+    this.metrics.recordVideoBytes(data.length, () => this.publishBitrate());
     const submitted = await channel.receive.submitFrame(
       reservation,
       timestamp,
-      image.data.length,
+      data.length,
       videoDecodeSlotTimeoutMilliseconds,
       () =>
         !this.stopped &&
@@ -732,16 +785,15 @@ export class DesktopSession {
         this.videoDecoder.canAccept(generation) &&
         !channel.receive.isReconfiguring,
       (lease) => {
-        this.frame = frameId;
         this.videoDecoder.decodeFrame({
           generation,
           timestamp,
-          keyFrame: image.keyFrame,
-          data: image.data,
+          keyFrame,
+          data,
           makeEntry: (started, decodeStarted) => ({
             id: frameId,
             content: videoGeneration.content,
-            repeated: image.repeated,
+            repeated,
             started,
             decodeStarted,
             receiveQueueMicroseconds: desktopDuration(
@@ -972,6 +1024,7 @@ export class DesktopSession {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.pendingAudioConfig = null;
     this.audio.stop();
     this.videoGenerations.clear();
 

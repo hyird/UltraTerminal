@@ -10,10 +10,7 @@ import {
 import { closeDesktop, restartPermission } from "../devices/device.service";
 import { DesktopFilesPanel } from "../desktop/files.panel";
 import { TerminalSession } from "../../sessions/terminal/terminal.session";
-import {
-  copyTerminalText,
-  readTerminalText,
-} from "../../sessions/terminal/terminal_clipboard.service";
+import { copyText, readClipboardText } from "../../lib/clipboard";
 import { resolveTerminalKeyAction } from "../../sessions/terminal/terminal_input.protocol";
 import type { TerminalStatus } from "../../sessions/terminal/terminal.types";
 import { useDesktops, type SessionEntry } from "../../store/desktops";
@@ -44,6 +41,10 @@ export function TerminalPanel({
   const [statusKind, setStatusKind] = useState<TerminalStatus>("connecting");
   const [statusText, setStatusText] = useState("正在建立加密终端…");
   const [fontSize, setFontSize] = useState(14);
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
+  const skipInitialFontFitRef = useRef(true);
+  const keyboardLockedRef = useRef(false);
   const [canRestart, setCanRestart] = useState(false);
 
   const ended = statusKind === "exited" || statusKind === "disconnected";
@@ -59,8 +60,14 @@ export function TerminalPanel({
         navigator as Navigator & { keyboard?: NavigatorKeyboardLock }
       ).keyboard;
       if (active) {
-        void keyboard?.lock?.(["KeyW", "KeyT", "KeyN"]).catch(() => {});
-      } else {
+        if (!keyboardLockedRef.current && keyboard?.lock) {
+          keyboardLockedRef.current = true;
+          void keyboard.lock(["KeyW", "KeyT", "KeyN"]).catch(() => {
+            keyboardLockedRef.current = false;
+          });
+        }
+      } else if (keyboardLockedRef.current) {
+        keyboardLockedRef.current = false;
         keyboard?.unlock?.();
       }
     };
@@ -68,10 +75,13 @@ export function TerminalPanel({
     syncFullscreen();
     return () => {
       document.removeEventListener("fullscreenchange", syncFullscreen);
-      const keyboard = (
-        navigator as Navigator & { keyboard?: NavigatorKeyboardLock }
-      ).keyboard;
-      keyboard?.unlock?.();
+      if (keyboardLockedRef.current) {
+        keyboardLockedRef.current = false;
+        const keyboard = (
+          navigator as Navigator & { keyboard?: NavigatorKeyboardLock }
+        ).keyboard;
+        keyboard?.unlock?.();
+      }
     };
   }, []);
 
@@ -83,7 +93,7 @@ export function TerminalPanel({
 
     const terminal = new Terminal({
       cursorBlink: true,
-      fontSize: 14,
+      fontSize: fontSizeRef.current,
       macOptionIsMeta: true,
       macOptionClickForcesSelection: true,
       fontFamily:
@@ -146,7 +156,7 @@ export function TerminalPanel({
       if (action === "copy") {
         event.preventDefault();
         const selected = terminal.getSelection();
-        void copyTerminalText(selected).then((ok) => {
+        void copyText(selected).then((ok) => {
           if (!ok && live) toast.danger("浏览器未授予剪贴板写入权限");
         });
         terminal.clearSelection();
@@ -154,7 +164,7 @@ export function TerminalPanel({
       }
       if (action === "paste-clipboard") {
         event.preventDefault();
-        void readTerminalText().then((text) => {
+        void readClipboardText().then((text) => {
           if (!live) return;
           if (text === null) {
             toast.info("请使用 Shift+Insert 或浏览器原生粘贴");
@@ -217,6 +227,10 @@ export function TerminalPanel({
   }, [entry.ticket, entry.device.id]);
 
   useEffect(() => {
+    if (skipInitialFontFitRef.current) {
+      skipInitialFontFitRef.current = false;
+      return;
+    }
     const terminal = terminalRef.current;
     const fit = fitRef.current;
     if (!terminal || !fit) return;

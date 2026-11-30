@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <system_error>
 #include <unistd.h>
 
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -18,20 +20,21 @@ namespace {
 constexpr std::uint64_t kMaximumLifetimeSeconds = 300;
 std::mutex gRestartMutex;
 
-bool validOperationId(std::string_view value) noexcept {
-    if (value.size() != 64) {
-        return false;
-    }
-    for (const char digit : value) {
-        if (!((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'))) {
-            return false;
-        }
-    }
-    return true;
+bool validDeviceId(std::string_view value) noexcept {
+    return value.size() == 66 && value.starts_with("d-") && protocol::validHexToken64(value.substr(2));
 }
 
-bool validDeviceId(std::string_view value) noexcept {
-    return value.size() == 66 && value.starts_with("d-") && validOperationId(value.substr(2));
+void ensureOwnedDirectory(const char* path) {
+    if (::mkdir(path, 0700) != 0 && errno != EEXIST) {
+        throw std::system_error(errno, std::system_category(), "Create restart state directory");
+    }
+    struct stat st{};
+    if (::lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+        throw std::system_error(EPERM, std::system_category(), "Untrusted restart state directory");
+    }
+    if (::chmod(path, 0700) != 0) {
+        throw std::system_error(errno, std::system_category(), "Secure restart state directory");
+    }
 }
 
 wire::WindowsRestartResult resultFor(const wire::WindowsRestartRequest& request, wire::WindowsRestartResult::Status status, std::uint32_t error = 0) {
@@ -51,37 +54,67 @@ class LinuxSystemRestartPlatform final : public SystemRestartPlatform {
     bool isEligible() noexcept override { return ::geteuid() == 0; }
 
     bool persistOperation(std::string_view operationId) override {
-        if (!validOperationId(operationId)) {
+        if (!protocol::validHexToken64(operationId)) {
             throw std::system_error(EINVAL, std::system_category(), "Invalid restart operation");
         }
         std::scoped_lock lock(gRestartMutex);
-        const std::filesystem::path dir("/var/lib/ultraterimal/restarts");
-        std::filesystem::create_directories(dir);
-        ::chmod("/var/lib/ultraterimal", 0700);
-        ::chmod(dir.c_str(), 0700);
-        const auto target = dir / std::string(operationId);
-        const int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) {
+        ensureOwnedDirectory("/var/lib/ultraterimal");
+        ensureOwnedDirectory("/var/lib/ultraterimal/restarts");
+        UniqueFd dirFd(::open("/var/lib/ultraterimal/restarts", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!dirFd) {
+            throw std::system_error(errno, std::system_category(), "Open restart state directory");
+        }
+        const std::string opName(operationId);
+        UniqueFd fd(::openat(dirFd.get(), opName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!fd) {
             if (errno == EEXIST) {
                 return false;
             }
             throw std::system_error(errno, std::system_category(), "Persist restart operation");
         }
         constexpr char marker[] = "UTRR1";
-        (void)::write(fd, marker, sizeof(marker));
-        (void)::fsync(fd);
-        ::close(fd);
+        std::size_t written = 0;
+        while (written < sizeof(marker)) {
+            const ssize_t n = ::write(fd.get(), marker + written, sizeof(marker) - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int err = errno;
+                fd.reset();
+                (void)::unlinkat(dirFd.get(), opName.c_str(), 0);
+                throw std::system_error(err, std::system_category(), "Write restart marker");
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        while (::fsync(fd.get()) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int err = errno;
+            fd.reset();
+            (void)::unlinkat(dirFd.get(), opName.c_str(), 0);
+            throw std::system_error(err, std::system_category(), "Sync restart marker");
+        }
+        fd.reset();
+        while (::fsync(dirFd.get()) != 0 && errno == EINTR) {
+        }
         return true;
     }
 
     std::uint32_t initiatePlannedRestart() noexcept override {
-        const char* systemctl = ::access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
-        char* const argv[] = {const_cast<char*>(systemctl), const_cast<char*>("reboot"), const_cast<char*>("--no-block"), const_cast<char*>("--no-wall"), nullptr};
+        const char* systemctl = findSystemctlPath();
         const pid_t pid = ::fork();
         if (pid < 0) {
             return static_cast<std::uint32_t>(errno);
         }
         if (pid == 0) {
+            sigset_t empty{};
+            sigemptyset(&empty);
+            (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
+            for (const int sig : {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE, SIGCHLD}) {
+                (void)::signal(sig, SIG_DFL);
+            }
             ::setsid();
             const pid_t grandchild = ::fork();
             if (grandchild < 0) {
@@ -99,9 +132,13 @@ class LinuxSystemRestartPlatform final : public SystemRestartPlatform {
                     ::close(nullFd);
                 }
             }
+            closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
             // Brief pause lets the gateway receive the ACCEPTED acknowledgment before systemd shuts down.
-            ::usleep(300000);
-            ::execv(systemctl, argv);
+            sleepMilliseconds(300);
+            if (systemctl) {
+                char* const argv[] = {const_cast<char*>(systemctl), const_cast<char*>("reboot"), const_cast<char*>("--no-block"), const_cast<char*>("--no-wall"), nullptr};
+                ::execv(systemctl, argv);
+            }
             ::sync();
             ::reboot(RB_AUTOBOOT);
             ::_exit(127);
@@ -116,7 +153,7 @@ class LinuxSystemRestartPlatform final : public SystemRestartPlatform {
 
 wire::WindowsRestartResult handleSystemRestart(std::string_view deviceId, const wire::WindowsRestartRequest& request,
                                                SystemRestartPlatform& platform, std::uint64_t nowUnixSeconds) {
-    if (!validOperationId(request.operation_id()) || !validDeviceId(deviceId) || request.device_id() != deviceId ||
+    if (!protocol::validHexToken64(request.operation_id()) || !validDeviceId(deviceId) || request.device_id() != deviceId ||
         request.expires_at_unix_seconds() <= nowUnixSeconds || request.expires_at_unix_seconds() - nowUnixSeconds > kMaximumLifetimeSeconds) {
         return resultFor(request, wire::WindowsRestartResult::FAILED, EINVAL);
     }

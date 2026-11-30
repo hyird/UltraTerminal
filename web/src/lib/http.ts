@@ -61,6 +61,7 @@ export function xsrfToken(): string {
 export async function jsonRequest(
   path: string,
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const headers: Record<string, string> = {};
   if (body !== undefined) {
@@ -68,12 +69,14 @@ export async function jsonRequest(
     const token = xsrfToken();
     if (token) headers["X-XSRF-TOKEN"] = token;
   }
+  const timeout = AbortSignal.timeout(15000);
+  const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
   const response = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    signal: requestSignal,
   });
   if (!response.ok) {
     let code = "";

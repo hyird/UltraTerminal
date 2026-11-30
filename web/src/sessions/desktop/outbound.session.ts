@@ -48,6 +48,7 @@ export class DesktopOutbound<T> {
         return this.fail("socket_not_open");
       while (this.pending.length) {
         const next = this.pending[0];
+        if (!next) break;
         // Never replay stale control input after a prolonged outage.
         if (next.expires && performance.now() - next.since >= 1000)
           return this.fail("input_expired");

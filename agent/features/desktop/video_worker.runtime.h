@@ -34,6 +34,7 @@ struct DeferredCpuEncode {
     VideoPixelFormat pixelFormat = VideoPixelFormat::kI420;
     std::uint32_t width = 0, height = 0;
     std::uint32_t rowBegin = 0, rowEnd = 0;
+    std::uint32_t sourceDirtyBegin = 0, sourceDirtyEnd = 0;
     std::uint64_t sourceEpoch = 0, sourceSerial = 0, changedPixels = 0;
     std::chrono::steady_clock::time_point computeStarted{};
     std::uint64_t timestamp = 0;
@@ -41,6 +42,8 @@ struct DeferredCpuEncode {
     bool keyRequired = false;
     bool repeated = false;
     bool canPrefetchNext = false;
+    bool sourceHasDirtyBand = false;
+    bool metadataCommitted = false;
 };
 struct PreparedVideoStep {
     std::optional<DesktopVideoUpdate> immediate;
@@ -78,7 +81,9 @@ struct DesktopVideoWorker {
 
     void discard();
     bool resize(std::uint32_t requestedWidth, std::uint32_t requestedHeight);
-    PrefetchedCapture prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch);
+    PrefetchedCapture prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch, VideoPixelFormat preferredFormat);
+    void commitDeferredYuvMetadata(DeferredCpuEncode& deferred) noexcept;
+    void resetYuvSlotMetadata(std::size_t yuvSlot) noexcept;
     PreparedVideoStep prepare(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
                               std::uint32_t flowWidth, std::uint32_t flowHeight, bool allowEncode,
                               const wire::DesktopVideoCapabilities& capabilities, bool requestedV2,

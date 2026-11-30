@@ -9,19 +9,59 @@
 
 #include <windows.h>
 
+#include <sddl.h>
+
 #include "desktop.transport.h"
 #include "handle.types.h"
 #include "win32_platform.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
-constexpr wchar_t kPreemptMutexName[] = L"Local\\UltraterimalDesktopInputPreempt";
 constexpr DWORD kPreemptTimeoutMs = 3000;
+
+bool runningAsLocalSystem() noexcept {
+    HANDLE rawToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) {
+        return false;
+    }
+    UniqueHandle token(rawToken);
+    DWORD size = 0;
+    (void)GetTokenInformation(token.get(), TokenUser, nullptr, 0, &size);
+    if (!size || size > 4096) {
+        return false;
+    }
+    std::vector<BYTE> bytes(size);
+    if (!GetTokenInformation(token.get(), TokenUser, bytes.data(), size, &size)) {
+        return false;
+    }
+    return IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(bytes.data())->User.Sid, WinLocalSystemSid) != FALSE;
+}
+
+HANDLE createInputMutex(const wchar_t* suffix, BOOL initialOwner) noexcept {
+    if (runningAsLocalSystem()) {
+        DWORD sessionId = 0;
+        (void)ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+        const std::wstring globalName = L"Global\\UltraterimalDesktopInput" + std::wstring(suffix) + L"-" + std::to_wstring(sessionId);
+        UniqueLocalMem<void> sd;
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = FALSE;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, sd.put(), nullptr)) {
+            sa.lpSecurityDescriptor = sd.get();
+        }
+        HANDLE handle = CreateMutexW(sa.lpSecurityDescriptor ? &sa : nullptr, initialOwner, globalName.c_str());
+        if (handle || GetLastError() != ERROR_ACCESS_DENIED) {
+            return handle;
+        }
+    }
+    const std::wstring localName = L"Local\\UltraterimalDesktopInput" + std::wstring(suffix);
+    return CreateMutexW(nullptr, initialOwner, localName.c_str());
+}
 
 class ControlLease {
   public:
     ControlLease() {
-        handle_.reset(CreateMutexW(nullptr, TRUE, L"Local\\UltraterimalDesktopInput"));
+        handle_.reset(createInputMutex(L"", TRUE));
         if (!handle_ || GetLastError() == ERROR_ALREADY_EXISTS) {
             throw std::runtime_error("Desktop write control is unavailable");
         }
@@ -34,7 +74,7 @@ class ControlLease {
 class PreemptLease {
   public:
     PreemptLease() {
-        handle_.reset(CreateMutexW(nullptr, FALSE, kPreemptMutexName));
+        handle_.reset(createInputMutex(L"Preempt", FALSE));
         if (!handle_) {
             throw std::runtime_error("Desktop write control is unavailable");
         }
@@ -73,7 +113,7 @@ class PreemptObserver {
     };
 
     PreemptObserver() {
-        handle_.reset(CreateMutexW(nullptr, FALSE, kPreemptMutexName));
+        handle_.reset(createInputMutex(L"Preempt", FALSE));
         if (!handle_) {
             throw std::runtime_error("Cannot observe desktop preemption");
         }

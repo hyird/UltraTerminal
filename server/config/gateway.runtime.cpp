@@ -22,9 +22,19 @@ GatewayRuntime::GatewayRuntime(const DatabaseConfig& database) : ownerId_(random
             co_await client->shutdown();
             throw std::runtime_error("A gateway already owns this database");
         }
-        co_await SessionService().recoverAfterRestart(db);
-        co_await DeviceService().recoverRestarts(db);
-        co_await pruneExpiredHistory(db);
+        std::exception_ptr failure;
+        try {
+            co_await SessionService().recoverAfterRestart(db);
+            co_await DeviceService().recoverRestarts(db);
+            co_await pruneExpiredHistory(db);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (failure) {
+            co_await releaseGatewayLease(db, ownerId);
+            co_await client->shutdown();
+            std::rethrow_exception(failure);
+        }
     }(client_, ownerId_));
     if (!submitted.accepted()) {
         pool_.join();

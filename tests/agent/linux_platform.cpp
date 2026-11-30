@@ -107,6 +107,39 @@ int main() {
         auto duplicate = agent::FileUploadSink::open((tempRoot / "uploaded.txt").string(), false);
         require(!duplicate.has_value() && duplicate.error() == wire::FILE_ERROR_ALREADY_EXISTS, "Duplicate non-overwrite upload was not rejected");
 
+        // Long 240-byte filename upload must not hit NAME_MAX on its temporary file.
+        const std::string longName(240, 'x');
+        auto longUpload = agent::FileUploadSink::open((tempRoot / longName).string(), false);
+        require(longUpload.has_value(), "Long filename upload open failed");
+        require((*longUpload)->writeChunk("ok") == wire::FILE_ERROR_NONE, "Long filename upload write failed");
+        require((*longUpload)->commit() == wire::FILE_ERROR_NONE, "Long filename upload commit failed");
+
+        // Non-UTF-8 entry names are skipped cleanly during listing and ZIP creation.
+        {
+            const std::string nonUtf8Path = tempRoot.string() + "/bad\xFFname.txt";
+            std::ofstream badOut(nonUtf8Path, std::ios::binary);
+            badOut << "skip";
+        }
+        // Dangling symlink is reported consistently by statPlatformFile.
+        std::filesystem::create_symlink(tempRoot / "nonexistent_target", tempRoot / "dangling_link", ec);
+        {
+            wire::FileStatRequest danglingReq;
+            danglingReq.set_request_id(3);
+            danglingReq.set_path((tempRoot / "dangling_link").string());
+            const auto danglingRes = agent::statPlatformFile(danglingReq);
+            require(danglingRes.success() && danglingRes.exists() && !danglingRes.directory(), "Dangling symlink stat mismatch");
+        }
+        {
+            wire::FileListRequest utf8ListReq;
+            utf8ListReq.set_request_id(4);
+            utf8ListReq.set_path(tempRoot.string());
+            const auto utf8List = agent::listPlatformFiles(utf8ListReq);
+            require(utf8List.success(), "List with non-UTF-8 entry failed");
+            for (const auto& entry : utf8List.entries()) {
+                require(entry.name().find('\xFF') == std::string::npos, "Non-UTF-8 entry leaked into FileListResult");
+            }
+        }
+
         auto download = agent::FileDownloadStream::open(tempRoot.string());
         require(download.has_value() && (*download)->isArchiveZip(), "Directory download did not open ZIP stream");
         std::string zipBytes;

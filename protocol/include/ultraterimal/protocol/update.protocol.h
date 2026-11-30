@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 

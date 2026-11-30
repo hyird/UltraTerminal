@@ -8,8 +8,9 @@ namespace {
 constexpr std::size_t kMaxGlobalStatusSubscribers = 256;
 } // namespace
 
-StatusSubscription::StatusSubscription(ruvia::worker_ref worker, std::string user, std::function<void()> onClose)
+StatusSubscription::StatusSubscription(ruvia::worker_ref worker, std::string user, bool adminScope, std::function<void()> onClose)
     : userId(std::move(user)),
+      administration(adminScope),
       queue_(ruvia::make_channel<std::string>(std::move(worker), {.capacity_ = 64})),
       onClose_(std::move(onClose)) {}
 StatusSubscription::~StatusSubscription() {
@@ -32,6 +33,9 @@ bool StatusSubscription::enqueue(std::string event) {
         return false;
     }
     return true;
+}
+bool StatusSubscription::hasPending(std::string_view event) const {
+    return pending_.contains(event);
 }
 ruvia::task<std::optional<std::string>> StatusSubscription::receive(ruvia::stop_token stop) {
     auto result = co_await queue_.second.receive({.stop_token_ = std::move(stop)});
@@ -63,7 +67,7 @@ void StatusSubscription::close() {
         release();
     }
 }
-std::shared_ptr<StatusSubscription> StatusHub::subscribe(ruvia::worker_ref worker, const std::string& user, std::shared_ptr<std::atomic<std::size_t>> globalCount) {
+std::shared_ptr<StatusSubscription> StatusHub::subscribe(ruvia::worker_ref worker, const std::string& user, bool administration, std::shared_ptr<std::atomic<std::size_t>> globalCount) {
     std::erase_if(subscribers_, [](const auto& weak) { const auto entry = weak.lock(); return !entry || entry->closed(); });
     if (subscribers_.size() >= 128 || std::count_if(subscribers_.begin(), subscribers_.end(), [&](const auto& weak) { const auto entry = weak.lock(); return entry && entry->userId == user; }) >= 4) {
         return {};
@@ -85,7 +89,7 @@ std::shared_ptr<StatusSubscription> StatusHub::subscribe(ruvia::worker_ref worke
     }
     std::shared_ptr<StatusSubscription> subscription;
     try {
-        subscription = std::make_shared<StatusSubscription>(std::move(worker), user, std::move(release));
+        subscription = std::make_shared<StatusSubscription>(std::move(worker), user, administration, std::move(release));
         subscribers_.push_back(subscription);
     } catch (...) {
         if (!subscription && release) {
@@ -96,7 +100,7 @@ std::shared_ptr<StatusSubscription> StatusHub::subscribe(ruvia::worker_ref worke
     return subscription;
 }
 void StatusHub::publish(const std::string& event) {
-    if (event.size() < 3 || event.size() > 130 || (event[0] != 'd' && event[0] != 'o' && event[0] != 'u') || event[1] != ':') {
+    if (event.size() < 3 || event.size() > 260 || (event[0] != 'd' && event[0] != 'o' && event[0] != 'u' && event[0] != 'v') || event[1] != ':') {
         return;
     }
     const std::string_view target(event.data() + 2, event.size() - 2);
@@ -110,6 +114,15 @@ void StatusHub::publish(const std::string& event) {
         } else if (event[0] == 'o') {
             if (entry->hasVisibleDevice(target)) {
                 entry->enqueue("d:" + std::string(target));
+            }
+        } else if (event[0] == 'v') {
+            const auto split = target.find(':');
+            if (split != std::string_view::npos && split > 0 && split + 1 < target.size()) {
+                const auto deviceId = target.substr(0, split);
+                const auto userId = target.substr(split + 1);
+                if (entry->administration || entry->hasVisibleDevice(deviceId) || entry->userId == userId) {
+                    entry->enqueue("d:" + std::string(deviceId));
+                }
             }
         } else if (target == "*" || target == entry->userId) {
             entry->enqueue(event);

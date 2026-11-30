@@ -22,22 +22,33 @@ bool ControlConnection::windowsLoginReply(const wire::WindowsLoginResult& result
     return loginPending_.reply(result.request_id(), result);
 }
 bool ControlConnection::enqueueRestart(wire::WindowsRestartRequest request) {
-    if (!ready || !capabilities.system_restart() || request.operation_id().empty() || sentRestartOperations_.size() >= 128 ||
+    if (!ready || !capabilities.system_restart() || request.operation_id().empty() ||
         std::find(sentRestartOperations_.begin(), sentRestartOperations_.end(), request.operation_id()) != sentRestartOperations_.end()) {
         return false;
     }
-    // Reserve history before queue acceptance, so allocation failure cannot leave an
-    // accepted command without a correlation record. Roll back only on definite reject.
+    // Keep a bounded FIFO correlation history so long-lived connections never lock
+    // out future restarts after 128 operations while rolling back on definite reject.
+    std::optional<std::string> evicted;
+    if (sentRestartOperations_.size() >= 128) {
+        evicted = std::move(sentRestartOperations_.front());
+        sentRestartOperations_.pop_front();
+    }
     sentRestartOperations_.push_back(request.operation_id());
+    const auto rollbackHistory = [&] {
+        sentRestartOperations_.pop_back();
+        if (evicted) {
+            sentRestartOperations_.push_front(std::move(*evicted));
+        }
+    };
     try {
         wire::Envelope envelope;
         envelope.mutable_windows_restart_request()->Swap(&request);
         if (!enqueue(std::move(envelope))) {
-            sentRestartOperations_.pop_back();
+            rollbackHistory();
             return false;
         }
     } catch (...) {
-        sentRestartOperations_.pop_back();
+        rollbackHistory();
         return false;
     }
     return true;

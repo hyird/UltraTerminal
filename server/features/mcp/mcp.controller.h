@@ -1,5 +1,6 @@
 #pragma once
 #include <controller.h>
+#include <security_middleware.h>
 #include <task.h>
 
 #include "middleware/authentication.h"
@@ -9,8 +10,8 @@ class McpController final {
   public:
     RUVIA_CONTROLLER_GROUP("/api")
     RUVIA_ROUTES_BEGIN(McpController)
-    RUVIA_POST("/mcp", post, ApiTokenAuthentication);
-    RUVIA_GET("/mcp", get, ApiTokenAuthentication);
+    RUVIA_POST("/mcp", post, ruvia::rate_limit<120, 60000>, ApiTokenAuthentication);
+    RUVIA_GET("/mcp", get, ruvia::rate_limit<120, 60000>, ApiTokenAuthentication);
     RUVIA_ROUTES_END
 
   private:

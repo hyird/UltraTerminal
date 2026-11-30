@@ -1,4 +1,4 @@
-import type { DesktopVideoDecodeLease } from "./video-queue.session";
+import type { DesktopVideoDecodeLease } from "./video_queue.session";
 
 export interface PendingDecodeFrame {
   id: number;
@@ -29,13 +29,21 @@ export class DesktopVideoDecoder {
     return this.decoder !== null;
   }
 
+  get isProbing(): boolean {
+    return this.cancelProbe !== undefined;
+  }
+
   get pendingCount(): number {
     return this.pending.size;
   }
 
-  reset(): void {
+  cancelPendingProbe(): void {
     this.cancelProbe?.();
     this.cancelProbe = undefined;
+  }
+
+  reset(): void {
+    this.cancelPendingProbe();
     if (this.decoder && this.decoder.state !== "closed") {
       this.decoder.close();
     }
@@ -89,6 +97,7 @@ export class DesktopVideoDecoder {
       hardwareAcceleration: "prefer-hardware",
     };
     let supportDeadline: ReturnType<typeof setTimeout> | undefined;
+    let myCancel: (() => void) | undefined;
     const probed = await Promise.race([
       (async (): Promise<VideoDecoderConfig | false> => {
         const hwSupport = await VideoDecoder.isConfigSupported(
@@ -102,12 +111,20 @@ export class DesktopVideoDecoder {
         return baseSupport.supported ? baseConfiguration : false;
       })(),
       new Promise<null>((resolve) => {
-        this.cancelProbe = () => resolve(null);
+        myCancel = () => {
+          clearTimeout(supportDeadline);
+          supportDeadline = undefined;
+          resolve(null);
+        };
+        this.cancelProbe = myCancel;
         supportDeadline = setTimeout(() => resolve(null), 4000);
       }),
     ]).finally(() => {
       clearTimeout(supportDeadline);
-      this.cancelProbe = undefined;
+      supportDeadline = undefined;
+      if (this.cancelProbe === myCancel) {
+        this.cancelProbe = undefined;
+      }
     });
     if (!params.isCurrent()) return "aborted";
     if (probed === null) return "timeout";

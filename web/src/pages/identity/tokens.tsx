@@ -10,6 +10,7 @@ import {
   failureText,
 } from "../../components/form";
 import { Icon } from "../../components/icon";
+import { copyText } from "../../lib/clipboard";
 import { formatLocalTime } from "../../lib/http";
 import { useDevices } from "../../store/devices";
 import {
@@ -74,7 +75,9 @@ export function ApiTokensSection() {
   const [createdToken, setCreatedToken] = useState<CreatedApiToken | null>(
     null,
   );
-  const [revokingId, setRevokingId] = useState("");
+  const [revokingIds, setRevokingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const mounted = useRef(true);
 
   const mcpEndpoint = useMemo(() => `${window.location.origin}/api/mcp`, []);
@@ -104,7 +107,11 @@ export function ApiTokensSection() {
   }, [refresh]);
 
   async function handleRevoke(id: string) {
-    setRevokingId(id);
+    setRevokingIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
     setError("");
     try {
       await revokeToken(id);
@@ -115,7 +122,13 @@ export function ApiTokensSection() {
     } catch (err) {
       if (mounted.current) setError(failureText(err));
     } finally {
-      if (mounted.current) setRevokingId("");
+      if (mounted.current) {
+        setRevokingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
     }
   }
 
@@ -206,7 +219,7 @@ export function ApiTokensSection() {
                 <Button
                   variant="danger-soft"
                   size="sm"
-                  isPending={revokingId === item.id}
+                  isPending={revokingIds.has(item.id)}
                   onPress={() => void handleRevoke(item.id)}
                 >
                   吊销
@@ -435,10 +448,10 @@ function CreatedTokenDialog({
   );
 
   function copy(value: string, label: string) {
-    void navigator.clipboard
-      .writeText(value)
-      .then(() => toast.success(`已复制${label}`))
-      .catch(() => toast.danger("无法访问剪贴板，请手动复制"));
+    void copyText(value).then((ok) => {
+      if (ok) toast.success(`已复制${label}`);
+      else toast.danger("无法访问剪贴板，请手动复制");
+    });
   }
 
   return (

@@ -12,7 +12,7 @@ namespace ultraterimal::agent {
 struct ControlCheck {
     unsigned heartbeatSeconds = 0;
 };
-asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, const ConnectionConfig& config);
+asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, ConnectionConfig config);
 struct ControlStatistics {
     std::uint64_t attempts = 0;
     std::uint64_t connections = 0;

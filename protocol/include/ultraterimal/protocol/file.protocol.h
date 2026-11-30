@@ -1,5 +1,4 @@
 #pragma once
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -76,12 +75,16 @@ inline std::expected<wire::FileTransferFrame, MessageError> decodeFileTransferFr
         }
         return parsed;
     case wire::FileTransferFrame::kChunk:
+        if (frame.chunk().data().empty()) {
+            return std::unexpected(MessageError::kInvalidField);
+        }
         if (frame.chunk().data().size() > kFileTransferChunkBytes) {
             return std::unexpected(MessageError::kTooLarge);
         }
         return parsed;
     case wire::FileTransferFrame::kFinish:
-        if (!wire::FileErrorCode_IsValid(frame.finish().error())) {
+        if (!wire::FileErrorCode_IsValid(frame.finish().error()) ||
+            (frame.finish().success() && frame.finish().error() != wire::FILE_ERROR_NONE)) {
             return std::unexpected(MessageError::kInvalidField);
         }
         return parsed;

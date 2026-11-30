@@ -5,7 +5,6 @@ export const deviceApi = {
     jsonRequest(`/api/devices/${encodeURIComponent(id)}/grants`),
   saveGrant: (id: string, body: unknown) =>
     jsonRequest(`/api/devices/${encodeURIComponent(id)}/grants`, body),
-  list: () => jsonRequest("/api/devices"),
   create: (name: string, platform: DevicePlatform = "windows-x64") =>
     jsonRequest("/api/devices/create", { name, platform }),
   enroll: (id: string, platform: string) =>

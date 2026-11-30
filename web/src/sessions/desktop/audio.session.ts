@@ -30,7 +30,11 @@ export class DesktopAudioPlayer {
   private nextPlaybackTime = 0;
   private unlockController: AbortController | null = null;
   private configureGeneration = 0;
-  private probeTimer: ReturnType<typeof setTimeout> | undefined;
+  private cancelProbe: (() => void) | undefined;
+  private scratchFloat32: Float32Array | null = null;
+  private scratchInt16: Int16Array | null = null;
+  private scratchInt32: Int32Array | null = null;
+  private scratchUint8: Uint8Array | null = null;
 
   constructor(
     private muted: boolean,
@@ -109,6 +113,8 @@ export class DesktopAudioPlayer {
   async configure(config: DesktopAudioConfiguration): Promise<void> {
     if (this.stopped || !this.supported || this.codecUnsupported) return;
     const generation = ++this.configureGeneration;
+    this.cancelProbe?.();
+    this.cancelProbe = undefined;
     if (!config.available) {
       this.available = false;
       this.closeDecoder();
@@ -122,18 +128,27 @@ export class DesktopAudioPlayer {
       sampleRate: config.sampleRate,
       numberOfChannels: config.channels,
     };
-    clearTimeout(this.probeTimer);
-    this.probeTimer = undefined;
+    let probeTimer: ReturnType<typeof setTimeout> | undefined;
+    let myCancel: (() => void) | undefined;
     const support = await Promise.race([
       AudioDecoder.isConfigSupported(decoderConfig).catch(() => ({
         supported: false,
       })),
       new Promise<{ supported: boolean }>((resolve) => {
-        this.probeTimer = setTimeout(() => resolve({ supported: false }), 3000);
+        myCancel = () => {
+          clearTimeout(probeTimer);
+          probeTimer = undefined;
+          resolve({ supported: false });
+        };
+        this.cancelProbe = myCancel;
+        probeTimer = setTimeout(() => resolve({ supported: false }), 3000);
       }),
     ]).finally(() => {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = undefined;
+      clearTimeout(probeTimer);
+      probeTimer = undefined;
+      if (this.cancelProbe === myCancel) {
+        this.cancelProbe = undefined;
+      }
     });
     if (this.stopped || generation !== this.configureGeneration) return;
     if (!support.supported) {
@@ -233,11 +248,15 @@ export class DesktopAudioPlayer {
     if (this.stopped) return;
     this.stopped = true;
     this.configureGeneration++;
-    clearTimeout(this.probeTimer);
-    this.probeTimer = undefined;
+    this.cancelProbe?.();
+    this.cancelProbe = undefined;
     this.removeUnlockListeners();
     this.closeDecoder();
     this.stopActiveSources();
+    this.scratchFloat32 = null;
+    this.scratchInt16 = null;
+    this.scratchInt32 = null;
+    this.scratchUint8 = null;
     if (this.context) {
       void this.context.close().catch(() => {});
       this.context = null;
@@ -304,9 +323,6 @@ export class DesktopAudioPlayer {
     this.nextPlaybackTime = 0;
   }
 
-  private scratchFloat32: Float32Array | null = null;
-  private scratchInt16: Int16Array | null = null;
-
   private scheduleAudioData(data: AudioData): void {
     if (!this.context || !this.gain) return;
     const frames = data.numberOfFrames;
@@ -343,7 +359,7 @@ export class DesktopAudioPlayer {
       for (let ch = 0; ch < channels; ch++) {
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = interleaved[i * channels + ch];
+          channelData[i] = interleaved[i * channels + ch] ?? 0;
         }
       }
     } else if (format === "s16-planar") {
@@ -355,7 +371,7 @@ export class DesktopAudioPlayer {
         data.copyTo(plane, { planeIndex: ch, format: "s16-planar" });
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = plane[i] / 32768;
+          channelData[i] = (plane[i] ?? 0) / 32768;
         }
       }
     } else if (format === "s16") {
@@ -367,43 +383,56 @@ export class DesktopAudioPlayer {
       for (let ch = 0; ch < channels; ch++) {
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = interleaved[i * channels + ch] / 32768;
+          channelData[i] = (interleaved[i * channels + ch] ?? 0) / 32768;
         }
       }
     } else if (format === "s32-planar") {
-      const plane = new Int32Array(frames);
+      if (!this.scratchInt32 || this.scratchInt32.length < frames) {
+        this.scratchInt32 = new Int32Array(frames);
+      }
+      const plane = this.scratchInt32.subarray(0, frames);
       for (let ch = 0; ch < channels; ch++) {
         data.copyTo(plane, { planeIndex: ch, format: "s32-planar" });
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = plane[i] / 2147483648;
+          channelData[i] = (plane[i] ?? 0) / 2147483648;
         }
       }
     } else if (format === "s32") {
-      const interleaved = new Int32Array(neededSamples);
+      if (!this.scratchInt32 || this.scratchInt32.length < neededSamples) {
+        this.scratchInt32 = new Int32Array(neededSamples);
+      }
+      const interleaved = this.scratchInt32.subarray(0, neededSamples);
       data.copyTo(interleaved, { planeIndex: 0, format: "s32" });
       for (let ch = 0; ch < channels; ch++) {
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = interleaved[i * channels + ch] / 2147483648;
+          channelData[i] = (interleaved[i * channels + ch] ?? 0) / 2147483648;
         }
       }
     } else if (format === "u8-planar") {
-      const plane = new Uint8Array(frames);
+      if (!this.scratchUint8 || this.scratchUint8.length < frames) {
+        this.scratchUint8 = new Uint8Array(frames);
+      }
+      const plane = this.scratchUint8.subarray(0, frames);
       for (let ch = 0; ch < channels; ch++) {
         data.copyTo(plane, { planeIndex: ch, format: "u8-planar" });
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = (plane[i] - 128) / 128;
+          channelData[i] = ((plane[i] ?? 128) - 128) / 128;
         }
       }
     } else if (format === "u8") {
-      const interleaved = new Uint8Array(neededSamples);
+      if (!this.scratchUint8 || this.scratchUint8.length < neededSamples) {
+        this.scratchUint8 = new Uint8Array(neededSamples);
+      }
+      const interleaved = this.scratchUint8.subarray(0, neededSamples);
       data.copyTo(interleaved, { planeIndex: 0, format: "u8" });
       for (let ch = 0; ch < channels; ch++) {
         const channelData = buffer.getChannelData(ch);
         for (let i = 0; i < frames; i++) {
-          channelData[i] = (interleaved[i * channels + ch] - 128) / 128;
+          channelData[i] =
+            ((interleaved[i * channels + ch] ?? 128) - 128) / 128;
         }
       }
     } else {

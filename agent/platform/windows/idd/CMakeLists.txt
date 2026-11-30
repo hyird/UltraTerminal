@@ -40,8 +40,7 @@ message(STATUS "Building Ultraterimal IDD driver using WDK at ${_wdk_root} (SDK 
 add_library(ultraterimal-idd-driver SHARED driver.cpp)
 set_target_properties(ultraterimal-idd-driver PROPERTIES
     OUTPUT_NAME ultraterimal_idd
-    CXX_EXTENSIONS OFF
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    CXX_EXTENSIONS OFF)
 target_compile_features(ultraterimal-idd-driver PRIVATE cxx_std_23)
 target_compile_definitions(ultraterimal-idd-driver PRIVATE
     UNICODE _UNICODE _AMD64_
@@ -85,7 +84,7 @@ if(ULTRATERIMAL_IDD_SIGN_SHA1)
     set(_idd_sign_args -SignSha1 "${ULTRATERIMAL_IDD_SIGN_SHA1}")
 endif()
 
-set(_version_header "${CMAKE_CURRENT_SOURCE_DIR}/../../../config/version.config.h")
+set(_version_header "${PROJECT_SOURCE_DIR}/agent/config/version.config.h")
 set(_idd_source_inf "${CMAKE_CURRENT_SOURCE_DIR}/ultraterimal_idd.inf")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_version_header}" "${_idd_source_inf}")
 file(READ "${_version_header}" _version_header_text)

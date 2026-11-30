@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -23,13 +24,32 @@ constexpr const char* kServiceUnit = "/etc/systemd/system/ultraterimal-agent.ser
 constexpr const char* kServiceName = "ultraterimal-agent.service";
 
 const char* systemctlPath() {
-    if (::access("/usr/bin/systemctl", X_OK) == 0) {
-        return "/usr/bin/systemctl";
-    }
-    if (::access("/bin/systemctl", X_OK) == 0) {
-        return "/bin/systemctl";
+    if (const char* path = findSystemctlPath()) {
+        return path;
     }
     throw std::runtime_error("systemctl is unavailable");
+}
+
+std::string escapeSystemdExecArg(std::string_view value) {
+    if (value.empty() || value.find('\0') != std::string_view::npos ||
+        value.find('\n') != std::string_view::npos || value.find('\r') != std::string_view::npos) {
+        throw std::runtime_error("Invalid agent executable path for systemd unit");
+    }
+    std::string escaped;
+    escaped.reserve(value.size() + 8);
+    escaped.push_back('"');
+    for (const char ch : value) {
+        if (ch == '\\' || ch == '"') {
+            escaped.push_back('\\');
+            escaped.push_back(ch);
+        } else if (ch == '%') {
+            escaped.append("%%");
+        } else {
+            escaped.push_back(ch);
+        }
+    }
+    escaped.push_back('"');
+    return escaped;
 }
 
 int runSystemctl(std::initializer_list<const char*> args, std::string* capturedStdout = nullptr) {
@@ -173,28 +193,56 @@ void installService() {
         throw std::runtime_error("Administrator (root) privileges are required");
     }
     const auto exe = agentExecutablePath();
-    std::ofstream unit(kServiceUnit, std::ios::binary | std::ios::trunc);
-    if (!unit) {
-        throw std::runtime_error("Cannot write systemd unit file");
+    const std::string escapedExe = escapeSystemdExecArg(exe.string());
+    const std::string unitContent =
+        "[Unit]\n"
+        "Description=Ultraterimal Agent\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=notify\n"
+        "ExecStart=" +
+        escapedExe +
+        " --service\n"
+        "Restart=always\n"
+        "RestartSec=3\n"
+        "LimitNOFILE=65536\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n";
+
+    const std::string tempPath = std::string(kServiceUnit) + ".tmp." + std::to_string(::getpid());
+    UniqueFd fd(::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (!fd) {
+        throw std::system_error(errno, std::system_category(), "Create temporary systemd unit file");
     }
-    unit << "[Unit]\n"
-            "Description=Ultraterimal Agent\n"
-            "After=network-online.target\n"
-            "Wants=network-online.target\n\n"
-            "[Service]\n"
-            "Type=notify\n"
-            "ExecStart="
-         << exe.string() << " --service\n"
-                            "Restart=always\n"
-                            "RestartSec=3\n"
-                            "LimitNOFILE=65536\n\n"
-                            "[Install]\n"
-                            "WantedBy=multi-user.target\n";
-    unit.close();
-    if (!unit) {
-        throw std::runtime_error("Cannot flush systemd unit file");
+    try {
+        std::size_t written = 0;
+        while (written < unitContent.size()) {
+            const ssize_t n = ::write(fd.get(), unitContent.data() + written, unitContent.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::system_error(errno, std::system_category(), "Write systemd unit file");
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        while (::fsync(fd.get()) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::system_error(errno, std::system_category(), "Sync systemd unit file");
+        }
+        (void)::fchmod(fd.get(), 0644);
+        fd.reset();
+        if (::rename(tempPath.c_str(), kServiceUnit) != 0) {
+            throw std::system_error(errno, std::system_category(), "Install systemd unit file");
+        }
+    } catch (...) {
+        fd.reset();
+        (void)::unlink(tempPath.c_str());
+        throw;
     }
-    (void)::chmod(kServiceUnit, 0644);
     if (runSystemctl({"daemon-reload"}) != 0 || runSystemctl({"enable", kServiceName}) != 0) {
         throw std::runtime_error("Cannot enable systemd service");
     }

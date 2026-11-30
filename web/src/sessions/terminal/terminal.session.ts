@@ -6,6 +6,7 @@ const kMaxTerminalChunkBytes = 64 * 1024;
 const kMaxPendingTerminalChunks = 256;
 const kMaxBufferedSocketBytes = 2 * 1024 * 1024;
 const kHandshakeTimeoutMs = 15000;
+const kBackpressureStallTimeoutMs = 15000;
 
 export class TerminalSession {
   private socket: WebSocket | null = null;
@@ -21,6 +22,7 @@ export class TerminalSession {
   private readonly encoder = new TextEncoder();
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private backpressureSince = 0;
   private readonly outboundQueue: Uint8Array[] = [];
 
   constructor(
@@ -37,19 +39,25 @@ export class TerminalSession {
 
   private connect(): void {
     this.callbacks.onStatus("connecting", "正在连接终端会话…");
-    const url = new URL("/api/sessions/terminal", location.href);
-    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(url);
+    let socket: WebSocket;
+    try {
+      const url = new URL("/api/sessions/terminal", location.href);
+      url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(url);
+    } catch {
+      this.fail("无法建立终端连接");
+      return;
+    }
     socket.binaryType = "arraybuffer";
     this.socket = socket;
+    this.handshakeTimer = setTimeout(() => {
+      if (!this.ready && !this.closed) {
+        this.fail("终端连接握手超时");
+      }
+    }, kHandshakeTimeoutMs);
 
     socket.onopen = () => {
       if (this.closed) return;
-      this.handshakeTimer = setTimeout(() => {
-        if (!this.ready && !this.closed) {
-          this.fail("终端连接握手超时");
-        }
-      }, kHandshakeTimeoutMs);
       this.send({
         channelOpen: {
           purpose: wire.ChannelPurpose.SSH_STREAM,
@@ -85,6 +93,7 @@ export class TerminalSession {
       this.handshakeTimer = undefined;
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
+      this.backpressureSince = 0;
       this.outboundQueue.length = 0;
       this.socket = null;
       if (!this.exited) {
@@ -101,12 +110,27 @@ export class TerminalSession {
       typeof message.sequence === "number"
         ? message.sequence
         : Number(message.sequence?.toString() ?? "0");
+    const generation =
+      typeof message.generation === "number"
+        ? message.generation
+        : Number(message.generation?.toString() ?? "0");
+    const frameId =
+      typeof message.frameId === "number"
+        ? message.frameId
+        : Number(message.frameId?.toString() ?? "0");
+    const baseFrameId =
+      typeof message.baseFrameId === "number"
+        ? message.baseFrameId
+        : Number(message.baseFrameId?.toString() ?? "0");
     if (
       message.protocolVersion !== 1 ||
       message.sessionId !== this.ticket.id ||
       message.channelId !== this.ticket.channel.id ||
       !Number.isSafeInteger(seq) ||
-      seq <= this.receivedSequence
+      seq <= this.receivedSequence ||
+      generation !== 0 ||
+      frameId !== 0 ||
+      baseFrameId !== 0
     ) {
       this.fail("终端协议绑定校验失败");
       return;
@@ -115,6 +139,7 @@ export class TerminalSession {
     if (!this.ready) {
       if (
         seq !== 1 ||
+        message.body !== "channelReady" ||
         !message.channelReady ||
         message.channelReady.purpose !== wire.ChannelPurpose.SSH_STREAM
       ) {
@@ -136,22 +161,24 @@ export class TerminalSession {
       this.flushOutbound();
       return;
     }
-    if (message.terminalData?.data) {
+    if (message.body === "terminalData" && message.terminalData?.data) {
       this.callbacks.onData(message.terminalData.data);
       return;
     }
-    if (message.terminalExit) {
+    if (message.body === "terminalExit" && message.terminalExit) {
       this.exited = true;
       this.ready = false;
       const code = message.terminalExit.exitCode ?? 0;
+      this.close(false);
       this.callbacks.onStatus("exited", `终端进程已退出（退出码 ${code}）`);
       this.callbacks.onExit(code);
-      this.close(false);
       return;
     }
-    if (message.sessionError) {
+    if (message.body === "sessionError" && message.sessionError) {
       this.fail(message.sessionError.message || "终端会话发生错误");
+      return;
     }
+    this.fail("收到无效的终端协议消息");
   }
 
   private send(body: ultraterimal.wire.IEnvelope): void {
@@ -162,24 +189,27 @@ export class TerminalSession {
     ) {
       return;
     }
-    const payload = new Uint8Array(
-      wire.Envelope.encode({
-        ...body,
-        protocolVersion: 1,
-        sessionId: this.ticket.id,
-        channelId: this.ticket.channel.id,
-        sequence: ++this.sequence,
-      }).finish(),
-    );
-    this.socket.send(payload);
+    try {
+      const payload = new Uint8Array(
+        wire.Envelope.encode({
+          ...body,
+          protocolVersion: 1,
+          sessionId: this.ticket.id,
+          channelId: this.ticket.channel.id,
+          sequence: ++this.sequence,
+        }).finish(),
+      );
+      this.socket.send(payload);
+    } catch {
+      this.fail("终端数据发送失败");
+    }
   }
 
   private fail(reason: string): void {
     if (this.closed) return;
-    this.ready = false;
+    this.close(false);
     this.callbacks.onError(reason);
     this.callbacks.onStatus("disconnected", reason);
-    this.close(false);
   }
 
   sendInput(data: string | Uint8Array): void {
@@ -216,9 +246,20 @@ export class TerminalSession {
     this.flushTimer = undefined;
     while (this.outboundQueue.length > 0) {
       if (this.socket.bufferedAmount >= kMaxBufferedSocketBytes) {
+        const now = performance.now();
+        if (this.backpressureSince === 0) {
+          this.backpressureSince = now;
+        } else if (
+          now - this.backpressureSince >=
+          kBackpressureStallTimeoutMs
+        ) {
+          this.fail("终端发送缓冲持续阻塞，连接已断开");
+          return;
+        }
         this.flushTimer = setTimeout(() => this.flushOutbound(), 16);
         return;
       }
+      this.backpressureSince = 0;
       const chunk = this.outboundQueue.shift();
       if (!chunk) continue;
       this.send({
@@ -226,7 +267,9 @@ export class TerminalSession {
           data: chunk,
         },
       });
+      if (this.closed) return;
     }
+    this.backpressureSince = 0;
   }
 
   resize(columns: number, rows: number): void {
@@ -267,10 +310,8 @@ export class TerminalSession {
     this.handshakeTimer = undefined;
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
+    this.backpressureSince = 0;
     this.outboundQueue.length = 0;
-    if (notify && !this.exited) {
-      this.callbacks.onStatus("disconnected", "终端会话已关闭");
-    }
     if (this.socket) {
       const socket = this.socket;
       this.socket = null;
@@ -283,6 +324,9 @@ export class TerminalSession {
       } catch {
         // Ignore close errors during teardown.
       }
+    }
+    if (notify && !this.exited) {
+      this.callbacks.onStatus("disconnected", "终端会话已关闭");
     }
   }
 }

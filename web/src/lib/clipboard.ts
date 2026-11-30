@@ -1,4 +1,4 @@
-export async function copyTerminalText(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   if (!text) return false;
   try {
     if (globalThis.navigator?.clipboard?.writeText) {
@@ -28,7 +28,7 @@ export async function copyTerminalText(text: string): Promise<boolean> {
   }
 }
 
-export async function readTerminalText(): Promise<string | null> {
+export async function readClipboardText(): Promise<string | null> {
   try {
     if (globalThis.navigator?.clipboard?.readText) {
       return await globalThis.navigator.clipboard.readText();

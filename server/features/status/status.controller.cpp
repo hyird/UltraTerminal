@@ -190,7 +190,7 @@ ruvia::task<void> writeStatus(ruvia::context& context, StatusSubscription& subsc
 }
 ruvia::task<void> watchStatus(ruvia::context& context, StatusSubscription& subscription, ruvia::task_scope& scope, bool& awaitingPong) {
     while (co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(15), scope.token()) == ruvia::sleep_status::elapsed) {
-        if (awaitingPong || !subscription.enqueue("h")) {
+        if (awaitingPong || subscription.hasPending("h") || !subscription.enqueue("h")) {
             subscription.close();
             context.websocket().abort();
             break;
@@ -200,7 +200,9 @@ ruvia::task<void> watchStatus(ruvia::context& context, StatusSubscription& subsc
 } // namespace
 ruvia::task<void> StatusController::events(ruvia::context& context) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    auto subscription = runtime.status.subscribe(context.worker(), context.request_state<UserIdentity>().id, runtime.shared->statusSubscribers);
+    const auto& identity = context.request_state<UserIdentity>();
+    const bool administration = context.request().query("scope").value_or("") == "administration" && identity.role == "admin";
+    auto subscription = runtime.status.subscribe(context.worker(), identity.id, administration, runtime.shared->statusSubscribers);
     if (!subscription) {
         co_await context.websocket().close({.code_ = ruvia::websocket_close_code(1008), .reason_ = "Status subscription limit"});
         co_return;

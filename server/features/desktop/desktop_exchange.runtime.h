@@ -229,50 +229,21 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
             throw;
         }
     };
-    if (!state.sessionWorker.valid() || state.sessionWorker.is_current()) {
-        auto [session, endpoint, owner] = attachLocal(runtime, context.worker());
-        state.session = std::move(session);
-        state.endpoint = std::move(endpoint);
-        state.owner = owner;
-    } else {
-        using Attached = std::tuple<std::shared_ptr<DesktopSession>, std::shared_ptr<DesktopEndpoint>, bool>;
-        auto [completion, receiver] = ruvia::make_one_shot<WorkerRpcOutcome<Attached>>(context.worker());
-        const auto posted = state.sessionWorker.post([guard = WorkerRpcGuard<Attached>(std::move(completion)), attachLocal, sessionId = state.authorization->sessionId](ruvia::web_worker_context& ctx) mutable -> ruvia::task<void> {
-            WorkerRpcOutcome<Attached> out;
-            std::shared_ptr<DesktopSession> createdSession;
-            bool createdOwner = false;
-            try {
-                auto attached = attachLocal(ctx.worker_state<ServerRuntime>(), ctx.worker());
-                createdSession = std::get<0>(attached);
-                createdOwner = std::get<2>(attached);
-                out.value.emplace(std::move(attached));
-            } catch (...) {
-                out.failure = std::current_exception();
-            }
-            if (!guard.answer(std::move(out)) && createdOwner && createdSession) {
-                createdSession->close(DesktopCloseReason::kQueueClosed, DesktopCloseOrigin::kServer);
-                ctx.worker_state<ServerRuntime>().desktopSessions.erase(sessionId);
-            }
-            co_return;
+    auto attached = co_await attachSessionOnWebWorker<DesktopSession, DesktopEndpoint>(
+        context.worker(), runtime, state.sessionWorker, attachLocal,
+        [sessionId = state.authorization->sessionId](ServerRuntime& targetRuntime, const std::shared_ptr<DesktopSession>& createdSession) {
+            createdSession->close(DesktopCloseReason::kQueueClosed, DesktopCloseOrigin::kServer);
+            targetRuntime.desktopSessions.erase(sessionId);
         });
-        if (!posted.accepted()) {
-            co_return;
-        }
-        auto waited = co_await receiver.wait({.stop_token_ = scope.token()});
-        if (!waited.has_value()) {
-            co_return;
-        }
-        auto outcome = std::move(waited).take_value();
-        if (outcome.failure) {
-            std::rethrow_exception(outcome.failure);
-        }
-        if (outcome.aborted || !outcome.value) {
-            co_return;
-        }
-        auto [session, endpoint, owner] = std::move(*outcome.value);
-        state.session = std::move(session);
-        state.endpoint = std::move(endpoint);
-        state.owner = owner;
+    if (!attached) {
+        co_return;
+    }
+    auto [session, endpoint, owner] = std::move(*attached);
+    state.session = std::move(session);
+    state.endpoint = std::move(endpoint);
+    state.owner = owner;
+    if (scope.stop_requested()) {
+        co_return;
     }
     if (!state.endpoint) {
         closeChannelSession(state, DesktopCloseReason::kAttachRejected);

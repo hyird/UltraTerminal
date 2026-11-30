@@ -12,8 +12,10 @@
 #include <windows.h>
 
 #include <dxgi1_2.h>
+#include <sddl.h>
 #include <wrl/client.h>
 
+#include "handle.types.h"
 #include "idd/idd_shared.protocol.h"
 
 namespace ultraterimal::agent {
@@ -60,7 +62,14 @@ bool isProcessAlive(DWORD pid) noexcept {
 }
 
 HANDLE createNamedMutexWithFallback(const wchar_t* globalName, const wchar_t* localName) noexcept {
-    HANDLE handle = CreateMutexW(nullptr, FALSE, globalName);
+    UniqueLocalMem<void> sd;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, sd.put(), nullptr)) {
+        sa.lpSecurityDescriptor = sd.get();
+    }
+    HANDLE handle = CreateMutexW(sa.lpSecurityDescriptor ? &sa : nullptr, FALSE, globalName);
     if (!handle && GetLastError() == ERROR_ACCESS_DENIED) {
         handle = CreateMutexW(nullptr, FALSE, localName);
     }
@@ -68,11 +77,28 @@ HANDLE createNamedMutexWithFallback(const wchar_t* globalName, const wchar_t* lo
 }
 
 HANDLE createNamedMappingWithFallback(const wchar_t* globalName, const wchar_t* localName, DWORD size) noexcept {
-    HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, globalName);
+    UniqueLocalMem<void> sd;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, sd.put(), nullptr)) {
+        sa.lpSecurityDescriptor = sd.get();
+    }
+    HANDLE handle = CreateFileMappingW(INVALID_HANDLE_VALUE, sa.lpSecurityDescriptor ? &sa : nullptr, PAGE_READWRITE, 0, size, globalName);
     if (!handle && GetLastError() == ERROR_ACCESS_DENIED) {
         handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, localName);
     }
     return handle;
+}
+
+struct PersistentSnapshotMapping {
+    std::mutex mutex;
+    UniqueHandle handle;
+};
+
+PersistentSnapshotMapping& persistentSnapshotMapping() {
+    static PersistentSnapshotMapping instance;
+    return instance;
 }
 
 bool sameLuid(const LUID& a, const LUID& b) noexcept {
@@ -120,6 +146,16 @@ class ScopedSharedTopologyTable {
 
     bool locked() const noexcept { return locked_ && table_ != nullptr; }
     SharedLeaseTable* table() const noexcept { return table_; }
+    HANDLE duplicateMapping() const noexcept {
+        if (!mapping_) {
+            return nullptr;
+        }
+        HANDLE dup = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), mapping_, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            return nullptr;
+        }
+        return dup;
+    }
 
   private:
     HANDLE lock_ = nullptr;
@@ -144,6 +180,12 @@ void saveSharedTopologySnapshot(const std::vector<DISPLAYCONFIG_PATH_INFO>& path
         std::copy(paths.begin(), paths.end(), table->savedPaths.begin());
         std::copy(modes.begin(), modes.end(), table->savedModes.begin());
         table->savedValid = 1;
+        // Keep a mapping reference open so the pagefile section stays alive across process handoffs.
+        auto& persistent = persistentSnapshotMapping();
+        std::lock_guard lock(persistent.mutex);
+        if (!persistent.handle) {
+            persistent.handle.reset(shared.duplicateMapping());
+        }
     }
 }
 
@@ -167,6 +209,11 @@ bool takeSharedTopologySnapshot(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
         table->savedValid = 0;
         table->savedPathCount = 0;
         table->savedModeCount = 0;
+    }
+    {
+        auto& persistent = persistentSnapshotMapping();
+        std::lock_guard lock(persistent.mutex);
+        persistent.handle.reset();
     }
     return found;
 }
@@ -678,10 +725,18 @@ DesktopDisplayTopologyLease::DesktopDisplayTopologyLease() noexcept : pid_(GetCu
         }
     }
     acquired_ = present;
+    if (acquired_) {
+        // Keep the named section pinned for the lifetime of this worker lease.
+        mapping_ = shared.duplicateMapping();
+    }
 }
 
 DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
     if (!acquired_) {
+        if (mapping_) {
+            CloseHandle(static_cast<HANDLE>(mapping_));
+            mapping_ = nullptr;
+        }
         return;
     }
     bool shouldRestore = false;
@@ -702,6 +757,10 @@ DesktopDisplayTopologyLease::~DesktopDisplayTopologyLease() {
     }
     if (shouldRestore) {
         (void)restoreDisplayTopologyAfterIdd();
+    }
+    if (mapping_) {
+        CloseHandle(static_cast<HANDLE>(mapping_));
+        mapping_ = nullptr;
     }
 }
 

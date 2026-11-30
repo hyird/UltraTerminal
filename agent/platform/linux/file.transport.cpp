@@ -9,60 +9,23 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 #include "platform/zip.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
 std::atomic<std::uint64_t> nextUploadNonce{1};
-
-class UniqueFd {
-  public:
-    UniqueFd() = default;
-    explicit UniqueFd(int fd) noexcept : fd_(fd) {}
-    ~UniqueFd() { reset(); }
-    UniqueFd(const UniqueFd&) = delete;
-    UniqueFd& operator=(const UniqueFd&) = delete;
-    UniqueFd(UniqueFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    UniqueFd& operator=(UniqueFd&& other) noexcept {
-        if (this != &other) {
-            reset();
-            fd_ = std::exchange(other.fd_, -1);
-        }
-        return *this;
-    }
-
-    int get() const noexcept { return fd_; }
-    explicit operator bool() const noexcept { return fd_ >= 0; }
-
-    void reset(int fd = -1) noexcept {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-        fd_ = fd;
-    }
-
-    int release() noexcept { return std::exchange(fd_, -1); }
-
-  private:
-    int fd_ = -1;
-};
-
-struct ScopedDir {
-    DIR* dir = nullptr;
-    ~ScopedDir() {
-        if (dir) {
-            ::closedir(dir);
-        }
-    }
-};
+constexpr unsigned kRenameNoReplace = 1u;
 
 wire::FileErrorCode mapErrno(int err) noexcept {
     switch (err) {
@@ -170,7 +133,8 @@ std::pair<std::uint16_t, std::uint16_t> unixSecondsToDosDateTime(std::time_t uni
 }
 
 struct PendingZipTask {
-    std::string fullPath;
+    std::shared_ptr<UniqueFd> parentDir;
+    std::string entryName;
     std::string archiveName;
     bool directory = false;
     std::uint32_t depth = 0;
@@ -191,22 +155,24 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
         return result;
     }
 
-    struct stat dirStat{};
-    if (::stat(normalized.c_str(), &dirStat) != 0) {
+    UniqueFd dirFd(::open(normalized.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!dirFd) {
         result.set_success(false);
         result.set_error(mapErrno(errno));
         return result;
     }
-    if (!S_ISDIR(dirStat.st_mode)) {
+    const int dupFd = ::fcntl(dirFd.get(), F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0) {
         result.set_success(false);
-        result.set_error(wire::FILE_ERROR_NOT_DIRECTORY);
+        result.set_error(mapErrno(errno));
         return result;
     }
-
-    ScopedDir dir{::opendir(normalized.c_str())};
+    ScopedDir dir{::fdopendir(dupFd)};
     if (!dir.dir) {
+        const int err = errno;
+        ::close(dupFd);
         result.set_success(false);
-        result.set_error(mapErrno(errno));
+        result.set_error(mapErrno(err));
         return result;
     }
 
@@ -230,12 +196,12 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
             break;
         }
         const std::string_view nameView(ent->d_name);
-        if (nameView == "." || nameView == ".." || nameView.empty() || nameView.size() > 512) {
+        if (nameView == "." || nameView == ".." || nameView.empty() || nameView.size() > 512 || !validUtf8(nameView)) {
             continue;
         }
-        std::string fullPath = normalized == "/" ? ("/" + std::string(nameView)) : (normalized + "/" + std::string(nameView));
         struct stat st{};
-        if (::stat(fullPath.c_str(), &st) != 0 && ::lstat(fullPath.c_str(), &st) != 0) {
+        if (::fstatat(dirFd.get(), ent->d_name, &st, 0) != 0 &&
+            ::fstatat(dirFd.get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
         RawEntry item;
@@ -297,6 +263,16 @@ wire::FileStatResult statPlatformFile(const wire::FileStatRequest& request) {
     struct stat st{};
     if (::stat(normalized.c_str(), &st) != 0) {
         if (errno == ENOENT) {
+            struct stat linkSt{};
+            if (::lstat(normalized.c_str(), &linkSt) == 0 && S_ISLNK(linkSt.st_mode)) {
+                result.set_success(true);
+                result.set_error(wire::FILE_ERROR_NONE);
+                result.set_exists(true);
+                result.set_directory(false);
+                result.set_size(0);
+                result.set_name(posixFilename(normalized));
+                return result;
+            }
             result.set_success(true);
             result.set_error(wire::FILE_ERROR_NONE);
             result.set_exists(false);
@@ -340,53 +316,79 @@ struct FileDownloadStream::State {
         if (archivedEntries >= protocol::kMaximumArchiveFiles) {
             return wire::FILE_ERROR_LIMIT_EXCEEDED;
         }
+        if (!task.parentDir || !*task.parentDir) {
+            return wire::FILE_ERROR_IO_FAILED;
+        }
+        UniqueFd childDirFd(::openat(task.parentDir->get(), task.entryName.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!childDirFd) {
+            if (errno == ELOOP || errno == ENOTDIR) {
+                return wire::FILE_ERROR_NONE;
+            }
+            return mapErrno(errno);
+        }
         ++archivedEntries;
         const auto [dosTime, dosDate] = unixSecondsToDosDateTime(task.modified);
         const auto err = zip.writeDirectoryEntry(task.archiveName, dosTime, dosDate);
         if (err != wire::FILE_ERROR_NONE) {
             return err;
         }
-        return enqueueDirectoryChildren(task);
+        return enqueueDirectoryChildren(std::make_shared<UniqueFd>(std::move(childDirFd)), task.archiveName, task.depth);
     }
 
     wire::FileErrorCode beginFile(const PendingZipTask& task) {
         if (archivedEntries >= protocol::kMaximumArchiveFiles) {
             return wire::FILE_ERROR_LIMIT_EXCEEDED;
         }
-        ++archivedEntries;
+        if (!task.parentDir || !*task.parentDir) {
+            return wire::FILE_ERROR_IO_FAILED;
+        }
 
-        const int raw = ::open(task.fullPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (raw < 0) {
+        // O_NONBLOCK prevents blocking if the path raced into a FIFO before fstat verification.
+        UniqueFd opened(::openat(task.parentDir->get(), task.entryName.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (!opened) {
+            if (errno == ELOOP) {
+                return wire::FILE_ERROR_NONE;
+            }
             return mapErrno(errno);
         }
         struct stat st{};
-        if (::fstat(raw, &st) != 0) {
-            const int err = errno;
-            ::close(raw);
-            return mapErrno(err);
+        if (::fstat(opened.get(), &st) != 0) {
+            return mapErrno(errno);
         }
         if (!S_ISREG(st.st_mode)) {
-            ::close(raw);
             return wire::FILE_ERROR_NONE;
         }
+        const int flags = ::fcntl(opened.get(), F_GETFL, 0);
+        if (flags >= 0) {
+            (void)::fcntl(opened.get(), F_SETFL, flags & ~O_NONBLOCK);
+        }
+        ++archivedEntries;
         const auto [dosTime, dosDate] = unixSecondsToDosDateTime(task.modified);
         const auto err = zip.beginFileEntry(task.archiveName, dosTime, dosDate);
         if (err != wire::FILE_ERROR_NONE) {
-            ::close(raw);
             return err;
         }
-        activeFile.reset(raw);
+        activeFile = std::move(opened);
         activeFileEof = false;
         return wire::FILE_ERROR_NONE;
     }
 
-    wire::FileErrorCode enqueueDirectoryChildren(const PendingZipTask& dirTask) {
-        if (dirTask.depth >= protocol::kMaximumArchiveDepth) {
+    wire::FileErrorCode enqueueDirectoryChildren(std::shared_ptr<UniqueFd> dirFd, std::string_view archivePrefix, std::uint32_t depth) {
+        if (depth >= protocol::kMaximumArchiveDepth) {
             return wire::FILE_ERROR_LIMIT_EXCEEDED;
         }
-        ScopedDir dir{::opendir(dirTask.fullPath.c_str())};
-        if (!dir.dir) {
+        if (!dirFd || !*dirFd) {
+            return wire::FILE_ERROR_IO_FAILED;
+        }
+        const int dupFd = ::fcntl(dirFd->get(), F_DUPFD_CLOEXEC, 0);
+        if (dupFd < 0) {
             return mapErrno(errno);
+        }
+        ScopedDir dir{::fdopendir(dupFd)};
+        if (!dir.dir) {
+            const int err = errno;
+            ::close(dupFd);
+            return mapErrno(err);
         }
 
         std::vector<PendingZipTask> children;
@@ -400,25 +402,26 @@ struct FileDownloadStream::State {
                 break;
             }
             const std::string_view nameView(ent->d_name);
-            if (nameView == "." || nameView == ".." || nameView.empty()) {
+            if (nameView == "." || nameView == ".." || nameView.empty() || !validUtf8(nameView)) {
                 continue;
             }
-            PendingZipTask child;
-            child.fullPath = dirTask.fullPath == "/" ? ("/" + std::string(nameView)) : (dirTask.fullPath + "/" + std::string(nameView));
             struct stat st{};
-            if (::lstat(child.fullPath.c_str(), &st) != 0) {
+            if (::fstatat(dirFd->get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
                 return mapErrno(errno);
             }
             // Skip symlinks, FIFOs, sockets and device nodes to prevent cycles or blocking reads.
             if (S_ISLNK(st.st_mode) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) {
                 continue;
             }
-            child.archiveName = dirTask.archiveName.empty() ? std::string(nameView) : (dirTask.archiveName + "/" + std::string(nameView));
-            if (child.archiveName.size() > 65530) {
+            PendingZipTask child;
+            child.parentDir = dirFd;
+            child.entryName = std::string(nameView);
+            child.archiveName = archivePrefix.empty() ? std::string(nameView) : (std::string(archivePrefix) + "/" + std::string(nameView));
+            if (child.archiveName.size() > 65500u) {
                 return wire::FILE_ERROR_LIMIT_EXCEEDED;
             }
             child.directory = S_ISDIR(st.st_mode);
-            child.depth = dirTask.depth + 1;
+            child.depth = depth + 1;
             child.modified = st.st_mtime;
             if (archivedEntries + queue.size() + children.size() >= protocol::kMaximumArchiveFiles) {
                 return wire::FILE_ERROR_LIMIT_EXCEEDED;
@@ -508,14 +511,11 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
     auto state = std::make_unique<State>();
     std::string leaf = posixFilename(normalized);
     if (S_ISDIR(st.st_mode)) {
-        PendingZipTask rootTask;
-        rootTask.fullPath = normalized;
-        rootTask.archiveName = leaf;
-        rootTask.directory = true;
-        rootTask.depth = 0;
-        rootTask.modified = st.st_mtime;
-
-        const auto check = state->enqueueDirectoryChildren(rootTask);
+        UniqueFd rootDir(::open(normalized.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!rootDir) {
+            return std::unexpected(mapErrno(errno));
+        }
+        const auto check = state->enqueueDirectoryChildren(std::make_shared<UniqueFd>(std::move(rootDir)), leaf, 0);
         if (check != wire::FILE_ERROR_NONE) {
             return std::unexpected(check);
         }
@@ -528,25 +528,22 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
         return std::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
     }
 
-    const int raw = ::open(normalized.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (raw < 0) {
+    UniqueFd opened(::open(normalized.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (!opened) {
         return std::unexpected(mapErrno(errno));
     }
     struct stat openedStat{};
-    if (::fstat(raw, &openedStat) != 0) {
-        const int err = errno;
-        ::close(raw);
-        return std::unexpected(mapErrno(err));
+    if (::fstat(opened.get(), &openedStat) != 0) {
+        return std::unexpected(mapErrno(errno));
     }
     if (!S_ISREG(openedStat.st_mode)) {
-        ::close(raw);
         return std::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
     }
-    const int flags = ::fcntl(raw, F_GETFL, 0);
+    const int flags = ::fcntl(opened.get(), F_GETFL, 0);
     if (flags >= 0) {
-        (void)::fcntl(raw, F_SETFL, flags & ~O_NONBLOCK);
+        (void)::fcntl(opened.get(), F_SETFL, flags & ~O_NONBLOCK);
     }
-    state->singleFile.reset(raw);
+    state->singleFile = std::move(opened);
     state->filename = std::move(leaf);
     state->declaredSize = openedStat.st_size > 0 ? static_cast<std::uint64_t>(openedStat.st_size) : 0;
     state->archiveZip = false;
@@ -598,8 +595,9 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
 }
 
 struct FileUploadSink::State {
-    std::string targetPath;
-    std::string tempPath;
+    UniqueFd parentDir;
+    std::string targetName;
+    std::string tempName;
     std::string filename;
     bool overwrite = false;
     bool committed = false;
@@ -608,8 +606,8 @@ struct FileUploadSink::State {
 
     ~State() {
         file.reset();
-        if (!committed && !tempPath.empty()) {
-            ::unlink(tempPath.c_str());
+        if (!committed && parentDir && !tempName.empty()) {
+            (void)::unlinkat(parentDir.get(), tempName.c_str(), 0);
         }
     }
 };
@@ -629,9 +627,17 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
     if (normalized == "/") {
         return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
     }
+
+    const std::string parentDirPath = posixParentDir(normalized);
+    const std::string leaf = posixFilename(normalized);
+    UniqueFd parentDir(::open(parentDirPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!parentDir) {
+        return std::unexpected(mapErrno(errno));
+    }
+
     mode_t createMode = 0644;
     struct stat targetStat{};
-    if (::lstat(normalized.c_str(), &targetStat) == 0) {
+    if (::fstatat(parentDir.get(), leaf.c_str(), &targetStat, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISDIR(targetStat.st_mode)) {
             return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
         }
@@ -645,28 +651,20 @@ std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSi
         return std::unexpected(mapErrno(errno));
     }
 
-    const std::string parentDir = posixParentDir(normalized);
-    struct stat parentStat{};
-    if (::stat(parentDir.c_str(), &parentStat) != 0) {
-        return std::unexpected(mapErrno(errno));
-    }
-    if (!S_ISDIR(parentStat.st_mode)) {
-        return std::unexpected(wire::FILE_ERROR_NOT_DIRECTORY);
-    }
-
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
-    const std::string tempPath = normalized + "." + std::to_string(::getpid()) + "." + std::to_string(nonce) + ".utpart";
-    const int raw = ::open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, createMode);
-    if (raw < 0) {
+    const std::string tempName = ".utpart." + std::to_string(::getpid()) + "." + std::to_string(nonce);
+    UniqueFd file(::openat(parentDir.get(), tempName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, createMode));
+    if (!file) {
         return std::unexpected(mapErrno(errno));
     }
 
     auto state = std::make_unique<State>();
-    state->targetPath = normalized;
-    state->tempPath = tempPath;
-    state->filename = posixFilename(normalized);
+    state->parentDir = std::move(parentDir);
+    state->targetName = leaf;
+    state->tempName = tempName;
+    state->filename = leaf;
     state->overwrite = overwrite;
-    state->file.reset(raw);
+    state->file = std::move(file);
     return std::unique_ptr<FileUploadSink>(new FileUploadSink(std::move(state)));
 }
 
@@ -693,7 +691,7 @@ wire::FileErrorCode FileUploadSink::writeChunk(std::string_view data) {
 }
 
 wire::FileErrorCode FileUploadSink::commit() {
-    if (!state_->file) {
+    if (!state_->file || !state_->parentDir) {
         return wire::FILE_ERROR_IO_FAILED;
     }
     int syncRc = -1;
@@ -705,23 +703,32 @@ wire::FileErrorCode FileUploadSink::commit() {
     }
     state_->file.reset();
     if (state_->overwrite) {
-        if (::rename(state_->tempPath.c_str(), state_->targetPath.c_str()) != 0) {
+        if (::renameat(state_->parentDir.get(), state_->tempName.c_str(), state_->parentDir.get(), state_->targetName.c_str()) != 0) {
             return mapErrno(errno);
         }
     } else {
-        if (::link(state_->tempPath.c_str(), state_->targetPath.c_str()) == 0) {
-            ::unlink(state_->tempPath.c_str());
-        } else if (errno == EPERM || errno == EOPNOTSUPP) {
-            struct stat targetStat{};
-            if (::lstat(state_->targetPath.c_str(), &targetStat) == 0) {
-                return wire::FILE_ERROR_ALREADY_EXISTS;
-            }
-            if (::rename(state_->tempPath.c_str(), state_->targetPath.c_str()) != 0) {
+        const long renameRc = ::syscall(SYS_renameat2, state_->parentDir.get(), state_->tempName.c_str(), state_->parentDir.get(), state_->targetName.c_str(), kRenameNoReplace);
+        if (renameRc != 0) {
+            if (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP) {
+                if (::linkat(state_->parentDir.get(), state_->tempName.c_str(), state_->parentDir.get(), state_->targetName.c_str(), 0) == 0) {
+                    (void)::unlinkat(state_->parentDir.get(), state_->tempName.c_str(), 0);
+                } else if (errno == EPERM || errno == EOPNOTSUPP) {
+                    struct stat targetStat{};
+                    if (::fstatat(state_->parentDir.get(), state_->targetName.c_str(), &targetStat, AT_SYMLINK_NOFOLLOW) == 0) {
+                        return wire::FILE_ERROR_ALREADY_EXISTS;
+                    }
+                    if (::renameat(state_->parentDir.get(), state_->tempName.c_str(), state_->parentDir.get(), state_->targetName.c_str()) != 0) {
+                        return mapErrno(errno);
+                    }
+                } else {
+                    return mapErrno(errno);
+                }
+            } else {
                 return mapErrno(errno);
             }
-        } else {
-            return mapErrno(errno);
         }
+    }
+    while (::fsync(state_->parentDir.get()) < 0 && errno == EINTR) {
     }
     state_->committed = true;
     return wire::FILE_ERROR_NONE;

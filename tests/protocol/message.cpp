@@ -569,6 +569,107 @@ int main() {
         require(relayCursor && relayCursor->message.cursor_update().rgba().empty() && relayCursor->omittedPayloadBytes == 16,
                 "Relay cursor decode did not omit rgba while validating geometry");
 
+        // AudioFrame relay decode omits payload while validating length.
+        wire::Envelope audio;
+        audio.set_protocol_version(protocol::kVersion);
+        audio.set_session_id("session");
+        audio.set_channel_id("input");
+        audio.set_sequence(4);
+        audio.mutable_audio_frame()->set_data(std::string(320, 'a'));
+        audio.mutable_audio_frame()->set_timestamp_microseconds(20000);
+        const auto audioBytes = protocol::encodeMessage(audio);
+        require(audioBytes.has_value(), "Relay audio encode failed");
+        const auto relayAudio = protocol::decodeMessageForRelay(*audioBytes);
+        require(relayAudio && relayAudio->message.audio_frame().data().empty() && relayAudio->omittedPayloadBytes == 320 &&
+                    relayAudio->message.audio_frame().timestamp_microseconds() == 20000,
+                "Relay audio decode failed");
+
+        // Non-media message fast path in decodeMessageForRelay.
+        refresh.clear_frame_id();
+        const auto refreshBytes = protocol::encodeMessage(refresh);
+        require(refreshBytes.has_value(), "Valid RequestRefresh encode failed");
+        const auto relayRefresh = protocol::decodeMessageForRelay(*refreshBytes);
+        require(relayRefresh && relayRefresh->message.has_request_refresh() && relayRefresh->omittedPayloadBytes == 0,
+                "Relay non-media decode failed");
+
+        // Adversarial: 6-byte crafted length-delimited field declaring INT_MAX must fail immediately without huge allocation.
+        const std::string dosField("\x12\xff\xff\xff\xff\x07", 6);
+        const auto dosResult = protocol::decodeMessageForRelay(dosField);
+        require(!dosResult && dosResult.error() == protocol::MessageError::kMalformed, "Crafted 2 GiB length accepted");
+
+        // Adversarial: truncated VideoFrame submessage length (declared 1000 bytes, only 7 bytes present).
+        std::string truncatedMedia;
+        wire::Envelope headerOnly;
+        headerOnly.set_protocol_version(protocol::kVersion);
+        headerOnly.set_session_id("session");
+        headerOnly.set_channel_id("video");
+        headerOnly.set_sequence(1);
+        headerOnly.set_generation(1);
+        headerOnly.set_frame_id(1);
+        truncatedMedia = headerOnly.SerializeAsString();
+        truncatedMedia.append("\x9a\x01\xe8\x07\x0a\x05hello", 11);
+        require(!protocol::decodeMessageForRelay(truncatedMedia), "Truncated VideoFrame submessage accepted");
+
+        // Adversarial: media field followed by non-media body oneof must clear omittedPayloadBytes.
+        wire::Envelope refreshTail;
+        refreshTail.mutable_request_refresh();
+        std::string overwrittenOneof = *cursorBytes;
+        overwrittenOneof.append(refreshTail.SerializeAsString());
+        const auto overwrittenResult = protocol::decodeMessageForRelay(overwrittenOneof);
+        require(overwrittenResult && overwrittenResult->message.has_request_refresh() && overwrittenResult->omittedPayloadBytes == 0,
+                "Stale omittedPayloadBytes survived oneof overwrite");
+
+        // Adversarial: deep unknown-group nesting above kMaximumProtoRecursionDepth must be rejected.
+        std::string deepGroups = *validHelloBytes;
+        for (int depth = 0; depth < protocol::kMaximumProtoRecursionDepth + 2; ++depth) {
+            deepGroups.push_back(static_cast<char>((50 << 3) | 3));
+        }
+        for (int depth = 0; depth < protocol::kMaximumProtoRecursionDepth + 2; ++depth) {
+            deepGroups.push_back(static_cast<char>((50 << 3) | 4));
+        }
+        require(!protocol::decodeMessageForRelay(deepGroups), "Excessive group recursion accepted in relay decode");
+
+        // Tightened field invariants: boot_time overflow, NUL in agent_version/codec, SSH read-only, ChannelOpen sequence.
+        hello.mutable_hello()->mutable_capabilities()->set_boot_time_unix_seconds(static_cast<std::uint64_t>(INT64_MAX) + 1ULL);
+        require(!protocol::encodeMessage(hello), "Signed-overflow boot_time_unix_seconds accepted");
+        hello.mutable_hello()->mutable_capabilities()->set_boot_time_unix_seconds(1000);
+        hello.mutable_hello()->set_agent_version(std::string("1.0\0bad", 7));
+        require(!protocol::encodeMessage(hello), "Embedded NUL in agent_version accepted");
+        hello.mutable_hello()->set_agent_version("1.0.0");
+
+        wire::Envelope sshOpen;
+        sshOpen.set_protocol_version(protocol::kVersion);
+        sshOpen.set_sequence(1);
+        sshOpen.set_session_id("session");
+        sshOpen.mutable_session_open()->set_kind(wire::SSH);
+        sshOpen.mutable_session_open()->set_write_control(false);
+        auto* sshGrant = sshOpen.mutable_session_open()->add_channels();
+        sshGrant->set_channel_id("ssh");
+        sshGrant->set_purpose(wire::SSH_STREAM);
+        sshGrant->set_ticket("ticket");
+        require(!protocol::validateMessage(sshOpen), "Read-only SSH SessionOpen accepted");
+        sshOpen.mutable_session_open()->set_write_control(true);
+        require(protocol::validateMessage(sshOpen).has_value(), "Writable SSH SessionOpen rejected");
+
+        wire::Envelope chanOpen;
+        chanOpen.set_protocol_version(protocol::kVersion);
+        chanOpen.set_sequence(2);
+        chanOpen.set_session_id("session");
+        chanOpen.set_channel_id("input");
+        chanOpen.mutable_channel_open()->set_purpose(wire::DESKTOP_INPUT);
+        chanOpen.mutable_channel_open()->set_ticket("ticket");
+        require(!protocol::validateMessage(chanOpen), "ChannelOpen with sequence != 1 accepted");
+        chanOpen.set_sequence(1);
+        require(protocol::validateMessage(chanOpen).has_value(), "Valid ChannelOpen rejected");
+
+        wire::Envelope badFileResult;
+        badFileResult.set_protocol_version(protocol::kVersion);
+        badFileResult.set_sequence(1);
+        badFileResult.mutable_file_list_result()->set_request_id(1);
+        badFileResult.mutable_file_list_result()->set_success(true);
+        badFileResult.mutable_file_list_result()->set_error(wire::FILE_ERROR_IO_FAILED);
+        require(!protocol::validateMessage(badFileResult), "FileListResult success with error accepted");
+
         std::cout << "Protocol bounds, compatibility and channel type checks passed\n";
         return 0;
     } catch (const std::exception& error) {

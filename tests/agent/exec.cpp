@@ -1,7 +1,10 @@
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <stop_token.h>
 #include <string>
+#include <thread>
 
 #include "platform/platform.transport.h"
 
@@ -76,6 +79,26 @@ int main() {
 #endif
             const auto res = agent::runPlatformExec(req);
             require(res.success() && res.truncated() && res.stdout_data().size() + res.stderr_data().size() <= 64, "Output truncation failed");
+        }
+        {
+            wire::ExecCommandRequest req;
+            req.set_request_id(6);
+            req.set_timeout_ms(5000);
+#ifdef _WIN32
+            req.set_command("ping -n 10 127.0.0.1 >nul");
+#else
+            req.set_command("sleep 10");
+#endif
+            ruvia::stop_source stopSource;
+            std::jthread canceller([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                stopSource.request_stop();
+            });
+            const auto started = std::chrono::steady_clock::now();
+            const auto res = agent::runPlatformExec(req, stopSource.token());
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            require(!res.success() && res.error() == wire::EXEC_ERROR_CANCELLED, "Stop token cancellation failed");
+            require(elapsed < std::chrono::seconds(3), "Stop token cancellation took too long");
         }
 
         std::cout << "Platform exec command checks passed\n";

@@ -43,11 +43,15 @@ void writeStages(wire::DesktopStageTiming& target, const DesktopVideoStages& sta
     }
 }
 std::optional<std::uint32_t> sourceAge(std::uint64_t ticks) {
-    LARGE_INTEGER now{}, frequency{};
-    if (!ticks || !QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || static_cast<std::uint64_t>(now.QuadPart) < ticks) {
+    static const std::int64_t frequency = [] {
+        LARGE_INTEGER f{};
+        return QueryPerformanceFrequency(&f) ? f.QuadPart : 0;
+    }();
+    LARGE_INTEGER now{};
+    if (!ticks || frequency <= 0 || !QueryPerformanceCounter(&now) || static_cast<std::uint64_t>(now.QuadPart) < ticks) {
         return std::nullopt;
     }
-    return static_cast<std::uint32_t>(std::min(60000000.0, static_cast<double>(static_cast<std::uint64_t>(now.QuadPart) - ticks) * 1000000.0 / static_cast<double>(frequency.QuadPart)));
+    return static_cast<std::uint32_t>(std::min(60000000.0, static_cast<double>(static_cast<std::uint64_t>(now.QuadPart) - ticks) * 1000000.0 / static_cast<double>(frequency)));
 }
 // All capture and codec resources belong to the bounded encoding worker.
 
@@ -157,17 +161,14 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::
     ++diagnostics.encodedFrames;
     return update;
 }
-PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch) {
+PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch, VideoPixelFormat preferredFormat) {
     PrefetchedCapture result;
     result.yuvSlot = targetYuvSlot;
-    if (!capture || !encoder || encoder->gpu()) {
+    if (!capture) {
         return result;
     }
-    const auto preferredFormat = encoder->preferredPixelFormat();
-    if (!preferredFormat) {
-        return result;
-    }
-    auto directConsumer = makeDirectPixelConsumer(targetYuvSlot, expectedWidth, expectedHeight, expectedEpoch, *preferredFormat);
+    // Never touch encoder state here: encodeDeferred() may run concurrently on another pool thread.
+    auto directConsumer = makeDirectPixelConsumer(targetYuvSlot, expectedWidth, expectedHeight, expectedEpoch, preferredFormat);
     try {
         result.frame = capture->nextFrame(std::chrono::milliseconds(16), nullptr, &result.timing, true, false, &directConsumer);
     } catch (const DesktopChanged& error) {
@@ -175,6 +176,18 @@ PrefetchedCapture DesktopVideoWorker::prefetchCapture(std::size_t targetYuvSlot,
         result.faultCode = error.code();
     }
     return result;
+}
+void DesktopVideoWorker::commitDeferredYuvMetadata(DeferredCpuEncode& deferred) noexcept {
+    if (deferred.metadataCommitted) {
+        return;
+    }
+    yuvCache.commitMetadata(deferred.yuvSlot, deferred.sourceEpoch, deferred.sourceSerial,
+                            deferred.width, deferred.height, deferred.pixelFormat,
+                            deferred.sourceDirtyBegin, deferred.sourceDirtyEnd, deferred.sourceHasDirtyBand);
+    deferred.metadataCommitted = true;
+}
+void DesktopVideoWorker::resetYuvSlotMetadata(std::size_t yuvSlot) noexcept {
+    yuvCache.slot(yuvSlot).resetMetadata();
 }
 PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred, bool preconverted) {
     auto& buffer = yuvCache.slot(deferred.yuvSlot);
@@ -186,9 +199,9 @@ PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred,
         }
     }
     if (preconverted) {
-        yuvCache.commitMetadata(deferred.yuvSlot, deferred.sourceEpoch, deferred.sourceSerial,
-                                deferred.width, deferred.height, deferred.pixelFormat,
-                                deferred.rowBegin, deferred.rowEnd, true);
+        if (!deferred.metadataCommitted) {
+            commitDeferredYuvMetadata(deferred);
+        }
     } else {
         buffer.resetMetadata();
     }
@@ -405,7 +418,11 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
                                                             *pixelFormat, source.dirtyRowBegin, source.dirtyRowEnd, true);
             yuvCache.slot(activeSlot).bytes.resize(static_cast<std::size_t>(width) * height * 3 / 2);
             const bool canPrefetchNext = !configurationPending && !keyRequired && !repeated && !DesktopCursor::requiresBackground(source);
-            DeferredCpuEncode deferred{std::move(update), stages, rate, *pixelFormat, width, height, range.begin, range.end, source.captureEpoch, source.sourceSerial, changedArea, computeStarted, timestamp, activeSlot, keyRequired, repeated, canPrefetchNext};
+            const bool sourceHasDirtyBand = source.dirtyRowBegin <= source.dirtyRowEnd && source.dirtyRowEnd <= height;
+            DeferredCpuEncode deferred{std::move(update), stages, rate, *pixelFormat, width, height,
+                                       range.begin, range.end, source.dirtyRowBegin, source.dirtyRowEnd,
+                                       source.captureEpoch, source.sourceSerial, changedArea, computeStarted, timestamp,
+                                       activeSlot, keyRequired, repeated, canPrefetchNext, sourceHasDirtyBand, alreadyConvertedDirect};
             const auto convertHeight = range.height();
             const auto dirtyPixels = static_cast<std::uint64_t>(width) * convertHeight;
             if (!canPrefetchNext && (convertHeight == 0 || dirtyPixels < 640ull * 360)) {

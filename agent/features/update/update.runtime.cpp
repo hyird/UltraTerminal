@@ -7,7 +7,9 @@
 #include <event_loop.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 #include <openssl/evp.h>
@@ -72,7 +74,12 @@ asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path con
         co_await transport->send("verified");
         deadline.disarm();
         stage = "close_transport";
-        co_await transport->close();
+        try {
+            co_await transport->close();
+        } catch (...) {
+            // The package is already verified and acknowledged; proceed with installation.
+            transport->cancel();
+        }
     } catch (...) {
         deadline.disarm();
         transport->cancel();
@@ -82,32 +89,38 @@ asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path con
 
 } // namespace
 int runAgentUpdate() {
-    PlatformAgentUpdate update;
     std::string stage = "init";
+    std::optional<PlatformAgentUpdate> update;
     try {
+        update.emplace();
         asio::io_context io;
         ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
         ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
         std::exception_ptr failure;
-        asio::co_spawn(attachment.loop().executor(), download(attachment.loop(), update.configPath(), update.stagePath(), update.request(), stage), [&](std::exception_ptr error) { failure = error; attachment.request_stop(); });
+        asio::co_spawn(attachment.loop().executor(), download(attachment.loop(), update->configPath(), update->stagePath(), update->request(), stage), [&](std::exception_ptr error) { failure = error; attachment.request_stop(); });
         attachment.run();
         if (failure) {
             std::rethrow_exception(failure);
         }
         stage = "install";
-        return update.install();
+        return update->install();
     } catch (const std::exception& error) {
         std::cerr << "Agent update failed stage=" << stage << " detail=" << error.what() << "\n";
         try {
-            std::ofstream diag(update.stagePath().parent_path() / "error.log", std::ios::binary | std::ios::trunc);
+            const auto diagDir = update ? update->stagePath().parent_path() : agentExecutablePath().parent_path();
+            std::ofstream diag(diagDir / "error.log", std::ios::binary | std::ios::trunc);
             diag << "stage=" << stage << " detail=" << error.what() << "\n";
         } catch (...) {
         }
-        update.failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
+        if (update) {
+            update->failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
+        }
         return 1;
     } catch (...) {
         std::cerr << "Agent update failed stage=" << stage << "\n";
-        update.failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
+        if (update) {
+            update->failed(13); // ERROR_INVALID_DATA: download, chunk or digest validation failed.
+        }
         return 1;
     }
 }

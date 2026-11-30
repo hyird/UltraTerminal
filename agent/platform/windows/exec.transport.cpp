@@ -55,12 +55,18 @@ void drainPipe(HANDLE pipe, bool isStderr, SharedCaptureBudget& sink) noexcept {
 }
 } // namespace
 
-wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request) {
+wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request, ruvia::stop_token cancelToken) {
     wire::ExecCommandResult result;
     result.set_request_id(request.request_id() ? request.request_id() : 1);
     if (!protocol::validExecCommandRequest(request)) {
         result.set_success(false);
         result.set_error(wire::EXEC_ERROR_INVALID_REQUEST);
+        result.set_exit_code(-1);
+        return result;
+    }
+    if (cancelToken.stop_requested()) {
+        result.set_success(false);
+        result.set_error(wire::EXEC_ERROR_CANCELLED);
         result.set_exit_code(-1);
         return result;
     }
@@ -237,10 +243,30 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
     const std::uint32_t timeoutMs = request.timeout_ms()
                                         ? std::clamp(request.timeout_ms(), protocol::kMinimumExecTimeoutMs, protocol::kMaximumExecTimeoutMs)
                                         : protocol::kDefaultExecTimeoutMs;
-    const DWORD waitStatus = WaitForSingleObject(childProcess.get(), timeoutMs);
+    UniqueHandle cancelEvent;
+    if (cancelToken.stoppable()) {
+        cancelEvent.reset(CreateEventW(nullptr, TRUE, cancelToken.stop_requested() ? TRUE : FALSE, nullptr));
+    }
+    auto cancelCallback = cancelToken.register_callback([event = cancelEvent.get()] {
+        if (event) {
+            (void)SetEvent(event);
+        }
+    });
+    DWORD waitStatus = WAIT_FAILED;
+    if (cancelEvent) {
+        std::array<HANDLE, 2> waitHandles{childProcess.get(), cancelEvent.get()};
+        waitStatus = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE, timeoutMs);
+    } else {
+        waitStatus = WaitForSingleObject(childProcess.get(), timeoutMs);
+    }
     bool timedOut = false;
+    bool cancelled = false;
     bool waitFailed = false;
-    if (waitStatus == WAIT_TIMEOUT) {
+    if (waitStatus == WAIT_OBJECT_0 + 1) {
+        cancelled = true;
+        (void)TerminateJobObject(job.get(), 1);
+        (void)WaitForSingleObject(childProcess.get(), 5000);
+    } else if (waitStatus == WAIT_TIMEOUT) {
         timedOut = true;
         (void)TerminateJobObject(job.get(), 1);
         (void)WaitForSingleObject(childProcess.get(), 5000);
@@ -263,9 +289,9 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request)
         result.set_exit_code(-1);
         return result;
     }
-    result.set_success(!timedOut);
-    result.set_error(timedOut ? wire::EXEC_ERROR_TIMEOUT : wire::EXEC_ERROR_NONE);
-    result.set_exit_code(timedOut ? -1 : static_cast<std::int32_t>(exitCode));
+    result.set_success(!timedOut && !cancelled);
+    result.set_error(cancelled ? wire::EXEC_ERROR_CANCELLED : (timedOut ? wire::EXEC_ERROR_TIMEOUT : wire::EXEC_ERROR_NONE));
+    result.set_exit_code((timedOut || cancelled) ? -1 : static_cast<std::int32_t>(exitCode));
     result.set_stdout_data(std::move(sink.stdoutData));
     result.set_stderr_data(std::move(sink.stderrData));
     result.set_truncated(sink.truncated);

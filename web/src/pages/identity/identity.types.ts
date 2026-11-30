@@ -15,10 +15,18 @@ export interface TelegramInfo {
   botUsername: string;
   telegramId: string;
 }
+export type ApprovalState =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "consumed"
+  | "cancelled"
+  | "failed"
+  | "expired";
 export interface Approval {
   id: string;
   deviceId: string;
-  state: string;
+  state: ApprovalState;
   writeControl: boolean;
   expiresAt: number;
 }

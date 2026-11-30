@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "common/task_scope.h"
 #include "features/native/native.transport.h"
 #include "ultraterimal/protocol/file.protocol.h"
 
@@ -161,73 +162,56 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
         ~BridgeGuard() { bridge->close(); }
     } guard{bridge};
 
-    ruvia::task_scope scope(context.worker());
-    bool scopeJoined = false;
-    std::exception_ptr scopeFailure;
-    try {
-        scope.spawn([](Connection* sock, std::shared_ptr<FileTransferBridge> br, ruvia::task_scope* sc) -> ruvia::task<void> {
+    co_await runTaskScope(
+        context.worker(),
+        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
+            scope.spawn([](Connection* sock, std::shared_ptr<FileTransferBridge> br, ruvia::task_scope* sc) -> ruvia::task<void> {
+                try {
+                    while (!sc->stop_requested()) {
+                        auto incoming = co_await br->toAgent->second.receive({.stop_token_ = sc->token()});
+                        if (!incoming.has_value()) {
+                            break;
+                        }
+                        co_await sock->binary(std::move(incoming).take_value());
+                    }
+                } catch (...) {
+                }
+                br->close();
+                sock->abort();
+                sc->request_stop();
+            }(&socket, bridge, &scope));
+
             try {
-                while (!sc->stop_requested()) {
-                    auto incoming = co_await br->toAgent->second.receive({.stop_token_ = sc->token()});
-                    if (!incoming.has_value()) {
+                while (!scope.stop_requested()) {
+                    auto msg = co_await [&]() {
+                        if constexpr (requires { socket.read(std::chrono::seconds(90)); }) {
+                            return socket.read(std::chrono::seconds(90));
+                        } else {
+                            return socket.read();
+                        }
+                    }();
+                    if (!msg || !msg->binary()) {
                         break;
                     }
-                    co_await sock->binary(std::move(incoming).take_value());
+                    std::string payload;
+                    if constexpr (requires { msg->takeBytes(); }) {
+                        payload = msg->takeBytes();
+                    } else {
+                        payload.assign(msg->payload());
+                    }
+                    const auto sent = co_await bridge->toHttp.first.send_wait(std::move(payload), {.stop_token_ = scope.token()});
+                    if (!sent.accepted()) {
+                        break;
+                    }
                 }
             } catch (...) {
             }
-            br->close();
-            sock->abort();
-            sc->request_stop();
-        }(&socket, bridge, &scope));
-
-        try {
-            while (!scope.stop_requested()) {
-                auto msg = co_await [&]() {
-                    if constexpr (requires { socket.read(std::chrono::seconds(90)); }) {
-                        return socket.read(std::chrono::seconds(90));
-                    } else {
-                        return socket.read();
-                    }
-                }();
-                if (!msg || !msg->binary()) {
-                    break;
-                }
-                std::string payload;
-                if constexpr (requires { msg->takeBytes(); }) {
-                    payload = msg->takeBytes();
-                } else {
-                    payload.assign(msg->payload());
-                }
-                const auto sent = co_await bridge->toHttp.first.send_wait(std::move(payload), {.stop_token_ = scope.token()});
-                if (!sent.accepted()) {
-                    break;
-                }
-            }
-        } catch (...) {
-        }
-        bridge->close();
-        socket.abort();
-        scope.request_stop();
-        scopeJoined = true;
-        co_await scope.join();
-    } catch (...) {
-        scopeFailure = std::current_exception();
-        bridge->close();
-        socket.abort();
-    }
-    if (!scopeJoined) {
-        scope.request_stop();
-        try {
-            co_await scope.join();
-        } catch (...) {
-            if (!scopeFailure) {
-                scopeFailure = std::current_exception();
-            }
-        }
-    }
-    if (scopeFailure) {
-        std::rethrow_exception(scopeFailure);
-    }
+            bridge->close();
+            socket.abort();
+        },
+        [&] {
+            bridge->close();
+            socket.abort();
+        });
 }
 } // namespace ultraterimal::server

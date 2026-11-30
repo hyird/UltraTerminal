@@ -120,12 +120,16 @@ bool IddSharedCapture::isActiveInSystemMemory() const noexcept {
     if (heartbeat == 0) {
         return false;
     }
-    LARGE_INTEGER now{}, freq{};
-    if (!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+    static const std::int64_t freq = [] {
+        LARGE_INTEGER value{};
+        return QueryPerformanceFrequency(&value) ? value.QuadPart : 0;
+    }();
+    LARGE_INTEGER now{};
+    if (freq <= 0 || !QueryPerformanceCounter(&now)) {
         return false;
     }
     const auto nowTicks = static_cast<std::uint64_t>(now.QuadPart);
-    if (nowTicks > heartbeat && (nowTicks - heartbeat) > static_cast<std::uint64_t>(freq.QuadPart) * 5u) {
+    if (nowTicks > heartbeat && (nowTicks - heartbeat) > static_cast<std::uint64_t>(freq) * 5u) {
         return false;
     }
     return true;
@@ -320,11 +324,6 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
         return false;
     }
 
-    if (sourceSerial == std::numeric_limits<std::uint64_t>::max()) {
-        throw CaptureReset();
-    }
-    ++sourceSerial;
-
     idd::SlotSnapshot meta{};
     bool copiedCleanly = false;
     bool usedDirect = false;
@@ -352,6 +351,13 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
             return false;
         }
 
+        if (sourceSerial == std::numeric_limits<std::uint64_t>::max()) {
+            throw CaptureReset();
+        }
+        // Allocate a fresh serial per conversion attempt so a torn direct-conversion
+        // attempt can never collide with a subsequent frame's YUV cache serial.
+        const std::uint64_t candidateSerial = ++sourceSerial;
+
         const bool sequential = (attempt == 0) && (meta.frameSeq == state_->lastFrameSeq + 1u) && (meta.fullFrame == 0u);
         const std::uint32_t rowBegin = sequential ? std::min(meta.dirtyRowBegin, meta.height) : 0u;
         const std::uint32_t rowEnd = sequential ? std::min(meta.dirtyRowEnd, meta.height) : meta.height;
@@ -362,7 +368,7 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
         frame.rotation = 1; // DXGI_MODE_ROTATION_IDENTITY
         frame.captureTicks = meta.qpcTicks;
         frame.captureEpoch = captureEpoch;
-        frame.sourceSerial = sourceSerial;
+        frame.sourceSerial = candidateSerial;
         frame.dirtyRowBegin = incremental ? rowBegin : 0u;
         frame.dirtyRowEnd = incremental ? rowEnd : meta.height;
         frame.changedPixels = incremental ? meta.changedPixels : static_cast<std::uint64_t>(meta.width) * meta.height;
@@ -378,7 +384,7 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
                 meta.width, meta.height,
                 allowDirectInc ? rowBegin : 0u,
                 allowDirectInc ? rowEnd : meta.height,
-                captureEpoch, sourceSerial, allowDirectInc);
+                captureEpoch, candidateSerial, allowDirectInc);
             if (consumedDirectly) {
                 frame.bgra.clear();
             }
@@ -401,6 +407,8 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         if (slot.writeSeq.load(std::memory_order_acquire) != seq1) {
+            // Invalidate direct incremental tracking so the next attempt writes a full clean frame.
+            state_->lastDirectSeq = 0;
             continue;
         }
         const auto copyEnded = timing ? Clock::now() : Clock::time_point{};
@@ -416,6 +424,7 @@ bool IddSharedCapture::acquireFrame(std::chrono::milliseconds timeout,
     }
 
     if (!copiedCleanly) {
+        state_->lastDirectSeq = 0;
         return false;
     }
     if (usedDirect) {

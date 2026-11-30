@@ -80,6 +80,9 @@ int main() {
     check(!StreamingZipWriter::validArchiveName("/abs/file.txt"), "leading slash rejected");
     check(!StreamingZipWriter::validArchiveName("bad\\slash.txt"), "backslash rejected");
     check(!StreamingZipWriter::validArchiveName("dir/../escape.txt"), "dotdot rejected");
+    check(!StreamingZipWriter::validArchiveName("a//"), "trailing double slash rejected");
+    check(!StreamingZipWriter::validArchiveName("a//b.txt"), "embedded double slash rejected");
+    check(!StreamingZipWriter::validArchiveName("C:/windows/win.ini"), "drive letter segment rejected");
     check(!StreamingZipWriter::validArchiveName("bad\xFFutf8.txt"), "invalid utf8 rejected");
     check(StreamingZipWriter::validArchiveName("root/中文/hello.txt"), "utf8 accepted");
 

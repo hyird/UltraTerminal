@@ -1,19 +1,32 @@
 import type { ultraterimal } from "../../generated/session";
+import { wireInteger } from "./desktop.protocol";
 
-function fnv1a(bytes: Uint8Array): number {
-  let hash = 0x811c9dc5;
+function fnv1a64(bytes: Uint8Array): string {
+  let lo = 0x811c9dc5;
+  let hi = 0x9e3779b9;
   for (let i = 0; i < bytes.length; i++) {
-    hash ^= bytes[i]!;
-    hash = Math.imul(hash, 0x01000193);
+    const b = bytes[i] ?? 0;
+    lo ^= b;
+    lo = Math.imul(lo, 0x01000193);
+    hi ^= b ^ (i & 0xff);
+    hi = Math.imul(hi, 0x01000193);
   }
-  return hash >>> 0;
+  return `${(hi >>> 0).toString(16).padStart(8, "0")}${(lo >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function bytesEqual(a: Uint8ClampedArray, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export class DesktopCursorController {
   private cursorShape: ImageData | null = null;
-  private cursorShapeHash = 0;
+  private cursorShapeHash = "";
   private hotspot = { x: 0, y: 0 };
-  private visible = false;
+  private visible: boolean | null = null;
   private lastAppliedCursor = "";
   private sourceCanvas: HTMLCanvasElement | null = null;
   private sourceContext: CanvasRenderingContext2D | null = null;
@@ -31,47 +44,51 @@ export class DesktopCursorController {
   ) {}
 
   applyUpdate(
-    cursor: ultraterimal.wire.CursorUpdate,
+    cursor: ultraterimal.wire.ICursorUpdate,
     stopped: boolean,
-    integer: (raw: number | { toString(): string }, minimum?: number) => number,
+    integer: (
+      raw: number | { toString(): string } | null | undefined,
+      minimum?: number,
+    ) => number = wireInteger,
   ): void {
     if (!this.writeControl || stopped) return;
-    const rgba = cursor.rgba;
-    const visibleChanged = this.visible !== cursor.visible;
-    this.visible = cursor.visible;
+    const rgba = cursor.rgba ?? new Uint8Array(0);
+    const nextVisible = !!cursor.visible;
+    const visibleChanged = this.visible !== nextVisible;
+    this.visible = nextVisible;
 
     let shapeChanged = false;
     if (rgba.length) {
-      const width = integer(cursor.width, 1);
-      const height = integer(cursor.height, 1);
+      const width = integer(cursor.width ?? 0, 1);
+      const height = integer(cursor.height ?? 0, 1);
+      const hotspotX = cursor.hotspotX ?? 0;
+      const hotspotY = cursor.hotspotY ?? 0;
       if (
         width > 1024 ||
         height > 1024 ||
         rgba.length !== width * height * 4 ||
-        !Number.isInteger(cursor.hotspotX) ||
-        !Number.isInteger(cursor.hotspotY) ||
-        cursor.hotspotX < 0 ||
-        cursor.hotspotY < 0 ||
-        cursor.hotspotX >= width ||
-        cursor.hotspotY >= height
+        !Number.isInteger(hotspotX) ||
+        !Number.isInteger(hotspotY) ||
+        hotspotX < 0 ||
+        hotspotY < 0 ||
+        hotspotX >= width ||
+        hotspotY >= height
       ) {
         throw new Error("Invalid cursor shape");
       }
-      const nextHash = fnv1a(rgba);
-      if (
+      const nextHash = fnv1a64(rgba);
+      const pixelsChanged =
         !this.cursorShape ||
         this.cursorShapeHash !== nextHash ||
         this.cursorShape.width !== width ||
         this.cursorShape.height !== height ||
-        this.hotspot.x !== cursor.hotspotX ||
-        this.hotspot.y !== cursor.hotspotY
+        !bytesEqual(this.cursorShape.data, rgba);
+      if (
+        pixelsChanged ||
+        this.hotspot.x !== hotspotX ||
+        this.hotspot.y !== hotspotY
       ) {
-        if (
-          !this.cursorShape ||
-          this.cursorShapeHash !== nextHash ||
-          this.cursorShape.width !== width ||
-          this.cursorShape.height !== height
-        ) {
+        if (pixelsChanged) {
           this.cursorShape = new ImageData(
             new Uint8ClampedArray(rgba),
             width,
@@ -79,8 +96,8 @@ export class DesktopCursorController {
           );
           this.cursorShapeHash = nextHash;
         }
-        this.hotspot.x = cursor.hotspotX;
-        this.hotspot.y = cursor.hotspotY;
+        this.hotspot.x = hotspotX;
+        this.hotspot.y = hotspotY;
         shapeChanged = true;
       }
     }
@@ -91,7 +108,7 @@ export class DesktopCursorController {
   }
 
   updateLocal(stopped: boolean): void {
-    if (!this.writeControl || stopped) return;
+    if (!this.writeControl || stopped || this.visible === null) return;
     if (!this.visible) {
       if (this.lastAppliedCursor !== "none") {
         this.lastAppliedCursor = "none";
@@ -161,6 +178,9 @@ export class DesktopCursorController {
 
   clear(): void {
     this.cursorDataUrlCache.clear();
+    this.cursorShape = null;
+    this.cursorShapeHash = "";
+    this.visible = null;
     this.lastAppliedCursor = "";
     this.canvas.style.removeProperty("--desktop-cursor");
     this.sourceCanvas = null;

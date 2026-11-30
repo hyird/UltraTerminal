@@ -28,7 +28,8 @@ if(WIN32)
     target_include_directories(ultraterimal-login-serialization PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(ultraterimal-login-serialization PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_compile_options(ultraterimal-login-serialization PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
-    set_target_properties(ultraterimal-login-serialization PROPERTIES STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>")
+    set_target_properties(ultraterimal-login-serialization PROPERTIES CXX_EXTENSIONS OFF STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>")
+    target_link_options(ultraterimal-login-serialization INTERFACE "$<$<CONFIG:Release>:/LTCG>")
     target_link_libraries(ultraterimal-login-serialization PUBLIC ultraterimal::protocol PRIVATE advapi32 secur32 ole32 user32)
     add_library(ultraterimal-login-provider SHARED platform/windows/login_module.runtime.cpp platform/windows/login_module.def)
     target_compile_features(ultraterimal-login-provider PRIVATE cxx_std_23)
@@ -115,24 +116,24 @@ if(WIN32)
     set_source_files_properties(features/desktop/video_color_avx2.protocol.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/GL-")
     set_target_properties(ultraterimal-agent-core PROPERTIES
         STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
-        CXX_EXTENSIONS OFF
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        CXX_EXTENSIONS OFF)
     target_link_options(ultraterimal-agent-core INTERFACE "$<$<CONFIG:Release>:/LTCG>")
     target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_23)
     target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(ultraterimal-agent-core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_compile_options(ultraterimal-agent-core PUBLIC /bigobj /W4 /WX /permissive- /utf-8 /EHsc PRIVATE "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
-    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB
-        PUBLIC ultraterimal::protocol ruvia::core OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_options(ultraterimal-agent-core PRIVATE /bigobj /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
+    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization OpenSSL::SSL OpenSSL::Crypto advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB
+        PUBLIC ultraterimal::protocol ruvia::core)
     add_subdirectory(platform/windows/idd)
     add_executable(ultraterimal-agent main.cpp)
-    target_compile_options(ultraterimal-agent PRIVATE "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
+    set_target_properties(ultraterimal-agent PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME agent)
+    target_compile_options(ultraterimal-agent PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
     target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
     target_link_options(ultraterimal-agent PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>")
-    set_target_properties(ultraterimal-agent PROPERTIES OUTPUT_NAME agent)
 else()
     add_library(ultraterimal-agent-core STATIC
         ${agent_common_sources}
+        platform/linux/posix.transport.cpp
         platform/linux/credential.transport.cpp
         platform/linux/capability.transport.cpp
         platform/linux/exec.transport.cpp
@@ -147,12 +148,16 @@ else()
     target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(ultraterimal-agent-core PRIVATE -Wall -Wextra -Wpedantic -Werror
         "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
-    target_link_libraries(ultraterimal-agent-core PRIVATE ZLIB::ZLIB
-        PUBLIC ultraterimal::protocol ruvia::core OpenSSL::SSL OpenSSL::Crypto pthread)
+    target_link_libraries(ultraterimal-agent-core PRIVATE ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto Threads::Threads
+        PUBLIC ultraterimal::protocol ruvia::core)
     add_executable(ultraterimal-agent main.cpp)
+    set_target_properties(ultraterimal-agent PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME agent)
     target_compile_options(ultraterimal-agent PRIVATE -Wall -Wextra -Wpedantic -Werror
         "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
-    target_link_options(ultraterimal-agent PRIVATE "$<$<CONFIG:Release>:-Wl,--gc-sections,-s>")
+    include(CheckLinkerFlag)
+    check_linker_flag(CXX "-Wl,--icf=safe" ULTRATERIMAL_AGENT_LINKER_SUPPORTS_ICF)
+    target_link_options(ultraterimal-agent PRIVATE
+        "$<$<CONFIG:Release>:-Wl,--gc-sections,-s>"
+        "$<$<AND:$<CONFIG:Release>,$<BOOL:${ULTRATERIMAL_AGENT_LINKER_SUPPORTS_ICF}>>:-Wl,--icf=safe>")
     target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
-    set_target_properties(ultraterimal-agent PROPERTIES OUTPUT_NAME agent)
 endif()

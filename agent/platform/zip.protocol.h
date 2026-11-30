@@ -9,6 +9,7 @@
 #include "ultraterimal/protocol/file.protocol.h"
 
 namespace ultraterimal::agent {
+bool validUtf8(std::string_view text) noexcept;
 
 // OS-independent streaming ZIP64 writer shared by Windows and Linux file transports.
 class StreamingZipWriter {

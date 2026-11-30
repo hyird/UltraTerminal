@@ -1,10 +1,36 @@
 #include "avc.protocol.h"
 
+#include <cstring>
+
 #include <wels/codec_api.h>
 
 #include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::agent {
+namespace {
+std::size_t findNextStartCode(std::span<const std::uint8_t> bytes, std::size_t from) noexcept {
+    const auto* begin = bytes.data();
+    const std::size_t size = bytes.size();
+    std::size_t pos = from;
+    while (pos + 3 <= size) {
+        const auto* zero = static_cast<const std::uint8_t*>(std::memchr(begin + pos, 0, size - pos - 2));
+        if (!zero) {
+            return size;
+        }
+        const auto idx = static_cast<std::size_t>(zero - begin);
+        if (begin[idx + 1] == 0) {
+            if (begin[idx + 2] == 1) {
+                return idx;
+            }
+            if (idx + 4 <= size && begin[idx + 2] == 0 && begin[idx + 3] == 1) {
+                return idx;
+            }
+        }
+        pos = idx + 1;
+    }
+    return size;
+}
+} // namespace
 std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::span<const std::uint8_t> bytes, const std::string& previousCodec) {
     if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes - 1024) {
         return std::unexpected(VideoEncodeError::kFrameTooLarge);
@@ -28,10 +54,7 @@ std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::spa
             return std::unexpected(VideoEncodeError::kCodecFailure);
         }
         const auto payload = at + start;
-        auto end = payload + 1;
-        while (end < bytes.size() && !prefix(end)) {
-            ++end;
-        }
+        const auto end = findNextStartCode(bytes, payload + 1);
         const auto type = bytes[payload] & 31;
         if ((bytes[payload] & 128) || !type || type >= 24) {
             return std::unexpected(VideoEncodeError::kCodecFailure);

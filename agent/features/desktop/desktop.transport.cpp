@@ -294,11 +294,10 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (!message || !self->incoming->acceptValidated(*message)) {
                 throw std::runtime_error("Invalid incoming desktop input");
             }
-            if (message->has_desktop_video_capabilities() && message->desktop_video_capabilities().desktop_optimization_contract() == 2) {
-                if (message->desktop_video_capabilities().continuous_frames()) {
-                    self->browserRequestedContinuous.store(true, std::memory_order_release);
-                }
-                self->browserRequestedV2.store(true, std::memory_order_release);
+            if (message->has_desktop_video_capabilities()) {
+                const bool wantsV2 = message->desktop_video_capabilities().desktop_optimization_contract() == 2;
+                self->browserRequestedContinuous.store(wantsV2 && message->desktop_video_capabilities().continuous_frames(), std::memory_order_release);
+                self->browserRequestedV2.store(wantsV2, std::memory_order_release);
             }
             co_return std::move(*message);
         } catch (...) {

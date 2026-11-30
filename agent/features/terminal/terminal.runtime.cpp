@@ -33,12 +33,14 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     std::uint64_t outgoingSequence = 1;
     std::uint64_t incomingSequence = 1;
     std::uint64_t connectDeadlineGeneration = 0;
+    std::uint64_t exitDrainGeneration = 0;
     std::uint32_t exitCode = 0;
+    asio::steady_timer exitDrainTimer;
     bool stopped = false;
     bool eofSent = false;
 
     State(ruvia::event_loop owner, ConnectionConfig settings, wire::Envelope grant)
-        : loop(std::move(owner)), config(std::move(settings)), sessionOpen(std::move(grant)), sessionId(sessionOpen.session_id()) {
+        : loop(std::move(owner)), config(std::move(settings)), sessionOpen(std::move(grant)), sessionId(sessionOpen.session_id()), exitDrainTimer(loop.executor()) {
         if (sessionOpen.session_open().kind() != wire::SSH || sessionOpen.session_open().channels_size() != 1 ||
             !sessionOpen.session_open().write_control()) {
             throw std::invalid_argument("Invalid terminal session grant");
@@ -53,12 +55,24 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
 
     void stop() {
         stopped = true;
+        ++exitDrainGeneration;
+        exitDrainTimer.cancel();
         if (terminal) {
             terminal->close();
         }
         if (transport) {
             transport->cancel();
         }
+    }
+
+    void armExitDrain() {
+        const auto generation = ++exitDrainGeneration;
+        exitDrainTimer.expires_after(std::chrono::milliseconds(1500));
+        exitDrainTimer.async_wait([self = shared_from_this(), generation](const std::error_code& error) {
+            if (!error && self->exitDrainGeneration == generation) {
+                self->stop();
+            }
+        });
     }
 
     std::string encodeEnvelope(wire::Envelope message) {
@@ -81,13 +95,25 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             while (!stopped) {
                 auto data = co_await terminal->read();
                 if (data.empty()) {
+                    if (stopped) {
+                        break;
+                    }
                     exitCode = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [term = terminal] {
                                     return term ? term->waitExit() : 0u;
                                 }))).take_value());
+                    if (stopped) {
+                        break;
+                    }
                     wire::Envelope exitMessage;
                     exitMessage.mutable_terminal_exit()->set_exit_code(exitCode);
                     co_await transport->sendFramed(encodeEnvelope(std::move(exitMessage)));
                     eofSent = true;
+                    if (terminal) {
+                        terminal->close();
+                        terminal.reset();
+                    }
+                    // Give the peer time to receive terminal_exit and close its side before forcing abort.
+                    armExitDrain();
                     break;
                 }
                 if (data.size() <= kTerminalChunkBytes) {
@@ -127,9 +153,13 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 }
                 incomingSequence = message->sequence();
                 if (message->has_terminal_data()) {
-                    co_await terminal->write(std::move(*message->mutable_terminal_data()->mutable_data()));
+                    if (!eofSent && terminal) {
+                        co_await terminal->write(std::move(*message->mutable_terminal_data()->mutable_data()));
+                    }
                 } else if (message->has_terminal_resize()) {
-                    terminal->resize(message->terminal_resize().columns(), message->terminal_resize().rows());
+                    if (!eofSent && terminal) {
+                        terminal->resize(message->terminal_resize().columns(), message->terminal_resize().rows());
+                    }
                 } else if (message->has_session_close() || message->has_session_error()) {
                     break;
                 } else {
@@ -137,11 +167,19 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 }
             }
         } catch (...) {
+            if (eofSent) {
+                // Peer closed the channel after receiving terminal_exit.
+                ++exitDrainGeneration;
+                exitDrainTimer.cancel();
+                co_return;
+            }
             if (!stopped) {
                 stop();
                 throw;
             }
         }
+        ++exitDrainGeneration;
+        exitDrainTimer.cancel();
         if (!eofSent) {
             stop();
         }
@@ -188,7 +226,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             }
             self->terminal = std::shared_ptr<PlatformTerminal>(PlatformTerminal::spawn(self->loop));
             using namespace asio::experimental::awaitable_operators;
-            co_await (self->writeLoop() || self->readLoop());
+            co_await (self->writeLoop() && self->readLoop());
             result.exitCode = self->exitCode;
             result.terminal.mutable_session_close()->set_reason(self->eofSent ? "terminal_exited" : "closed");
             if (self->eofSent && !self->stopped && self->transport) {

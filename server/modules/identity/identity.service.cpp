@@ -31,9 +31,13 @@ std::string passwordHash(std::string_view password, std::string_view salt, int i
 }
 ruvia::task<std::string> derivePasswordHash(ruvia::context* context, std::string password, std::string salt, int iterations) {
     if (context) {
-        co_return (co_await context->run_blocking([password = std::move(password), salt = std::move(salt), iterations] {
+        auto result = co_await context->run_blocking([password = std::move(password), salt = std::move(salt), iterations] {
             return passwordHash(password, salt, iterations);
-        })).take_value();
+        });
+        if (!result.completed()) {
+            throw std::runtime_error("Password derivation pool unavailable");
+        }
+        co_return std::move(result).take_value();
     }
     co_return passwordHash(password, salt, iterations);
 }
@@ -272,7 +276,6 @@ ruvia::task<void> IdentityService::failTelegramVerification(ruvia::db_executor d
 ruvia::task<bool> IdentityService::verifyConnectionFactor(ruvia::db_transaction& tx, UserIdentity user, std::string code) const {
     const auto rows = co_await actorRows(tx, user);
     if (rows.empty() || dbField<bool>(rows[0]["blocked"])) {
-        co_await tx.rollback();
         co_return false;
     }
     const bool ok = co_await operationProofMatches(tx, rows[0], key_, {}, std::nullopt, code, user, {});
@@ -311,8 +314,14 @@ ruvia::task<std::optional<SecurityChange>> IdentityService::changeSecurity(ruvia
     std::string newSalt;
     std::string newDigest;
     if (action == "password" && newPassword.size() >= 12 && newPassword.size() <= 1024) {
-        newSalt = randomToken();
-        newDigest = co_await derivePasswordHash(context, newPassword, newSalt, 600000);
+        // Avoid spending 600k PBKDF2 iterations on locked accounts or obviously mismatched password proofs.
+        const auto check = co_await db.query("SELECT password_salt,password_hash,password_iterations,login_blocked_until IS NOT NULL AND login_blocked_until>UTC_TIMESTAMP(6) AS blocked FROM users WHERE id=? AND NOT disabled", user.id);
+        const bool likelyAllowed = !check.empty() && !dbField<bool>(check[0]["blocked"]) &&
+                                   (!derived || derivedPasswordMatches(check[0], derived));
+        if (likelyAllowed) {
+            newSalt = randomToken();
+            newDigest = co_await derivePasswordHash(context, newPassword, newSalt, 600000);
+        }
     }
     auto tx = co_await db.begin_transaction(kReadCommitted);
     const auto rows = co_await actorRows(tx, user);

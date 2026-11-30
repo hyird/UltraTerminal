@@ -22,6 +22,7 @@
 
 #include "config/version.config.h"
 #include "connection.transport.h"
+#include "deadline.runtime.h"
 #include "features/file/file.runtime.h"
 #include "features/logging/log.runtime.h"
 #include "features/terminal/terminal.runtime.h"
@@ -105,8 +106,8 @@ class ControlSendQueue {
         message.set_protocol_version(protocol::kVersion);
         message.set_sequence(++outgoingSequence_);
         auto bytes = encodeControl(message);
-        // The in-flight write owns at most one additional control message.
-        if (outbound_.size() >= 32 || queuedBytes_ + bytes.size() > 256 * 1024) {
+        // Bound queued control traffic while allowing concurrent RPC responses.
+        if (outbound_.size() >= 64 || queuedBytes_ + bytes.size() > 1024 * 1024) {
             throw std::runtime_error("Control send queue exhausted");
         }
         queuedBytes_ += bytes.size();
@@ -138,43 +139,52 @@ class ControlSendQueue {
 };
 } // namespace
 
-asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, const ConnectionConfig& config) {
-    DeviceTransport transport(loop, config, protocol::kMaximumControlBytes);
-    auto startup = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
-                        return std::pair(loadCredential(file), detectCapabilities());
-                    }))).take_value());
-    co_await transport.connect(std::move(startup.first));
-    co_await transport.send(encodeControl(makeHello(config, startup.second)));
-    auto responseBytes = co_await transport.receive();
-    if (responseBytes.size() > protocol::kMaximumControlBytes) {
-        throw std::runtime_error("Control response exceeds limit");
+asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, ConnectionConfig config) {
+    auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes);
+    ScopedDeadline deadline(loop.executor());
+    deadline.arm(config.connectTimeout * 2, [transport] { transport->cancel(); });
+    try {
+        auto startup = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
+                            return std::pair(loadCredential(file), detectCapabilities());
+                        }))).take_value());
+        co_await transport->connect(std::move(startup.first));
+        co_await transport->send(encodeControl(makeHello(config, startup.second)));
+        auto responseBytes = co_await transport->receive();
+        if (responseBytes.size() > protocol::kMaximumControlBytes) {
+            throw std::runtime_error("Control response exceeds limit");
+        }
+        auto response = protocol::decodeMessage(responseBytes);
+        if (!response || !response->has_welcome()) {
+            throw std::runtime_error("Gateway did not accept the control handshake");
+        }
+        const auto heartbeatSeconds = response->welcome().heartbeat_seconds();
+        const auto sequence = response->sequence();
+        wire::Envelope heartbeat;
+        heartbeat.set_protocol_version(protocol::kVersion);
+        heartbeat.set_sequence(2);
+        heartbeat.mutable_heartbeat()->set_monotonic_milliseconds(static_cast<unsigned long long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+        auto heartbeatBytes = protocol::encodeMessage(heartbeat);
+        if (!heartbeatBytes) {
+            throw std::runtime_error("Cannot encode heartbeat");
+        }
+        co_await transport->send(std::move(*heartbeatBytes));
+        responseBytes = co_await transport->receive();
+        if (responseBytes.size() > protocol::kMaximumControlBytes) {
+            throw std::runtime_error("Control response exceeds limit");
+        }
+        response = protocol::decodeMessage(responseBytes);
+        if (!response || !response->has_heartbeat() || response->sequence() <= sequence) {
+            throw std::runtime_error("Invalid or replayed heartbeat acknowledgment");
+        }
+        deadline.disarm();
+        co_await transport->close();
+        co_return ControlCheck{heartbeatSeconds};
+    } catch (...) {
+        deadline.disarm();
+        transport->cancel();
+        throw;
     }
-    auto response = protocol::decodeMessage(responseBytes);
-    if (!response || !response->has_welcome()) {
-        throw std::runtime_error("Gateway did not accept the control handshake");
-    }
-    const auto heartbeatSeconds = response->welcome().heartbeat_seconds();
-    const auto sequence = response->sequence();
-    wire::Envelope heartbeat;
-    heartbeat.set_protocol_version(protocol::kVersion);
-    heartbeat.set_sequence(2);
-    heartbeat.mutable_heartbeat()->set_monotonic_milliseconds(static_cast<unsigned long long>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
-    auto heartbeatBytes = protocol::encodeMessage(heartbeat);
-    if (!heartbeatBytes) {
-        throw std::runtime_error("Cannot encode heartbeat");
-    }
-    co_await transport.send(std::move(*heartbeatBytes));
-    responseBytes = co_await transport.receive();
-    if (responseBytes.size() > protocol::kMaximumControlBytes) {
-        throw std::runtime_error("Control response exceeds limit");
-    }
-    response = protocol::decodeMessage(responseBytes);
-    if (!response || !response->has_heartbeat() || response->sequence() <= sequence) {
-        throw std::runtime_error("Invalid or replayed heartbeat acknowledgment");
-    }
-    co_await transport.close();
-    co_return ControlCheck{heartbeatSeconds};
 }
 struct ControlRuntime::State : std::enable_shared_from_this<State> {
     ruvia::event_loop loop;
@@ -205,6 +215,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     AgentLogBuffer logs{std::to_string(random()) + "-" + std::to_string(random())};
     bool logsSupported = false, logPending = false, connectionFailureLogged = false;
     bool updating = false, startupUpdateChecked = false;
+    std::chrono::steady_clock::time_point updatingSince{};
     bool started = false, stopping = false, ended = false, heartbeatPending = false;
     unsigned heartbeatSeconds = 0;
 
@@ -218,7 +229,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
 
     void log(wire::AgentLog::Event event, std::string sessionId = {}, std::uint32_t exitCode = 0, bool forcedExit = false, const wire::DesktopFault* fault = nullptr) {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        logs.append(event, static_cast<std::uint64_t>(now), std::move(sessionId), exitCode, forcedExit, fault);
+        logs.append(event, static_cast<std::uint64_t>(std::max<std::int64_t>(1, now)), std::move(sessionId), exitCode, forcedExit, fault);
     }
     void connectionFailure(wire::AgentLog::Event event) {
         if (!stopping && !connectionFailureLogged) {
@@ -350,31 +361,39 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         }
     }
     asio::awaitable<void> logLoop() {
-        while (!ended) {
-            // The durable update result is a recovery record, not a local log.
-            if (!startupUpdateChecked || updating) {
-                try {
-                    const auto result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [root = desktopExecutable.parent_path()] { return takeAgentUpdateResult(root); }))).take_value());
-                    startupUpdateChecked = true;
-                    if (result) {
-                        updating = false;
-                        log(*result == 0 || *result == 3010 ? wire::AgentLog::UPDATE_COMPLETED : wire::AgentLog::UPDATE_FAILED, {}, *result);
+        try {
+            while (!ended) {
+                // The durable update result is a recovery record, not a local log.
+                if (!startupUpdateChecked || updating) {
+                    try {
+                        const auto result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [root = desktopExecutable.parent_path()] { return takeAgentUpdateResult(root); }))).take_value());
+                        startupUpdateChecked = true;
+                        if (result) {
+                            updating = false;
+                            log(*result == 0 || *result == 3010 ? wire::AgentLog::UPDATE_COMPLETED : wire::AgentLog::UPDATE_FAILED, {}, *result);
+                        } else if (updating && std::chrono::steady_clock::now() - updatingSince >= std::chrono::minutes(20)) {
+                            updating = false;
+                            log(wire::AgentLog::UPDATE_FAILED);
+                        }
+                    } catch (const std::exception&) { /* Retry if the bounded settings pool is busy. */
                     }
-                } catch (const std::exception&) { /* Retry if the bounded settings pool is busy. */
                 }
-            }
-            // Never fill the control queue with diagnostics. One acknowledged batch at a time.
-            if (logsSupported && !logPending && sendQueue.empty()) {
-                if (const auto* batch = logs.next()) {
-                    wire::Envelope message;
-                    *message.mutable_agent_logs() = *batch;
-                    enqueue(std::move(message));
-                    logPending = true;
+                // Never fill the control queue with diagnostics. One acknowledged batch at a time.
+                if (logsSupported && !logPending && sendQueue.empty()) {
+                    if (const auto* batch = logs.next()) {
+                        wire::Envelope message;
+                        *message.mutable_agent_logs() = *batch;
+                        enqueue(std::move(message));
+                        logPending = true;
+                    }
                 }
+                logTimer.expires_after(std::chrono::seconds(1));
+                std::error_code error;
+                co_await logTimer.async_wait(asio::redirect_error(asio::use_awaitable, error));
             }
-            logTimer.expires_after(std::chrono::seconds(1));
-            std::error_code error;
-            co_await logTimer.async_wait(asio::redirect_error(asio::use_awaitable, error));
+        } catch (...) {
+            disconnect();
+            throw;
         }
     }
     asio::awaitable<void> heartbeatLoop() {
@@ -396,27 +415,37 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
-    asio::awaitable<bool> handleUpdateAndLogs(wire::Envelope& message) {
+    bool handleUpdateAndLogs(wire::Envelope& message) {
         if (message.has_agent_update()) {
-            if (!updating) {
-                bool launched = false;
-                try {
-                    launched = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [path = desktopExecutable, update = message.agent_update()] { return launchAgentUpdate(path, update); }))).take_value());
-                } catch (const std::exception&) {
-                }
-                updating = launched;
-                log(launched ? wire::AgentLog::UPDATE_STARTED : wire::AgentLog::UPDATE_FAILED);
+            if (!updating && !desktopExecutable.empty()) {
+                updating = true;
+                updatingSince = std::chrono::steady_clock::now();
+                auto self = shared_from_this();
+                auto update = std::move(*message.mutable_agent_update());
+                spawnTrackedTask(&State::activeSystemOps, loop, [self, update = std::move(update)]() mutable -> asio::awaitable<void> {
+                    bool launched = false;
+                    try {
+                        launched = ((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), [path = self->desktopExecutable, update = std::move(update)] {
+                                        return launchAgentUpdate(path, update);
+                                    }))).take_value());
+                    } catch (const std::exception&) {
+                    }
+                    if (!launched) {
+                        self->updating = false;
+                    }
+                    self->log(launched ? wire::AgentLog::UPDATE_STARTED : wire::AgentLog::UPDATE_FAILED);
+                });
             }
-            co_return true;
+            return true;
         }
         if (message.has_agent_log_ack()) {
             if (!logsSupported || !logPending || !logs.acknowledge(message.agent_log_ack().sequence())) {
                 throw std::runtime_error("Unexpected log acknowledgment");
             }
             logPending = false;
-            co_return true;
+            return true;
         }
-        co_return false;
+        return false;
     }
     bool handleSystemRpc(wire::Envelope& message) {
         if (message.has_windows_login_request()) {
@@ -533,8 +562,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             auto req = std::move(*message.mutable_exec_command_request());
             const auto requestId = req.request_id();
             dispatchBlockingRpc(
-                &State::activeExecCommands, 6,
-                [req = std::move(req)]() mutable { return runPlatformExec(req); },
+                &State::activeExecCommands, 3,
+                [req = std::move(req), cancelToken = stopSource.token()]() mutable { return runPlatformExec(req, std::move(cancelToken)); },
                 [](wire::ExecCommandResult result) {
                     wire::Envelope response;
                     *response.mutable_exec_command_result() = std::move(result);
@@ -664,7 +693,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                     throw std::runtime_error("Invalid or replayed control message");
                 }
                 incomingSequence = message->sequence();
-                if (!(co_await handleUpdateAndLogs(*message)) &&
+                if (!handleUpdateAndLogs(*message) &&
                     !handleSystemRpc(*message) &&
                     !handleFileMessage(*message) &&
                     !handleExecAndDesktopTool(*message) &&
@@ -690,7 +719,18 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 return;
             }
             auto sessionLoop = loopPool ? loopPool->loop_for(message.session_id()) : loop;
-            auto runtime = std::make_shared<TerminalSession>(sessionLoop, config, message);
+            std::shared_ptr<TerminalSession> runtime;
+            try {
+                runtime = std::make_shared<TerminalSession>(sessionLoop, config, message);
+            } catch (const std::invalid_argument&) {
+                wire::Envelope response;
+                response.set_session_id(message.session_id());
+                response.mutable_session_error()->set_code("invalid_session");
+                response.mutable_session_error()->set_message("Invalid terminal session grant");
+                enqueue(std::move(response));
+                ++statistics.rejectedSessions;
+                return;
+            }
             terminalSessions.emplace(message.session_id(), runtime);
             ++activeSessionTasks;
             ++statistics.startedSessions;

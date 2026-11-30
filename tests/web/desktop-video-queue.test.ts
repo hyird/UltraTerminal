@@ -9,7 +9,7 @@ import {
   maximumPendingVideoFrames,
   maximumSubmittedDecodeFrames,
   videoDecodeSlotTimeoutMilliseconds,
-} from "../../web/src/sessions/desktop/video-queue.session";
+} from "../../web/src/sessions/desktop/video_queue.session";
 
 const feedback = ultraterimal.wire.QualityFeedback;
 

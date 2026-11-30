@@ -1,7 +1,8 @@
 import { LoadingSkeleton } from "../../components/loading";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Avatar, Button, Card, Chip, toast } from "@heroui/react";
 import QRCode from "qrcode";
+import { copyText } from "../../lib/clipboard";
 import { Page } from "../../layout/page";
 import {
   Dialog,
@@ -44,13 +45,14 @@ export function SecurityPage() {
   const [action, setAction] = useState<Action | null>(null);
   const [recovery, setRecovery] = useState<string[]>([]);
   const [binding, setBinding] = useState("");
+  const liveTelegramReceivedRef = useRef(false);
   useEffect(() => {
     let live = true;
     Promise.all([securityInfo(), loadTelegram()])
       .then(([s, t]) => {
         if (live) {
           setSecurity(s);
-          setTelegram(t);
+          if (!liveTelegramReceivedRef.current) setTelegram(t);
         }
       })
       .catch((error) => {
@@ -65,6 +67,7 @@ export function SecurityPage() {
   }, []);
   useEffect(() => {
     if (!liveTelegram) return;
+    liveTelegramReceivedRef.current = true;
     setTelegram(liveTelegram);
     if (liveTelegram.telegramId) setBinding("");
   }, [liveTelegram]);
@@ -210,10 +213,10 @@ export function SecurityPage() {
             <Button
               variant="outline"
               onPress={() =>
-                void navigator.clipboard
-                  .writeText(recovery.join("\n"))
-                  .then(() => toast.success("已复制恢复码"))
-                  .catch(() => toast.danger("无法复制，请手动保存"))
+                void copyText(recovery.join("\n")).then((ok) => {
+                  if (ok) toast.success("已复制恢复码");
+                  else toast.danger("无法复制，请手动保存");
+                })
               }
             >
               复制恢复码

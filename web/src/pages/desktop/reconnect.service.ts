@@ -6,11 +6,17 @@ import {
   openDesktop,
 } from "../devices/device.service";
 
+const kMaxReconnectAttempts = 20;
+
 export class DesktopReconnect {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
   private running = false;
   private released = false;
+  private pausedForHidden = false;
+  private attempts = 0;
+  private readonly visibilityController = new AbortController();
+
   constructor(
     private readonly sessionId: string,
     private readonly deviceId: string,
@@ -22,10 +28,38 @@ export class DesktopReconnect {
     ) => void,
     private readonly status: (message: string) => void,
     private readonly verification: (method: "totp" | "telegram") => void,
-  ) {}
+    private readonly maxAttempts = kMaxReconnectAttempts,
+  ) {
+    if (typeof document !== "undefined") {
+      document.addEventListener(
+        "visibilitychange",
+        () => {
+          if (this.stopped) return;
+          if (!document.hidden && this.pausedForHidden) {
+            this.pausedForHidden = false;
+            this.start();
+          }
+        },
+        { signal: this.visibilityController.signal },
+      );
+    }
+  }
   start() {
     if (this.stopped) return;
     clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.attempts >= this.maxAttempts) {
+      this.status("多次自动重连失败，请手动重新连接");
+      this.stop();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      this.pausedForHidden = true;
+      this.status("连接已断开，返回页面后自动重连…");
+      return;
+    }
+    this.pausedForHidden = false;
+    this.attempts++;
     this.failures = Math.min(this.failures + 1, 6);
     const delay = Math.min(30000, 1000 * 2 ** (this.failures - 1));
     this.status(`连接已断开，${delay / 1000} 秒后自动重连…`);
@@ -34,6 +68,8 @@ export class DesktopReconnect {
   async resume(code?: string, approvalId?: string) {
     if (this.stopped || this.running) return;
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.pausedForHidden = false;
     this.running = true;
     try {
       if (!this.released) {
@@ -72,7 +108,7 @@ export class DesktopReconnect {
         await closeDesktop(ticket.id).catch(() => {});
         return;
       }
-      this.stopped = true;
+      this.stop();
       this.connected(ticket, this.failures);
     } catch (error) {
       if (this.stopped) return;
@@ -110,6 +146,9 @@ export class DesktopReconnect {
   }
   stop() {
     this.stopped = true;
+    this.pausedForHidden = false;
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.visibilityController.abort();
   }
 }

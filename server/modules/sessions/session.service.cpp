@@ -53,6 +53,9 @@ struct EndedSessionRow {
 };
 ruvia::task<std::vector<EndedSessionRow>> endSessions(ruvia::db_transaction& tx, ruvia::db_rows rows, std::string reason, bool success = false) {
     std::vector<EndedSessionRow> ended;
+    if (rows.empty()) {
+        co_return ended;
+    }
     ended.reserve(rows.size());
     for (const auto& row : rows) {
         ended.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbField<std::string>(row[2])});

@@ -36,7 +36,11 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
             co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can update its Agent"});
         }
         stage = "release_lookup";
-        const auto release = ((co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform = found->platform] { return agentRelease(root, platform); })).take_value());
+        auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform = found->platform] { return agentRelease(root, platform); });
+        if (!releaseResult.completed()) {
+            co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+        }
+        const auto release = std::move(releaseResult).take_value();
         if (!release) {
             co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
         }
@@ -123,7 +127,11 @@ ruvia::task<ruvia::http_response> DeviceController::installManifest(ruvia::conte
     if (!authorized) {
         co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
-    const auto release = ((co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); })).take_value());
+    auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); });
+    if (!releaseResult.completed()) {
+        co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+    }
+    const auto release = std::move(releaseResult).take_value();
     if (!release) {
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
     }
@@ -153,7 +161,11 @@ ruvia::task<ruvia::http_response> DeviceController::installPackage(ruvia::contex
     if (!authorized) {
         co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
-    const auto release = ((co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); })).take_value());
+    auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); });
+    if (!releaseResult.completed()) {
+        co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+    }
+    const auto release = std::move(releaseResult).take_value();
     if (!release || (!expectedSha256.empty() && release->update.sha256() != expectedSha256)) {
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Requested Agent package is unavailable"});
     }
@@ -171,7 +183,7 @@ ruvia::task<ruvia::http_response> DeviceController::rename(ruvia::context& conte
     if (!updated) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can rename an active device"});
     }
-    publishClusterStatus(runtime, "d:" + device);
+    publishClusterStatus(runtime, "o:" + device);
     DeviceRenameResponse response;
     response.set<"id">(device).set<"name">(name);
     co_return jsonResponse(context, response);
@@ -187,7 +199,7 @@ ruvia::task<ruvia::http_response> DeviceController::transferOwner(ruvia::context
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "owner_transfer_rejected", .message_ = "Owner transfer rejected"});
     }
     co_await revalidateAccess(context);
-    publishClusterStatus(runtime, "d:" + device);
+    publishClusterStatus(runtime, "v:" + device + ":" + owner);
     publishClusterStatus(runtime, "u:*");
     DeviceTransferOwnerResponse response;
     response.set<"id">(device).set<"owner_id">(owner);
@@ -207,7 +219,7 @@ ruvia::task<ruvia::http_response> DeviceController::remove(ruvia::context& conte
         closeDesktopSession(runtime, id, DesktopCloseReason::kDeviceDeleted);
         closeTerminalSession(runtime, id, TerminalCloseReason::kDeviceDeleted);
     }
-    publishClusterStatus(runtime, "d:" + device);
+    publishClusterStatus(runtime, "o:" + device);
     publishClusterStatus(runtime, "u:*");
     DeviceDeleteResponse response;
     response.set<"id">(device).set<"deleted">(true);
@@ -324,10 +336,15 @@ ruvia::task<ruvia::http_response> DeviceController::restartStatus(ruvia::context
 }
 ruvia::task<ruvia::http_response> DeviceController::enrollment(ruvia::context& context, const DeviceEnrollmentRequest& body) {
     const auto id = textValue(body.get<"device_id">());
-    if (!protocol::validPlatform(body.get<"platform">().view())) {
+    const auto requestedPlatform = body.get<"platform">().view();
+    if (!protocol::validPlatform(requestedPlatform)) {
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
+    const auto storedPlatform = co_await runtime.devices.platform(context.db(), id);
+    if (storedPlatform && *storedPlatform != requestedPlatform) {
+        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "platform_mismatch", .message_ = "Requested platform does not match device platform"});
+    }
     const auto code = co_await runtime.devices.createEnrollment(context.db(), context.request_state<UserIdentity>().id, id);
     if (!code) {
         if (code.error() == EnrollmentCreateError::kLimitReached) {
@@ -364,7 +381,7 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "User account unavailable"});
     }
     const auto& device = *created;
-    publishClusterStatus(runtime, "d:" + device.id);
+    publishClusterStatus(runtime, "v:" + device.id + ":" + context.request_state<UserIdentity>().id);
     DeviceCreateResponse response;
     response.set<"id">(device.id)
         .set<"name">(device.name)

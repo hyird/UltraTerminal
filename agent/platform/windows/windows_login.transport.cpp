@@ -65,17 +65,6 @@ struct TemporaryFile {
         }
     }
 };
-void restrictAccess(const std::filesystem::path& path) {
-    PSECURITY_DESCRIPTOR raw = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)(A;;FA;;;OW)", SDDL_REVISION_1, &raw, nullptr)) {
-        throw std::runtime_error("Cannot create Windows credential permissions");
-    }
-    const auto release = [](void* value) { LocalFree(value); };
-    const std::unique_ptr<void, decltype(release)> descriptor(raw, release);
-    if (!SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, raw)) {
-        throw std::runtime_error("Cannot protect Windows credential permissions");
-    }
-}
 void save(const std::filesystem::path& path, std::string_view bytes) {
     std::array<unsigned char, 16> random{};
     if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
@@ -88,7 +77,6 @@ void save(const std::filesystem::path& path, std::string_view bytes) {
     }
     TemporaryFile temporary{std::filesystem::path(path.wstring() + suffix)};
     saveCredential(temporary.path, bytes);
-    restrictAccess(temporary.path);
     if (!MoveFileExW(temporary.path.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)) {
         throw std::runtime_error("Cannot save Windows credential file");
     }

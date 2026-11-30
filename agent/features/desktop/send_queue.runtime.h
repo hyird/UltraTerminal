@@ -42,7 +42,8 @@ class DesktopSendQueue {
           space_(ruvia::make_channel<bool>(std::move(worker), {.capacity_ = 1})), capacity_(capacity), maximumBytes_(maximumBytes) {}
     // Best effort diagnostics never suspend a video writer for control space.
     bool trySend(wire::Envelope message, bool samplePipeline = false, std::uint32_t optimizationContract = 0) {
-        return enqueue(std::move(message), samplePipeline, Clock::now(), optimizationContract);
+        const auto bytes = message.ByteSizeLong();
+        return enqueueWithBytes(std::move(message), bytes, samplePipeline, Clock::now(), optimizationContract);
     }
     ruvia::task<bool> send(wire::Envelope message, bool samplePipeline = false, std::uint32_t optimizationContract = 0) {
         const auto receivedAt = Clock::now();
@@ -55,7 +56,7 @@ class DesktopSendQueue {
                 co_return false;
             }
         }
-        co_return enqueue(std::move(message), samplePipeline, receivedAt, optimizationContract);
+        co_return enqueueWithBytes(std::move(message), bytes, samplePipeline, receivedAt, optimizationContract);
     }
     ruvia::task<std::optional<Entry>> receive() {
         auto received = co_await queue_.second.receive();
@@ -82,8 +83,7 @@ class DesktopSendQueue {
     }
 
   private:
-    bool enqueue(wire::Envelope message, bool samplePipeline, Clock::time_point receivedAt, std::uint32_t optimizationContract) {
-        const auto bytes = message.ByteSizeLong();
+    bool enqueueWithBytes(wire::Envelope message, std::size_t bytes, bool samplePipeline, Clock::time_point receivedAt, std::uint32_t optimizationContract) {
         if (closed_ || count_ >= capacity_ || bytes > maximumBytes_ - bytes_) {
             return false;
         }

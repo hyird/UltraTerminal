@@ -349,8 +349,15 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
                 if (allOk) {
                     const auto elapsed = DesktopVideoStages::microseconds(convertStarted, VideoClock::now());
                     deferred.stages.prepareCpu = std::min(60000000u, deferred.stages.prepareCpu.value_or(0) + elapsed);
+                } else {
+                    self->worker->resetYuvSlotMetadata(deferred.yuvSlot);
                 }
                 preconverted = allOk;
+            }
+            if (preconverted) {
+                // Commit YUV slot metadata BEFORE launching concurrent prefetchCapture() + encodeDeferred()
+                // so prefetchCapture() reads immutable alternate-slot metadata with zero data race.
+                self->worker->commitDeferredYuvMetadata(deferred);
             }
             // Overlap next frame's DXGI capture + direct I420 conversion into the
             // alternate YUV buffer while OpenH264 encodes the current YUV buffer.
@@ -360,12 +367,12 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
                 std::promise<void> doneSignal;
                 self->pendingPrefetchDone = doneSignal.get_future().share();
                 try {
-                    self->pendingPrefetch.emplace(startOnPool(self->loop.worker(), self->pool, [owned = self->worker, nextYuvSlot, width = deferred.width, height = deferred.height, epoch = deferred.sourceEpoch, doneSignal = std::move(doneSignal)]() mutable {
+                    self->pendingPrefetch.emplace(startOnPool(self->loop.worker(), self->pool, [owned = self->worker, nextYuvSlot, width = deferred.width, height = deferred.height, epoch = deferred.sourceEpoch, pixelFormat = deferred.pixelFormat, doneSignal = std::move(doneSignal)]() mutable {
                         struct SignalGuard {
                             std::promise<void>& signal;
                             ~SignalGuard() { signal.set_value(); }
                         } guard{doneSignal};
-                        return owned->prefetchCapture(nextYuvSlot, width, height, epoch);
+                        return owned->prefetchCapture(nextYuvSlot, width, height, epoch, pixelFormat);
                     }));
                 } catch (...) {
                     self->pendingPrefetchDone = {};

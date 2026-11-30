@@ -528,11 +528,27 @@ class MftPipeline {
                 const bool mftProvides = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
                 ComPtr<IMFSample> callerSample;
                 if (!mftProvides) {
-                    require(runtime.createSample(&callerSample));
-                    ComPtr<IMFMediaBuffer> outBuffer;
                     const auto outSize = std::max<DWORD>(info.cbSize, 1024u * 1024u);
-                    require(runtime.createBuffer(outSize, &outBuffer));
-                    require(callerSample->AddBuffer(outBuffer.Get()));
+                    bool reusable = false;
+                    if (callerSample_ && callerOutBuffer_ && callerOutSize_ >= outSize) {
+                        callerSample_->AddRef();
+                        const ULONG sampleRefs = callerSample_->Release();
+                        callerOutBuffer_->AddRef();
+                        const ULONG bufferRefs = callerOutBuffer_->Release();
+                        reusable = (sampleRefs == 1 && bufferRefs == 1);
+                    }
+                    if (!reusable) {
+                        callerSample_.Reset();
+                        callerOutBuffer_.Reset();
+                        callerOutSize_ = 0;
+                        require(runtime.createSample(&callerSample_));
+                        require(runtime.createBuffer(outSize, &callerOutBuffer_));
+                        require(callerSample_->AddBuffer(callerOutBuffer_.Get()));
+                        callerOutSize_ = outSize;
+                    } else {
+                        require(callerOutBuffer_->SetCurrentLength(0));
+                    }
+                    callerSample = callerSample_;
                 }
                 MFT_OUTPUT_DATA_BUFFER output{};
                 output.dwStreamID = outputId_;
@@ -575,10 +591,19 @@ class MftPipeline {
             }
             MediaEncodedFrame frame{{}, timestampMicroseconds, false};
             require(encoded->Lock(&data, nullptr, nullptr));
+            struct UnlockGuard {
+                IMFMediaBuffer* buffer = nullptr;
+                ~UnlockGuard() {
+                    if (buffer) {
+                        (void)buffer->Unlock();
+                    }
+                }
+            } unlockGuard{encoded.Get()};
             frame.bytes.resize_and_overwrite(length, [data, length](char* dst, std::size_t) noexcept {
                 std::memcpy(dst, data, length);
                 return length;
             });
+            unlockGuard.buffer = nullptr;
             require(encoded->Unlock());
             UINT32 clean = 0;
             sample->GetUINT32(MFSampleExtension_CleanPoint, &clean);
@@ -594,6 +619,12 @@ class MftPipeline {
                 events_->stop();
             }
             return std::unexpected(static_cast<HRESULT>(error.code().value()));
+        } catch (const std::exception&) {
+            failed_ = true;
+            if (events_) {
+                events_->stop();
+            }
+            return std::unexpected(E_FAIL);
         }
     }
 
@@ -638,6 +669,9 @@ class MftPipeline {
     ActivationOwner activation_;
     ComPtr<IMFTransform> transform_;
     ComPtr<ICodecAPI> codec_;
+    ComPtr<IMFSample> callerSample_;
+    ComPtr<IMFMediaBuffer> callerOutBuffer_;
+    DWORD callerOutSize_ = 0;
     std::unique_ptr<MediaEvents> events_;
     DWORD inputId_ = 0, outputId_ = 0;
     unsigned inputCredits_ = 0;

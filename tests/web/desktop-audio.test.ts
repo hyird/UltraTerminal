@@ -182,7 +182,7 @@ function audioHarness(
     "EncodedAudioChunk",
     class {
       timestamp: number;
-      data: BufferSource;
+      data: AllowSharedBufferSource;
       constructor(init: EncodedAudioChunkInit) {
         this.timestamp = init.timestamp;
         this.data = init.data;
@@ -244,25 +244,26 @@ test("DesktopAudioPlayer handles autoplay unlock, gapless scheduling, drift drop
       channels: 2,
     });
     expect(h.decoders).toHaveLength(1);
+    const decoder = h.decoders[0]!;
     player.decodeFrame(new Uint8Array([1, 2, 3]), 20000);
-    expect(h.decoders[0].chunks).toHaveLength(1);
+    expect(decoder.chunks).toHaveLength(1);
 
-    const out1 = h.decoders[0].emitOutput(48000, 2, 960, "f32-planar", 0.25);
-    const out2 = h.decoders[0].emitOutput(48000, 2, 960, "s16", 0.5);
+    const out1 = decoder.emitOutput(48000, 2, 960, "f32-planar", 0.25);
+    const out2 = decoder.emitOutput(48000, 2, 960, "s16", 0.5);
     expect(out1.closedCount).toBe(1);
     expect(out2.closedCount).toBe(1);
 
-    const ctx = h.contexts[0];
+    const ctx = h.contexts[0]!;
     expect(ctx.sources).toHaveLength(2);
-    expect(ctx.sources[0].startedAt).toBeCloseTo(1.04, 6);
-    expect(ctx.sources[1].startedAt).toBeCloseTo(1.06, 6);
-    expect(ctx.sources[0].buffer?.channels[0][0]).toBeCloseTo(0.25, 5);
-    expect(ctx.sources[0].buffer?.channels[1][0]).toBeCloseTo(0.35, 5);
-    expect(ctx.sources[1].buffer?.channels[0][0]).toBeCloseTo(0.5, 4);
+    expect(ctx.sources[0]!.startedAt).toBeCloseTo(1.04, 6);
+    expect(ctx.sources[1]!.startedAt).toBeCloseTo(1.06, 6);
+    expect(ctx.sources[0]!.buffer?.channels[0]![0]).toBeCloseTo(0.25, 5);
+    expect(ctx.sources[0]!.buffer?.channels[1]![0]).toBeCloseTo(0.35, 5);
+    expect(ctx.sources[1]!.buffer?.channels[0]![0]).toBeCloseTo(0.5, 4);
 
     // Push playback schedule beyond +160 ms lead to verify drift drop.
     for (let i = 0; i < 10; i++) {
-      h.decoders[0].emitOutput(48000, 2, 960);
+      decoder.emitOutput(48000, 2, 960);
     }
     expect(ctx.sources.length).toBeLessThanOrEqual(7);
 
@@ -285,7 +286,7 @@ test("DesktopAudioPlayer handles autoplay unlock, gapless scheduling, drift drop
 
     player.stop();
     expect(ctx.closed).toBe(true);
-    expect(h.decoders[0].closed).toBe(true);
+    expect(decoder.closed).toBe(true);
   } finally {
     h.restore();
   }

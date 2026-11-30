@@ -47,11 +47,9 @@ std::wstring currentUserSidString() {
     }
     std::vector<std::byte> buf(size);
     requireWin32(GetTokenInformation(tokenGuard.get(), TokenUser, buf.data(), size, &size), "GetTokenInformation");
-    LPWSTR rawSid = nullptr;
-    requireWin32(ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buf.data())->User.Sid, &rawSid), "ConvertSidToStringSidW");
-    std::wstring sid(rawSid);
-    LocalFree(rawSid);
-    return sid;
+    UniqueLocalMem<wchar_t> rawSid;
+    requireWin32(ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buf.data())->User.Sid, rawSid.put()), "ConvertSidToStringSidW");
+    return std::wstring(rawSid.get());
 }
 
 std::pair<UniqueHandle, UniqueHandle> createOverlappedPipePair(bool agentWritesToChild) {
@@ -180,20 +178,21 @@ class WindowsTerminal final : public PlatformTerminal {
             requireWin32(FALSE, "ResumeThread");
         }
 
-        output_.assign(agentWrite.release());
-        input_.assign(agentRead.release());
+        output_.assign(agentWrite.get());
+        agentWrite.release();
+        input_.assign(agentRead.get());
+        agentRead.release();
     }
 
     ~WindowsTerminal() override { close(); }
 
     asio::awaitable<std::string> read() override {
-        std::array<char, 16384> buffer;
         asio::error_code ec;
-        const auto count = co_await input_.async_read_some(asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, ec));
+        const auto count = co_await input_.async_read_some(asio::buffer(readBuffer_), asio::redirect_error(asio::use_awaitable, ec));
         if (ec || count == 0) {
             co_return std::string{};
         }
-        co_return std::string(buffer.data(), count);
+        co_return std::string(readBuffer_.data(), count);
     }
 
     asio::awaitable<void> write(std::string bytes) override {
@@ -260,6 +259,7 @@ class WindowsTerminal final : public PlatformTerminal {
     std::mutex mutex_;
     asio::windows::stream_handle input_;
     asio::windows::stream_handle output_;
+    std::array<char, 16384> readBuffer_{};
     ScopedPseudoConsole console_;
     UniqueHandle job_;
     UniqueHandle process_;

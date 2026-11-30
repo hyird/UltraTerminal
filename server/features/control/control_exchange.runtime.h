@@ -238,6 +238,7 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto started = std::chrono::steady_clock::now();
     std::string_view closeReason = "peer_closed";
+    std::vector<std::string> dispatchedRestarts;
     co_await runTaskScope(
         context.worker(),
         [&](ruvia::task_scope& scope) -> ruvia::task<void> {
@@ -250,18 +251,7 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
                     closeReason = "read_or_storage_failed";
                 }
             }
-            const auto dispatchedRestarts = connection->restartOperations();
-            lease.detach();
-            for (const auto& operationId : dispatchedRestarts) {
-                wire::WindowsRestartResult unknown;
-                unknown.set_operation_id(operationId);
-                unknown.set_status(wire::WindowsRestartResult::UNKNOWN);
-                try {
-                    (void)co_await runtime.devices.applyRestartResult(context.db(), device, unknown);
-                } catch (const std::exception&) { /* Pending operations expire conservatively if storage is unavailable. */
-                }
-            }
-            publishClusterStatus(runtime, "o:" + device.id);
+            dispatchedRestarts = connection->restartOperations();
         },
         [&] {
             connection->close();
@@ -269,9 +259,22 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
         });
     log::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, context.transport_close_cause(),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+    // Complete DB cleanup while retaining the closed controlConnections slot so a
+    // fast reconnect cannot open new sessions before disconnectDevice() runs.
+    for (const auto& operationId : dispatchedRestarts) {
+        wire::WindowsRestartResult unknown;
+        unknown.set_operation_id(operationId);
+        unknown.set_status(wire::WindowsRestartResult::UNKNOWN);
+        try {
+            (void)co_await runtime.devices.applyRestartResult(context.db(), device, unknown);
+        } catch (const std::exception&) { /* Pending operations expire conservatively if storage is unavailable. */
+        }
+    }
     try {
         co_await runtime.sessions.disconnectDevice(context.db(), device);
     } catch (const std::exception&) { /* Recovery on the next HELLO or gateway restart closes stale database sessions. */
     }
+    lease.detach();
+    publishClusterStatus(runtime, "o:" + device.id);
 }
 } // namespace ultraterimal::server

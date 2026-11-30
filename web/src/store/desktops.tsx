@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type ReactNode,
@@ -17,6 +18,7 @@ import {
   openDesktop,
   openTerminal,
 } from "../pages/devices/device.service";
+import { useDevices } from "./devices";
 
 export type SessionEntry =
   | {
@@ -54,13 +56,125 @@ interface DesktopState {
   replace: (id: string, ticket: DesktopTicket, failures: number) => void;
   markTerminalEnded: (id: string) => void;
 }
+
+interface SessionReducerState {
+  entries: SessionEntry[];
+  active: string;
+}
+
+type SessionAction =
+  | { type: "activate"; id: string }
+  | { type: "add-desktop"; device: Device; ticket: DesktopTicket }
+  | { type: "add-terminal"; device: Device; ticket: TerminalTicket }
+  | { type: "close"; id: string }
+  | { type: "replace"; id: string; ticket: DesktopTicket; failures: number }
+  | { type: "mark-terminal-ended"; id: string };
+
+function sessionReducer(
+  state: SessionReducerState,
+  action: SessionAction,
+): SessionReducerState {
+  switch (action.type) {
+    case "activate":
+      return state.active === action.id
+        ? state
+        : { ...state, active: action.id };
+    case "add-desktop":
+      return {
+        entries: [
+          ...state.entries,
+          {
+            kind: "desktop",
+            tabKey: action.ticket.id,
+            device: action.device,
+            ticket: action.ticket,
+          },
+        ],
+        active: action.ticket.id,
+      };
+    case "add-terminal":
+      return {
+        entries: [
+          ...state.entries.filter(
+            (entry) =>
+              !(
+                entry.kind === "terminal" &&
+                entry.device.id === action.device.id &&
+                entry.ended
+              ),
+          ),
+          {
+            kind: "terminal",
+            tabKey: action.ticket.id,
+            device: action.device,
+            ticket: action.ticket,
+          },
+        ],
+        active: action.ticket.id,
+      };
+    case "close": {
+      const remaining = state.entries.filter(
+        (entry) => entry.ticket.id !== action.id,
+      );
+      const nextActive =
+        state.active === action.id
+          ? (remaining[0]?.ticket.id ?? "")
+          : state.active;
+      return { entries: remaining, active: nextActive };
+    }
+    case "replace":
+      return {
+        entries: state.entries.map((entry) =>
+          entry.kind === "desktop" && entry.ticket.id === action.id
+            ? {
+                ...entry,
+                ticket: action.ticket,
+                reconnectFailures: action.failures,
+              }
+            : entry,
+        ),
+        active: state.active === action.id ? action.ticket.id : state.active,
+      };
+    case "mark-terminal-ended":
+      return {
+        ...state,
+        entries: state.entries.map((entry) =>
+          entry.kind === "terminal" &&
+          entry.ticket.id === action.id &&
+          !entry.ended
+            ? { ...entry, ended: true }
+            : entry,
+        ),
+      };
+  }
+}
+
 const Context = createContext<DesktopState | null>(null);
 export function DesktopProvider({ children }: { children: ReactNode }) {
-  const [entries, setEntries] = useState<SessionEntry[]>([]);
-  const [active, setActive] = useState("");
+  const { devices } = useDevices();
+  const [state, dispatch] = useReducer(sessionReducer, {
+    entries: [],
+    active: "",
+  });
   const [connecting, setConnecting] = useState("");
   const mounted = useRef(true);
   const pending = useRef(false);
+  const entries = useMemo(() => {
+    if (state.entries.length === 0 || devices.length === 0) {
+      return state.entries;
+    }
+    const byId = new Map(devices.map((device) => [device.id, device]));
+    return state.entries.map((entry) => {
+      const fresh = byId.get(entry.device.id);
+      if (!fresh || fresh === entry.device) return entry;
+      // Preserve explicit writeControl granted by an approval ticket if different.
+      const merged =
+        fresh.writeControl === entry.device.writeControl
+          ? fresh
+          : { ...fresh, writeControl: entry.device.writeControl };
+      return { ...entry, device: merged };
+    });
+  }, [state.entries, devices]);
   const current = useRef(entries);
   current.current = entries;
   const navigate = useNavigate();
@@ -72,7 +186,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   }, []);
   const activate = useCallback(
     (id: string) => {
-      setActive(id);
+      dispatch({ type: "activate", id });
       navigate("/workbench/sessions");
     },
     [navigate],
@@ -106,17 +220,14 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
           await closeDesktop(ticket.id).catch(() => {});
           return;
         }
-        setEntries((items) => [
-          ...items,
-          { kind: "desktop", tabKey: ticket.id, device, ticket },
-        ]);
-        activate(ticket.id);
+        dispatch({ type: "add-desktop", device, ticket });
+        navigate("/workbench/sessions");
       } finally {
         pending.current = false;
         if (mounted.current) setConnecting("");
       }
     },
-    [activate],
+    [activate, navigate],
   );
   const connectTerminal = useCallback(
     async (device: Device, approvalId?: string, verificationCode?: string) => {
@@ -143,67 +254,31 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
           await closeDesktop(ticket.id).catch(() => {});
           return;
         }
-        setEntries((items) => [
-          ...items.filter(
-            (entry) =>
-              !(
-                entry.kind === "terminal" &&
-                entry.device.id === device.id &&
-                entry.ended
-              ),
-          ),
-          { kind: "terminal", tabKey: ticket.id, device, ticket },
-        ]);
-        activate(ticket.id);
+        dispatch({ type: "add-terminal", device, ticket });
+        navigate("/workbench/sessions");
       } finally {
         pending.current = false;
         if (mounted.current) setConnecting("");
       }
     },
-    [activate],
+    [activate, navigate],
   );
-  const close = useCallback(
-    (id: string) => {
-      setEntries((items) => {
-        const remaining = items.filter((entry) => entry.ticket.id !== id);
-        current.current = remaining;
-        return remaining;
-      });
-      setActive((selected) => {
-        if (selected !== id) return selected;
-        const next = current.current[0]?.ticket.id ?? "";
-        if (!next) queueMicrotask(() => navigate("/workbench/devices"));
-        return next;
-      });
-    },
-    [navigate],
-  );
+  const close = useCallback((id: string) => {
+    dispatch({ type: "close", id });
+  }, []);
   const replace = useCallback(
     (id: string, ticket: DesktopTicket, failures: number) => {
-      setEntries((items) =>
-        items.map((entry) =>
-          entry.kind === "desktop" && entry.ticket.id === id
-            ? { ...entry, ticket, reconnectFailures: failures }
-            : entry,
-        ),
-      );
-      setActive((selected) => (selected === id ? ticket.id : selected));
+      dispatch({ type: "replace", id, ticket, failures });
     },
     [],
   );
   const markTerminalEnded = useCallback((id: string) => {
-    setEntries((items) =>
-      items.map((entry) =>
-        entry.kind === "terminal" && entry.ticket.id === id && !entry.ended
-          ? { ...entry, ended: true }
-          : entry,
-      ),
-    );
+    dispatch({ type: "mark-terminal-ended", id });
   }, []);
   const value = useMemo(
     () => ({
       entries,
-      active,
+      active: state.active,
       connecting,
       connect,
       connectTerminal,
@@ -214,7 +289,7 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
     }),
     [
       entries,
-      active,
+      state.active,
       connecting,
       connect,
       connectTerminal,

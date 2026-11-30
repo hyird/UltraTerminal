@@ -20,6 +20,7 @@ function harness(
     initialMuted?: boolean;
     rejectHardwareAcceleration?: boolean;
     throwOnHardwareConfigure?: boolean;
+    audioConfigSupported?: boolean;
   } = {},
 ) {
   const globals = new Map<string, PropertyDescriptor | undefined>();
@@ -115,7 +116,7 @@ function harness(
       displayWidth = 256,
       displayHeight = 128,
     ) {
-      const timestamp = this.chunks[index].timestamp;
+      const timestamp = this.chunks[index]!.timestamp;
       this.callbacks.output({
         timestamp,
         displayWidth,
@@ -228,7 +229,10 @@ function harness(
     "AudioDecoder",
     class {
       static async isConfigSupported(config: AudioDecoderConfig) {
-        return { supported: true, config };
+        return {
+          supported: options.audioConfigSupported !== false,
+          config,
+        };
       }
       state = "unconfigured";
       decodeQueueSize = 0;
@@ -295,8 +299,8 @@ function harness(
     options.initialMuted ?? false,
     (state) => audioStates.push(state),
   );
-  const control = sockets[0],
-    video = sockets[1];
+  const control = sockets[0]!,
+    video = sockets[1]!;
   control.onopen?.();
   video.onopen?.();
   const config = (
@@ -356,16 +360,16 @@ function harness(
     config(1, agentContract, "avc1.42E033", 256, 128, continuousFrames);
     await until(() => decoders.length === 1);
     frame(1, 1);
-    await until(() => decoders[0].chunks.length === 1);
-    decoders[0].output();
+    await until(() => decoders[0]!.chunks.length === 1);
+    decoders[0]!.output();
   };
   const activate = async (continuousFrames = false) => {
     await ready(2, 2, 2, continuousFrames);
     config(2, 2, "avc1.42E033", 256, 128, continuousFrames);
     await until(() => decoders.length === 2);
     frame(2, 1);
-    await until(() => decoders[1].chunks.length === 1);
-    decoders[1].output();
+    await until(() => decoders[1]!.chunks.length === 1);
+    decoders[1]!.output();
   };
   return {
     session,
@@ -532,16 +536,16 @@ test("DesktopSession negotiates video only and acknowledges decoded repeats", as
         data: new Uint8Array([4, 5]),
       },
     });
-    await until(() => h.decoders[1].chunks.length === 2);
-    h.decoders[1].output();
+    await until(() => h.decoders[1]!.chunks.length === 2);
+    h.decoders[1]!.output();
     expect(h.draws).toEqual(["video", "video"]);
     const feedback = h.control.sent
       .filter((message) => message.qualityFeedback)
       .at(-1)?.qualityFeedback;
-    expect(feedback?.displayedFrame.toString()).toBe("2");
+    expect(feedback?.displayedFrame?.toString()).toBe("2");
     h.frame(2, 3);
-    await until(() => h.decoders[1].chunks.length === 3);
-    h.decoders[1].output();
+    await until(() => h.decoders[1]!.chunks.length === 3);
+    h.decoders[1]!.output();
     expect(h.draws).toEqual(["video", "video", "video"]);
     expect(h.endings).toEqual([]);
   } finally {
@@ -558,12 +562,12 @@ test("DesktopSession sustained decode pressure preserves bounded admission and t
     await fillDecodeSlots(h);
     for (let cycle = 0; cycle < 4; cycle++) {
       h.advanceClock(200);
-      h.decoders[1].output(cycle + 1);
-      await until(() => h.decoders[1].chunks.length === cycle + 6);
+      h.decoders[1]!.output(cycle + 1);
+      await until(() => h.decoders[1]!.chunks.length === cycle + 6);
       h.frame(2, cycle + 7);
       await new Promise((resolve) => setTimeout(resolve, 0));
       // A fifth pending image waits for a slot; it is not dropped or decoded.
-      expect(h.decoders[1].chunks).toHaveLength(cycle + 6);
+      expect(h.decoders[1]!.chunks).toHaveLength(cycle + 6);
       h.advanceClock(1000);
       h.publishPerformance();
       const sample = h.samples.at(-1);
@@ -581,8 +585,8 @@ test("DesktopSession sustained decode pressure preserves bounded admission and t
     h.config(3);
     await until(() => h.decoders.length === 3);
     h.frame(3, 1);
-    await until(() => h.decoders[2].chunks.length === 1);
-    h.decoders[2].output();
+    await until(() => h.decoders[2]!.chunks.length === 1);
+    h.decoders[2]!.output();
     const feedback = h.control.sent
       .filter((m) => m.qualityFeedback)
       .map((m) => m.qualityFeedback);
@@ -591,7 +595,7 @@ test("DesktopSession sustained decode pressure preserves bounded admission and t
     expect(feedback.some((m) => (m?.decodeMicroseconds ?? 0) > 50000)).toBe(
       true,
     );
-    expect(feedback.at(-1)?.displayedGeneration.toString()).toBe("3");
+    expect(feedback.at(-1)?.displayedGeneration?.toString()).toBe("3");
     expect(h.endings).toEqual([]);
   } finally {
     await h.dispose();
@@ -637,8 +641,8 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
     await until(() => h.decoders.length === 3);
     expect(h.canvas.dimensionWrites).toBe(0);
     h.frame(3, 1);
-    await until(() => h.decoders[2].chunks.length === 1);
-    h.decoders[2].output(0, 256, 128);
+    await until(() => h.decoders[2]!.chunks.length === 1);
+    h.decoders[2]!.output(0, 256, 128);
     expect(h.canvas.dimensionWrites).toBe(0);
 
     h.config(4, 2, "avc1.42E033", 512, 256);
@@ -649,8 +653,8 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
     expect(h.canvas.dataset.sourceWidth).toBe("512");
     expect(h.canvas.dataset.sourceHeight).toBe("256");
     h.frame(4, 1);
-    await until(() => h.decoders[3].chunks.length === 1);
-    h.decoders[3].output(0, 512, 256);
+    await until(() => h.decoders[3]!.chunks.length === 1);
+    h.decoders[3]!.output(0, 512, 256);
     expect(h.canvas.width).toBe(512);
     expect(h.canvas.height).toBe(256);
     expect(h.canvas.dimensionWrites).toBe(2);
@@ -710,7 +714,7 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
         timestampMicroseconds: 20000,
       },
     });
-    await until(() => capable.audioDecoders[0].chunks.length === 1);
+    await until(() => capable.audioDecoders[0]!.chunks.length === 1);
 
     capable.session.setAudioMuted(true);
     expect(
@@ -735,8 +739,8 @@ test("DesktopSession preserves displayed canvas size across second VideoConfig a
     h.config(1, 2, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
     h.frame(1, 1);
-    await until(() => h.decoders[0].chunks.length === 1);
-    h.decoders[0].output(0, 256, 128);
+    await until(() => h.decoders[0]!.chunks.length === 1);
+    h.decoders[0]!.output(0, 256, 128);
     expect(h.canvas.width).toBe(256);
     expect(h.canvas.height).toBe(128);
 
@@ -766,14 +770,14 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
     h.config(1, 2, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
     h.frame(1, 1);
-    await until(() => h.decoders[0].chunks.length === 1);
+    await until(() => h.decoders[0]!.chunks.length === 1);
 
     h.advanceClock(1000);
     h.publishPerformance();
     expect(h.samples.at(-1)?.width).toBe(0);
     expect(h.samples.at(-1)?.height).toBe(0);
 
-    h.decoders[0].output(0, 256, 128);
+    h.decoders[0]!.output(0, 256, 128);
     expect(h.samples.at(-1)?.width).toBe(256);
     expect(h.samples.at(-1)?.height).toBe(128);
 
@@ -782,14 +786,14 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
     h.config(2, 2, "avc1.42E033", 512, 256);
     await until(() => h.decoders.length === 2);
     h.frame(2, 1);
-    await until(() => h.decoders[1].chunks.length === 1);
+    await until(() => h.decoders[1]!.chunks.length === 1);
 
     h.advanceClock(1000);
     h.publishPerformance();
     expect(h.samples.at(-1)?.width).toBe(256);
     expect(h.samples.at(-1)?.height).toBe(128);
 
-    h.decoders[1].output(0, 512, 256);
+    h.decoders[1]!.output(0, 512, 256);
     expect(h.samples.at(-1)?.width).toBe(512);
     expect(h.samples.at(-1)?.height).toBe(256);
   } finally {
@@ -823,11 +827,11 @@ test("DesktopSession prefers hardware VideoDecoder and falls back when probe or 
   try {
     await preferred.ready();
     expect(preferred.probedConfigs).toHaveLength(1);
-    expect(preferred.probedConfigs[0].hardwareAcceleration).toBe(
+    expect(preferred.probedConfigs[0]!.hardwareAcceleration).toBe(
       "prefer-hardware",
     );
-    expect(preferred.decoders[0].configured).toHaveLength(1);
-    expect(preferred.decoders[0].configured[0].hardwareAcceleration).toBe(
+    expect(preferred.decoders[0]!.configured).toHaveLength(1);
+    expect(preferred.decoders[0]!.configured[0]!.hardwareAcceleration).toBe(
       "prefer-hardware",
     );
   } finally {
@@ -838,13 +842,15 @@ test("DesktopSession prefers hardware VideoDecoder and falls back when probe or 
   try {
     await probeFallback.ready();
     expect(probeFallback.probedConfigs).toHaveLength(2);
-    expect(probeFallback.probedConfigs[0].hardwareAcceleration).toBe(
+    expect(probeFallback.probedConfigs[0]!.hardwareAcceleration).toBe(
       "prefer-hardware",
     );
-    expect(probeFallback.probedConfigs[1].hardwareAcceleration).toBeUndefined();
-    expect(probeFallback.decoders[0].configured).toHaveLength(1);
     expect(
-      probeFallback.decoders[0].configured[0].hardwareAcceleration,
+      probeFallback.probedConfigs[1]!.hardwareAcceleration,
+    ).toBeUndefined();
+    expect(probeFallback.decoders[0]!.configured).toHaveLength(1);
+    expect(
+      probeFallback.decoders[0]!.configured[0]!.hardwareAcceleration,
     ).toBeUndefined();
     expect(probeFallback.draws).toEqual(["video"]);
   } finally {
@@ -855,15 +861,80 @@ test("DesktopSession prefers hardware VideoDecoder and falls back when probe or 
   try {
     await configureFallback.ready();
     expect(configureFallback.probedConfigs).toHaveLength(1);
-    expect(configureFallback.decoders[0].configured).toHaveLength(2);
+    expect(configureFallback.decoders[0]!.configured).toHaveLength(2);
     expect(
-      configureFallback.decoders[0].configured[0].hardwareAcceleration,
+      configureFallback.decoders[0]!.configured[0]!.hardwareAcceleration,
     ).toBe("prefer-hardware");
     expect(
-      configureFallback.decoders[0].configured[1].hardwareAcceleration,
+      configureFallback.decoders[0]!.configured[1]!.hardwareAcceleration,
     ).toBeUndefined();
     expect(configureFallback.draws).toEqual(["video"]);
   } finally {
     await configureFallback.dispose();
+  }
+});
+
+test("DesktopSession stops remote audio when codec is unsupported and replays early audioConfig", async () => {
+  const unsupported = harness({ audioConfigSupported: false });
+  try {
+    unsupported.control.push({
+      channelReady: {
+        purpose: 2,
+        desktopOptimizationContract: 2,
+        desktopAudio: true,
+      },
+    });
+    unsupported.video.push({
+      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+    });
+    unsupported.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    await until(() =>
+      unsupported.control.sent.some((m) => m.audioControl?.enabled === true),
+    );
+    unsupported.control.push({
+      audioConfig: {
+        available: true,
+        codec: "opus",
+        sampleRate: 48000,
+        channels: 2,
+      },
+    });
+    await until(() => unsupported.audioStates.at(-1) === "unsupported");
+    expect(
+      unsupported.control.sent
+        .filter((m) => m.audioControl)
+        .map((m) => m.audioControl?.enabled),
+    ).toEqual([true, false]);
+  } finally {
+    await unsupported.dispose();
+  }
+
+  const early = harness();
+  try {
+    early.control.push({
+      channelReady: {
+        purpose: 2,
+        desktopOptimizationContract: 2,
+        desktopAudio: true,
+      },
+    });
+    early.video.push({
+      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+    });
+    // AudioConfig arrives before VideoConfig sets agentDesktopAudio.
+    early.control.push({
+      audioConfig: {
+        available: true,
+        codec: "opus",
+        sampleRate: 48000,
+        channels: 2,
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(early.audioDecoders).toHaveLength(0);
+    early.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    await until(() => early.audioDecoders.length === 1);
+  } finally {
+    await early.dispose();
   }
 });

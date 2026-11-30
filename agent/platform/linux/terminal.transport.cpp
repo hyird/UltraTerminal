@@ -4,139 +4,177 @@
 #include <asio/co_spawn.hpp>
 #include <asio/posix/stream_descriptor.hpp>
 #include <asio/redirect_error.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <pwd.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <sys/ioctl.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <termios.h>
-#include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
+#include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 #include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
-std::string resolveLoginShell() {
-    if (const char* envShell = std::getenv("SHELL"); envShell && envShell[0] == '/' && ::access(envShell, X_OK) == 0) {
-        return envShell;
-    }
+struct UserAccountInfo {
+    std::string shell;
+    std::string home;
+};
+
+UserAccountInfo resolveUserAccount() {
+    UserAccountInfo info;
     struct passwd pwd{};
     struct passwd* pw = nullptr;
     std::array<char, 4096> buf{};
-    if (::getpwuid_r(::geteuid(), &pwd, buf.data(), buf.size(), &pw) == 0 && pw && pw->pw_shell && pw->pw_shell[0] == '/' && ::access(pw->pw_shell, X_OK) == 0) {
-        return pw->pw_shell;
-    }
-    for (const char* candidate : {"/bin/bash", "/usr/bin/bash", "/bin/sh"}) {
-        if (::access(candidate, X_OK) == 0) {
-            return candidate;
+    if (::getpwuid_r(::geteuid(), &pwd, buf.data(), buf.size(), &pw) == 0 && pw) {
+        if (pw->pw_dir && pw->pw_dir[0] != '\0') {
+            info.home = pw->pw_dir;
+        }
+        if (pw->pw_shell && pw->pw_shell[0] == '/' && ::access(pw->pw_shell, X_OK) == 0) {
+            info.shell = pw->pw_shell;
         }
     }
-    return "/bin/sh";
-}
-
-void closeInheritedFds(int keepA, int keepB, int keepC) noexcept {
-    // Async-signal-safe (post-fork before exec): read /proc/self/fd via raw getdents64 syscall.
-    const int dirFd = ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dirFd >= 0) {
-        struct LinuxDirent64 {
-            std::uint64_t ino;
-            std::int64_t off;
-            std::uint16_t reclen;
-            std::uint8_t type;
-            char name[1];
-        };
-        std::array<char, 4096> buf;
-        for (;;) {
-            const long bytesRead = ::syscall(SYS_getdents64, dirFd, buf.data(), buf.size());
-            if (bytesRead <= 0) {
+    if (const char* envShell = std::getenv("SHELL"); envShell && envShell[0] == '/' && ::access(envShell, X_OK) == 0) {
+        info.shell = envShell;
+    }
+    if (info.shell.empty()) {
+        for (const char* candidate : {"/bin/bash", "/usr/bin/bash", "/bin/sh"}) {
+            if (::access(candidate, X_OK) == 0) {
+                info.shell = candidate;
                 break;
             }
-            for (long pos = 0; pos < bytesRead;) {
-                const auto* entry = reinterpret_cast<const LinuxDirent64*>(buf.data() + pos);
-                if (entry->reclen == 0) {
-                    break;
-                }
-                int fd = 0;
-                bool valid = entry->name[0] != '\0';
-                for (const char* p = entry->name; *p; ++p) {
-                    if (*p < '0' || *p > '9') {
-                        valid = false;
-                        break;
-                    }
-                    fd = fd * 10 + (*p - '0');
-                }
-                if (valid && fd >= 3 && fd != dirFd && fd != keepA && fd != keepB && fd != keepC) {
-                    ::close(fd);
-                }
-                pos += entry->reclen;
-            }
         }
-        ::close(dirFd);
+    }
+    if (info.shell.empty()) {
+        info.shell = "/bin/sh";
+    }
+    return info;
+}
+
+void forceReapChild(pid_t target) noexcept {
+    if (target <= 0) {
         return;
     }
-    long maxFd = ::sysconf(_SC_OPEN_MAX);
-    if (maxFd <= 0 || maxFd > 4096) {
-        maxFd = 4096;
+    (void)::kill(-target, SIGKILL);
+    int status = 0;
+    while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
     }
-    for (int fd = 3; fd < static_cast<int>(maxFd); ++fd) {
-        if (fd != keepA && fd != keepB && fd != keepC) {
-            ::close(fd);
+}
+
+void scheduleBoundedReap(ruvia::event_loop loop, pid_t target) noexcept {
+    if (target <= 0) {
+        return;
+    }
+    struct ReapState : std::enable_shared_from_this<ReapState> {
+        asio::steady_timer timer;
+        pid_t pid;
+        int attemptsRemaining = 10;
+
+        ReapState(const asio::any_io_executor& executor, pid_t childPid) : timer(executor), pid(childPid) {}
+
+        ~ReapState() {
+            if (pid > 0) {
+                forceReapChild(pid);
+                pid = -1;
+            }
         }
+
+        void poll() {
+            if (pid <= 0) {
+                return;
+            }
+            int status = 0;
+            const pid_t res = ::waitpid(pid, &status, WNOHANG);
+            if (res == pid || (res < 0 && errno == ECHILD)) {
+                pid = -1;
+                return;
+            }
+            if (attemptsRemaining <= 0) {
+                forceReapChild(pid);
+                pid = -1;
+                return;
+            }
+            --attemptsRemaining;
+            timer.expires_after(std::chrono::milliseconds(10));
+            timer.async_wait([self = shared_from_this()](const asio::error_code& ec) {
+                if (ec) {
+                    if (self->pid > 0) {
+                        forceReapChild(self->pid);
+                        self->pid = -1;
+                    }
+                    return;
+                }
+                self->poll();
+            });
+        }
+    };
+
+    try {
+        if (!loop.valid()) {
+            forceReapChild(target);
+            return;
+        }
+        auto startReap = [executor = loop.executor(), target]() noexcept {
+            try {
+                auto state = std::make_shared<ReapState>(executor, target);
+                state->poll();
+            } catch (...) {
+                forceReapChild(target);
+            }
+        };
+        if (loop.worker().is_current()) {
+            startReap();
+            return;
+        }
+        if (!loop.defer_cleanup(std::move(startReap))) {
+            forceReapChild(target);
+        }
+    } catch (...) {
+        forceReapChild(target);
     }
 }
 
 class LinuxTerminal final : public PlatformTerminal {
   public:
-    LinuxTerminal(ruvia::event_loop loop, std::string shellPath, std::vector<std::string> shellArgs)
-        : pty_(loop.executor()) {
-        const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-        if (master < 0) {
+    LinuxTerminal(ruvia::event_loop loop, std::string shellPath, std::vector<std::string> shellArgs, std::string homeDir)
+        : loop_(loop), pty_(loop.executor()) {
+        UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC));
+        if (!master) {
             throw std::system_error(errno, std::system_category(), "posix_openpt");
         }
-        struct FdGuard {
-            int fd;
-            ~FdGuard() {
-                if (fd >= 0) {
-                    ::close(fd);
-                }
-            }
-        } masterGuard{master};
-
-        if (::grantpt(master) != 0 || ::unlockpt(master) != 0) {
+        if (::grantpt(master.get()) != 0 || ::unlockpt(master.get()) != 0) {
             throw std::system_error(errno, std::system_category(), "grantpt/unlockpt");
         }
         char slaveName[128]{};
-        if (::ptsname_r(master, slaveName, sizeof(slaveName)) != 0) {
+        if (::ptsname_r(master.get(), slaveName, sizeof(slaveName)) != 0) {
             throw std::system_error(errno, std::system_category(), "ptsname_r");
         }
 
         struct winsize ws{25, 80, 0, 0};
-        (void)::ioctl(master, TIOCSWINSZ, &ws);
+        (void)::ioctl(master.get(), TIOCSWINSZ, &ws);
 
-        std::string homeDir;
-        struct passwd pwd{};
-        struct passwd* pwdResult = nullptr;
-        std::array<char, 4096> pwdBuf{};
-        if (::getpwuid_r(::geteuid(), &pwd, pwdBuf.data(), pwdBuf.size(), &pwdResult) == 0 && pwdResult && pwdResult->pw_dir && pwdResult->pw_dir[0] != '\0') {
-            homeDir = pwdResult->pw_dir;
-        }
         std::vector<std::string> envStrings;
         for (char** envp = ::environ; envp && *envp; ++envp) {
             const std::string_view entry(*envp);
-            if (!entry.starts_with("TERM=") && (homeDir.empty() || !entry.starts_with("HOME="))) {
+            if (!isSystemdNotifyEnv(entry) && !entry.starts_with("TERM=") && (homeDir.empty() || !entry.starts_with("HOME="))) {
                 envStrings.emplace_back(entry);
             }
         }
@@ -171,14 +209,14 @@ class LinuxTerminal final : public PlatformTerminal {
                 (void)::signal(sig, SIG_DFL);
             }
             ::setsid();
-            const int slave = ::open(slaveName, O_RDWR);
-            if (slave < 0) {
+            int slave = ::open(slaveName, O_RDWR);
+            if (slave < 0 || !relocateFdAboveStdio(slave)) {
                 ::_exit(126);
             }
             (void)::ioctl(slave, TIOCSCTTY, 0);
-            ::dup2(slave, STDIN_FILENO);
-            ::dup2(slave, STDOUT_FILENO);
-            ::dup2(slave, STDERR_FILENO);
+            if (::dup2(slave, STDIN_FILENO) < 0 || ::dup2(slave, STDOUT_FILENO) < 0 || ::dup2(slave, STDERR_FILENO) < 0) {
+                ::_exit(126);
+            }
             if (slave > STDERR_FILENO) {
                 ::close(slave);
             }
@@ -190,26 +228,34 @@ class LinuxTerminal final : public PlatformTerminal {
             ::_exit(127);
         }
 
-        pid_ = child;
-        masterFd_ = master;
-        masterGuard.fd = -1;
-        const int flags = ::fcntl(masterFd_, F_GETFL, 0);
+        struct ChildGuard {
+            pid_t pid;
+            ~ChildGuard() {
+                if (pid > 0) {
+                    forceReapChild(pid);
+                }
+            }
+        } childGuard{child};
+
+        const int flags = ::fcntl(master.get(), F_GETFL, 0);
         if (flags >= 0) {
-            (void)::fcntl(masterFd_, F_SETFL, flags | O_NONBLOCK);
+            (void)::fcntl(master.get(), F_SETFL, flags | O_NONBLOCK);
         }
-        pty_.assign(masterFd_);
+        pty_.assign(master.get());
+        masterFd_ = master.release();
+        pid_ = child;
+        childGuard.pid = -1;
     }
 
     ~LinuxTerminal() override { close(); }
 
     asio::awaitable<std::string> read() override {
-        std::array<char, 16384> buffer;
         asio::error_code ec;
-        const auto count = co_await pty_.async_read_some(asio::buffer(buffer), asio::redirect_error(asio::use_awaitable, ec));
+        const auto count = co_await pty_.async_read_some(asio::buffer(readBuffer_), asio::redirect_error(asio::use_awaitable, ec));
         if (ec || count == 0) {
             co_return std::string{};
         }
-        co_return std::string(buffer.data(), count);
+        co_return std::string(readBuffer_.data(), count);
     }
 
     asio::awaitable<void> write(std::string bytes) override {
@@ -232,53 +278,61 @@ class LinuxTerminal final : public PlatformTerminal {
     std::uint32_t waitExit() override {
         pid_t target = -1;
         {
-            std::lock_guard lock(mutex_);
-            target = pid_;
-            if (target <= 0) {
+            std::unique_lock lock(mutex_);
+            reapCv_.wait(lock, [&] { return !reaping_; });
+            if (pid_ <= 0) {
                 return exitCode_;
             }
+            target = std::exchange(pid_, -1);
+            reapingPid_ = target;
+            reaping_ = true;
         }
+
         int status = 0;
+        bool reaped = false;
         for (int attempt = 0; attempt < 20; ++attempt) {
             const pid_t res = ::waitpid(target, &status, WNOHANG);
             if (res == target) {
-                std::lock_guard lock(mutex_);
-                if (pid_ == target) {
-                    pid_ = -1;
-                    exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
-                                                  : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
-                }
-                return exitCode_;
+                reaped = true;
+                break;
             }
             if (res < 0 && errno != EINTR) {
-                std::lock_guard lock(mutex_);
-                if (pid_ == target) {
-                    pid_ = -1;
-                }
-                return exitCode_;
+                break;
             }
-            ::usleep(25000);
+            sleepMilliseconds(25);
         }
+        if (!reaped) {
+            (void)::kill(-target, SIGKILL);
+            for (;;) {
+                const pid_t res = ::waitpid(target, &status, 0);
+                if (res == target) {
+                    reaped = true;
+                    break;
+                }
+                if (res < 0 && errno != EINTR) {
+                    break;
+                }
+            }
+        }
+
+        std::uint32_t code = 0;
         {
             std::lock_guard lock(mutex_);
-            if (pid_ != target) {
-                return exitCode_;
+            if (reaped) {
+                exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
+                                              : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
             }
-            (void)::kill(-target, SIGKILL);
+            code = exitCode_;
+            reapingPid_ = -1;
+            reaping_ = false;
         }
-        while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
-        }
-        std::lock_guard lock(mutex_);
-        if (pid_ == target) {
-            pid_ = -1;
-            exitCode_ = WIFEXITED(status) ? static_cast<std::uint32_t>(WEXITSTATUS(status))
-                                          : (WIFSIGNALED(status) ? static_cast<std::uint32_t>(128 + WTERMSIG(status)) : 1u);
-        }
-        return exitCode_;
+        reapCv_.notify_all();
+        return code;
     }
 
     void close() noexcept override {
-        pid_t target = -1;
+        pid_t targetToReap = -1;
+        pid_t targetToSignal = -1;
         {
             std::lock_guard lock(mutex_);
             if (closed_) {
@@ -289,57 +343,50 @@ class LinuxTerminal final : public PlatformTerminal {
             pty_.cancel(ignored);
             pty_.close(ignored);
             masterFd_ = -1;
-            target = pid_;
-            pid_ = -1;
+            if (pid_ > 0) {
+                targetToReap = std::exchange(pid_, -1);
+            } else if (reaping_ && reapingPid_ > 0) {
+                // waitExit() owns reaping this PID; only signal SIGHUP while it is unreaped.
+                targetToSignal = reapingPid_;
+                (void)::kill(-targetToSignal, SIGHUP);
+            }
         }
-        if (target > 0) {
-            (void)::kill(-target, SIGHUP);
+        if (targetToReap > 0) {
+            (void)::kill(-targetToReap, SIGHUP);
             int status = 0;
-            const pid_t immediate = ::waitpid(target, &status, WNOHANG);
-            if (immediate == target || (immediate < 0 && errno == ECHILD)) {
+            const pid_t immediate = ::waitpid(targetToReap, &status, WNOHANG);
+            if (immediate == targetToReap || (immediate < 0 && errno == ECHILD)) {
                 return;
             }
-            try {
-                std::thread([target]() noexcept {
-                    int childStatus = 0;
-                    for (int attempt = 0; attempt < 10; ++attempt) {
-                        const pid_t res = ::waitpid(target, &childStatus, WNOHANG);
-                        if (res == target || (res < 0 && errno == ECHILD)) {
-                            return;
-                        }
-                        ::usleep(10000);
-                    }
-                    (void)::kill(-target, SIGKILL);
-                    while (::waitpid(target, &childStatus, 0) < 0 && errno == EINTR) {
-                    }
-                }).detach();
-            } catch (...) {
-                (void)::kill(-target, SIGKILL);
-                while (::waitpid(target, &status, 0) < 0 && errno == EINTR) {
-                }
-            }
+            scheduleBoundedReap(loop_, targetToReap);
         }
     }
 
   private:
+    ruvia::event_loop loop_;
     std::mutex mutex_;
+    std::condition_variable reapCv_;
     asio::posix::stream_descriptor pty_;
+    std::array<char, 16384> readBuffer_{};
     int masterFd_ = -1;
     pid_t pid_ = -1;
+    pid_t reapingPid_ = -1;
     std::uint32_t exitCode_ = 0;
+    bool reaping_ = false;
     bool closed_ = false;
 };
 } // namespace
 
 std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop loop) {
-    return std::make_unique<LinuxTerminal>(std::move(loop), resolveLoginShell(), std::vector<std::string>{"-i"});
+    auto account = resolveUserAccount();
+    return std::make_unique<LinuxTerminal>(std::move(loop), std::move(account.shell), std::vector<std::string>{"-i"}, std::move(account.home));
 }
 
 TerminalDiagnostic checkLocalTerminal() {
     ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 4});
     ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &pool});
     auto loop = loopPool.next_loop();
-    LinuxTerminal terminal(loop, "/bin/sh", {"-c", "echo ULTRATERIMAL_CONPTY_OK"});
+    LinuxTerminal terminal(loop, "/bin/sh", {"-c", "echo ULTRATERIMAL_CONPTY_OK"}, {});
     terminal.resize(100, 30);
     std::string output;
     loopPool.start();
@@ -360,11 +407,20 @@ TerminalDiagnostic checkLocalTerminal() {
         },
         [&](std::exception_ptr) { done.set_value(); });
     if (doneFuture.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-        terminal.close();
+        (void)loop.defer_cleanup([&] { terminal.close(); });
         doneFuture.wait();
     }
     const std::uint32_t exitCode = terminal.waitExit();
-    terminal.close();
+    std::promise<void> closed;
+    auto closedFuture = closed.get_future();
+    if (loop.defer_cleanup([&] {
+            terminal.close();
+            closed.set_value();
+        })) {
+        closedFuture.wait();
+    } else {
+        terminal.close();
+    }
     loopPool.request_stop();
     loopPool.join();
     pool.join();

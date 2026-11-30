@@ -102,11 +102,18 @@ body {
 [hidden] {
   display: none !important;
 }
-:focus,
+:focus:not(:focus-visible) {
+  outline: none;
+  --tw-ring-shadow: 0 0 #0000;
+}
 :focus-visible,
 [data-focus-visible="true"] {
-  outline: none !important;
-  --tw-ring-shadow: 0 0 #0000 !important;
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 2px;
+}
+[data-desktop-viewport] canvas:focus-visible,
+.xterm :focus-visible {
+  outline: none;
 }
 [data-desktop-viewport] canvas[data-control="ready"]:focus {
   cursor: var(--desktop-cursor, default);

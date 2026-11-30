@@ -1,6 +1,7 @@
 #include "desktop_launch.transport.h"
 
 #include <algorithm>
+#include <array>
 #include <asio/use_awaitable.hpp>
 #include <asio/windows/object_handle.hpp>
 #include <exception>
@@ -103,6 +104,63 @@ void requireConsole(DWORD session) {
         throw std::runtime_error("Target is not the current console session");
     }
 }
+bool tokenHasGroupSid(HANDLE token, PSID targetSid) {
+    const auto bytes = information(token, TokenGroups);
+    const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(bytes.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        if (EqualSid(groups->Groups[i].Sid, targetSid)) {
+            return true;
+        }
+    }
+    return false;
+}
+UniqueHandle restrictDesktopWorkerToken(HANDLE primaryToken) {
+    alignas(SID) std::array<BYTE, SECURITY_MAX_SID_SIZE> serviceSidBuf{};
+    DWORD sidSize = static_cast<DWORD>(serviceSidBuf.size());
+    std::array<wchar_t, 128> domainBuf{};
+    DWORD domainSize = static_cast<DWORD>(domainBuf.size());
+    SID_NAME_USE use{};
+    std::vector<SID_AND_ATTRIBUTES> sidsToDisable;
+    if (LookupAccountNameW(nullptr, L"NT SERVICE\\UltraterimalAgent", serviceSidBuf.data(), &sidSize, domainBuf.data(), &domainSize, &use) &&
+        IsValidSid(serviceSidBuf.data()) && tokenHasGroupSid(primaryToken, serviceSidBuf.data())) {
+        sidsToDisable.push_back({serviceSidBuf.data(), 0});
+    }
+
+    // Strip privileges that could read service-protected credentials, inspect the
+    // Session 0 service process, load drivers, or mint arbitrary tokens.
+    constexpr std::array<const wchar_t*, 15> kStrippedPrivileges = {
+        SE_BACKUP_NAME,
+        SE_RESTORE_NAME,
+        SE_TAKE_OWNERSHIP_NAME,
+        SE_DEBUG_NAME,
+        SE_TCB_NAME,
+        SE_CREATE_TOKEN_NAME,
+        SE_ASSIGNPRIMARYTOKEN_NAME,
+        SE_LOAD_DRIVER_NAME,
+        SE_SECURITY_NAME,
+        SE_MANAGE_VOLUME_NAME,
+        SE_SHUTDOWN_NAME,
+        SE_SYSTEM_ENVIRONMENT_NAME,
+        SE_TIME_ZONE_NAME,
+        SE_SYSTEMTIME_NAME,
+        SE_IMPERSONATE_NAME,
+    };
+    std::vector<LUID_AND_ATTRIBUTES> privsToDelete;
+    privsToDelete.reserve(kStrippedPrivileges.size());
+    for (const wchar_t* name : kStrippedPrivileges) {
+        LUID luid{};
+        if (LookupPrivilegeValueW(nullptr, name, &luid)) {
+            privsToDelete.push_back({luid, 0});
+        }
+    }
+    HANDLE restricted = nullptr;
+    check(CreateRestrictedToken(primaryToken, 0,
+                                static_cast<DWORD>(sidsToDisable.size()), sidsToDisable.empty() ? nullptr : sidsToDisable.data(),
+                                static_cast<DWORD>(privsToDelete.size()), privsToDelete.empty() ? nullptr : privsToDelete.data(),
+                                0, nullptr, &restricted),
+          "Restrict desktop worker token");
+    return UniqueHandle(restricted);
+}
 } // namespace
 struct DesktopIdentity::State {
     UniqueHandle token;
@@ -137,10 +195,11 @@ struct DesktopIdentity::State {
             requireConsole(session);
             SystemPrivileges privileges;
             HANDLE primary = nullptr;
-            check(DuplicateTokenEx(token.get(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT,
+            check(DuplicateTokenEx(token.get(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_PRIVILEGES,
                                    nullptr, SecurityImpersonation, TokenPrimary, &primary),
                   "Create desktop system token");
-            token.reset(primary);
+            UniqueHandle primaryToken(primary);
+            token = restrictDesktopWorkerToken(primaryToken.get());
             check(SetTokenInformation(token.get(), TokenSessionId, &session, sizeof(session)), "Bind desktop system token to console");
             sid = L"S-1-5-18";
         }

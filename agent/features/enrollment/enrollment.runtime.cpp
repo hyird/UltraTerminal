@@ -21,7 +21,9 @@ asio::awaitable<ConnectionConfig> enrollDevice(ruvia::event_loop loop, Connectio
     if (codeText.size() != 64 || codeText.find_first_not_of("0123456789abcdef") != std::string::npos || nameText.empty() || nameText.size() > 128 || nameText.find('\0') != std::string::npos) {
         throw std::runtime_error("Invalid enrollment code or device name");
     }
-    if (std::filesystem::exists(config.credentialFile)) {
+    std::error_code statusEc;
+    const auto credStatus = std::filesystem::symlink_status(config.credentialFile, statusEc);
+    if (!statusEc && std::filesystem::exists(credStatus)) {
         throw std::runtime_error("Device credential already exists; enrollment will not replace it");
     }
     if (!std::filesystem::is_directory(config.credentialFile.parent_path())) {

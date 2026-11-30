@@ -146,6 +146,21 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     restartResult.set_status(wire::WindowsRestartResult::ACCEPTED);
     require(connection.windowsRestartReply(restartResult));
     require(connection.windowsRestartReply(restartResult)); // Repeated known response remains correlated.
+    // More than 128 restart operations on a long-lived control connection evict oldest history instead of locking out.
+    for (int i = 0; i < 130; ++i) {
+        wire::WindowsRestartRequest batch;
+        std::string id(64, '0');
+        id[61] = static_cast<char>('0' + (i / 100) % 10);
+        id[62] = static_cast<char>('0' + (i / 10) % 10);
+        id[63] = static_cast<char>('0' + (i % 10));
+        batch.set_operation_id(id);
+        batch.set_device_id(restart.device_id());
+        batch.set_expires_at_unix_seconds(1);
+        require(connection.enqueueRestart(batch));
+        require((co_await connection.receive({})).has_value());
+    }
+    require(connection.restartOperations().size() == 128);
+    require(!connection.windowsRestartReply(restartResult)); // Oldest entry was evicted.
     wire::WindowsRestartResult unknownRestart;
     unknownRestart.set_operation_id("not-a-sent-operation");
     unknownRestart.set_status(wire::WindowsRestartResult::ACCEPTED);

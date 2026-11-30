@@ -75,10 +75,12 @@ std::wstring currentLogonSid() {
     throw std::runtime_error("Process has no Windows logon SID");
 }
 struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
+    static constexpr std::size_t kCoalesceThreshold = 64 * 1024;
     asio::windows::stream_handle pipe;
     asio::steady_timer acceptDeadline, readDeadline, writeDeadline;
     std::uint64_t acceptGeneration = 0, readGeneration = 0, writeGeneration = 0;
     std::wstring name;
+    std::string sendBuffer;
     bool server = false, accepting = false, reading = false, writing = false, ready = false;
     explicit State(asio::any_io_executor executor) : pipe(executor), acceptDeadline(executor), readDeadline(executor), writeDeadline(executor) {}
     void cancel() {
@@ -150,8 +152,16 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
                 length[i] = static_cast<unsigned char>(size >> (i * 8));
             }
             self->arm(self->writeDeadline, self->writeGeneration);
-            const std::array<asio::const_buffer, 2> buffers{asio::buffer(length), asio::buffer(message)};
-            co_await asio::async_write(self->pipe, buffers, asio::use_awaitable);
+            if (message.size() <= kCoalesceThreshold) {
+                self->sendBuffer.clear();
+                self->sendBuffer.reserve(length.size() + message.size());
+                self->sendBuffer.append(reinterpret_cast<const char*>(length.data()), length.size());
+                self->sendBuffer.append(message);
+                co_await asio::async_write(self->pipe, asio::buffer(self->sendBuffer), asio::use_awaitable);
+            } else {
+                const std::array<asio::const_buffer, 2> buffers{asio::buffer(length), asio::buffer(message)};
+                co_await asio::async_write(self->pipe, buffers, asio::use_awaitable);
+            }
             ++self->writeGeneration;
             self->writeDeadline.cancel();
         } catch (...) {

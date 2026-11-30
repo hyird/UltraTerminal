@@ -2,7 +2,7 @@ import { useConnectionRequests } from "../../store/connection_requests";
 import { LoadingSkeleton } from "../../components/loading";
 import { SearchField } from "@heroui/react";
 import { DataGrid, type DataGridColumn } from "@heroui-pro/react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Avatar,
   Button,
@@ -78,332 +78,353 @@ function DeviceList({
   );
   const pages = Math.max(1, Math.ceil(filtered.length / 12));
   const currentPage = Math.min(page, pages);
-  async function connect(
-    device: Device,
-    preempt = false,
-    code?: string,
-    target: "desktop" | "terminal" = "desktop",
-  ) {
-    setError("");
-    try {
-      if (target === "terminal") {
-        await desktops.connectTerminal(device, undefined, code);
-      } else {
-        await desktops.connect(device, undefined, preempt, code);
-      }
-      setVerification(null);
-      setVerificationError("");
-      setTakeover(null);
-    } catch (error) {
-      if (
-        error instanceof ApiError &&
-        (error.code === "connection_verification_required" ||
-          error.code === "connection_verification_failed")
-      ) {
+  const pageData = useMemo(
+    () => filtered.slice((currentPage - 1) * 12, currentPage * 12),
+    [filtered, currentPage],
+  );
+  const onlineCount = useMemo(
+    () => feed.devices.filter((item) => item.online).length,
+    [feed.devices],
+  );
+  const connect = useCallback(
+    async (
+      device: Device,
+      preempt = false,
+      code?: string,
+      target: "desktop" | "terminal" = "desktop",
+    ) => {
+      setError("");
+      try {
+        if (target === "terminal") {
+          await desktops.connectTerminal(device, undefined, code);
+        } else {
+          await desktops.connect(device, undefined, preempt, code);
+        }
+        setVerification(null);
+        setVerificationError("");
         setTakeover(null);
-        setVerification({ device, preempt, target });
-        setVerificationError(
-          error.code === "connection_verification_failed"
-            ? "动态码不正确、已使用，或账号尚未绑定验证器，请重试。"
-            : "",
-        );
-      } else if (
-        error instanceof ApiError &&
-        error.code === "session_rejected" &&
-        target === "desktop" &&
-        !preempt
-      )
-        setTakeover(device);
-      else if (error instanceof ApiError && error.code === "approval_required")
-        setApproval(device);
-      else if (code) throw error;
-      else setError(failureText(error));
-    }
-  }
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          (error.code === "connection_verification_required" ||
+            error.code === "connection_verification_failed")
+        ) {
+          setTakeover(null);
+          setVerification({ device, preempt, target });
+          setVerificationError(
+            error.code === "connection_verification_failed"
+              ? "动态码不正确、已使用，或账号尚未绑定验证器，请重试。"
+              : "",
+          );
+        } else if (
+          error instanceof ApiError &&
+          error.code === "session_rejected" &&
+          target === "desktop" &&
+          !preempt
+        )
+          setTakeover(device);
+        else if (
+          error instanceof ApiError &&
+          error.code === "approval_required"
+        ) {
+          setTakeover(null);
+          setApproval(device);
+        } else if (code || preempt) throw error;
+        else setError(failureText(error));
+      }
+    },
+    [desktops],
+  );
   const title = personal ? "我的设备" : "设备授权";
-  const columns: DataGridColumn<Device>[] = [
-    {
-      id: "column0",
-      header: "设备",
-      isRowHeader: true,
-      minWidth: 220,
-      cell: (device) => {
-        return (
-          <>
-            <div className="flex min-w-40 items-center gap-2">
-              <Avatar>
-                <Avatar.Fallback>
-                  <Icon
-                    name={
-                      device.platform === "linux-x64" ? "terminal" : "display"
-                    }
-                  />
-                </Avatar.Fallback>
-              </Avatar>
-              <div className="min-w-0">
-                <strong className="block max-w-[26rem] text-sm font-medium wrap-anywhere">
-                  {device.name}
-                </strong>
-                <small className="text-muted mt-0.5 block text-xs wrap-anywhere">
-                  {device.platform === "linux-x64" ? "Linux" : "Windows"} ·{" "}
-                  {device.enrolled ? "已接入" : "待安装"}
-                  {device.agentVersion
-                    ? ` · Agent ${device.agentVersion}`
-                    : device.enrolled
-                      ? " · Agent 版本未知"
+  const columns = useMemo<DataGridColumn<Device>[]>(
+    () => [
+      {
+        id: "column0",
+        header: "设备",
+        isRowHeader: true,
+        minWidth: 220,
+        cell: (device) => {
+          return (
+            <>
+              <div className="flex min-w-40 items-center gap-2">
+                <Avatar>
+                  <Avatar.Fallback>
+                    <Icon
+                      name={
+                        device.platform === "linux-x64" ? "terminal" : "display"
+                      }
+                    />
+                  </Avatar.Fallback>
+                </Avatar>
+                <div className="min-w-0">
+                  <strong className="block max-w-[26rem] text-sm font-medium wrap-anywhere">
+                    {device.name}
+                  </strong>
+                  <small className="text-muted mt-0.5 block text-xs wrap-anywhere">
+                    {device.platform === "linux-x64" ? "Linux" : "Windows"} ·{" "}
+                    {device.enrolled ? "已接入" : "待安装"}
+                    {device.agentVersion
+                      ? ` · Agent ${device.agentVersion}`
+                      : device.enrolled
+                        ? " · Agent 版本未知"
+                        : ""}
+                    {device.ownerUsername
+                      ? ` · 所有者：${device.ownerUsername}`
                       : ""}
-                  {device.ownerUsername
-                    ? ` · 所有者：${device.ownerUsername}`
-                    : ""}
-                </small>
+                  </small>
+                </div>
               </div>
-            </div>
-          </>
-        );
+            </>
+          );
+        },
       },
-    },
-    {
-      id: "column1",
-      header: "状态",
-      minWidth: 120,
-      cell: (device) => {
-        return (
-          <>
-            <Chip
-              className="w-max shrink-0 whitespace-nowrap"
-              color={device.online ? "success" : "default"}
-              variant="soft"
-            >
-              {device.online ? "在线" : "离线"}
-            </Chip>
-          </>
-        );
+      {
+        id: "column1",
+        header: "状态",
+        minWidth: 120,
+        cell: (device) => {
+          return (
+            <>
+              <Chip
+                className="w-max shrink-0 whitespace-nowrap"
+                color={device.online ? "success" : "default"}
+                variant="soft"
+              >
+                {device.online ? "在线" : "离线"}
+              </Chip>
+            </>
+          );
+        },
       },
-    },
-    {
-      id: "column2",
-      header: personal ? "我的权限" : "所有者",
-      minWidth: 120,
-      cell: (device) => {
-        return (
-          <>
-            {personal ? (
-              <span className="whitespace-nowrap">
-                {device.desktop && device.writeControl
-                  ? "允许连接"
-                  : "设备管理"}
-              </span>
-            ) : (
-              <span className="break-all">{device.ownerUsername ?? "—"}</span>
-            )}
-          </>
-        );
+      {
+        id: "column2",
+        header: personal ? "我的权限" : "所有者",
+        minWidth: 120,
+        cell: (device) => {
+          return (
+            <>
+              {personal ? (
+                <span className="whitespace-nowrap">
+                  {device.desktop && device.writeControl
+                    ? "允许连接"
+                    : "设备管理"}
+                </span>
+              ) : (
+                <span className="break-all">{device.ownerUsername ?? "—"}</span>
+              )}
+            </>
+          );
+        },
       },
-    },
-    {
-      id: "column3",
-      header: personal ? "连接策略" : "最近在线",
-      minWidth: 120,
-      cell: (device) => {
-        return (
-          <span className="whitespace-nowrap">
-            {personal
-              ? {
-                  direct: "直接连接",
-                  telegram: "Telegram 验证",
-                  totp: "动态码验证",
-                }[device.verificationMethod]
-              : device.online
-                ? "当前在线"
-                : device.lastSeen
-                  ? formatLocalTime(device.lastSeen)
-                  : "尚未接入"}
-          </span>
-        );
+      {
+        id: "column3",
+        header: personal ? "连接策略" : "最近在线",
+        minWidth: 120,
+        cell: (device) => {
+          return (
+            <span className="whitespace-nowrap">
+              {personal
+                ? {
+                    direct: "直接连接",
+                    telegram: "Telegram 验证",
+                    totp: "动态码验证",
+                  }[device.verificationMethod]
+                : device.online
+                  ? "当前在线"
+                  : device.lastSeen
+                    ? formatLocalTime(device.lastSeen)
+                    : "尚未接入"}
+            </span>
+          );
+        },
       },
-    },
-    {
-      id: "column4",
-      header: "操作",
-      minWidth: 120,
-      cell: (device) => {
-        const defaultTarget: "desktop" | "terminal" =
-          device.platform === "linux-x64" ? "terminal" : "desktop";
-        const selectedTarget = targets[device.id] ?? defaultTarget;
-        const selectedAvailable =
-          selectedTarget === "terminal"
-            ? device.terminalAvailable
-            : device.captureAvailable;
-        const startConnect = (target: "desktop" | "terminal") => {
-          if (device.verificationMethod === "telegram") setApproval(device);
-          else void connect(device, false, undefined, target);
-        };
-        return (
-          <>
-            <div className="flex items-center gap-1">
-              {personal && device.desktop && (
-                <ButtonGroup
-                  variant="secondary"
-                  isDisabled={!device.online || !!desktops.connecting}
-                >
-                  <Button
+      {
+        id: "column4",
+        header: "操作",
+        minWidth: 120,
+        cell: (device) => {
+          const defaultTarget: "desktop" | "terminal" =
+            device.platform === "linux-x64" ? "terminal" : "desktop";
+          const selectedTarget = targets[device.id] ?? defaultTarget;
+          const selectedAvailable =
+            selectedTarget === "terminal"
+              ? device.terminalAvailable
+              : device.captureAvailable;
+          const startConnect = (target: "desktop" | "terminal") => {
+            if (device.verificationMethod === "telegram") setApproval(device);
+            else void connect(device, false, undefined, target);
+          };
+          return (
+            <>
+              <div className="flex items-center gap-1">
+                {personal && device.desktop && (
+                  <ButtonGroup
                     variant="secondary"
-                    isPending={desktops.connecting === device.id}
-                    isDisabled={
-                      !device.online ||
-                      !!desktops.connecting ||
-                      !selectedAvailable
-                    }
-                    onPress={() => startConnect(selectedTarget)}
+                    isDisabled={!device.online || !!desktops.connecting}
                   >
-                    {device.verificationMethod === "telegram"
-                      ? "申请连接"
-                      : selectedTarget === "terminal"
-                        ? "终端"
-                        : "桌面"}
-                  </Button>
-                  <Dropdown>
                     <Button
                       variant="secondary"
-                      isIconOnly
-                      isDisabled={!device.online || !!desktops.connecting}
-                      aria-label={`切换 ${device.name} 连接方式`}
+                      isPending={desktops.connecting === device.id}
+                      isDisabled={
+                        !device.online ||
+                        !!desktops.connecting ||
+                        !selectedAvailable
+                      }
+                      onPress={() => startConnect(selectedTarget)}
                     >
-                      <ButtonGroup.Separator />
-                      <Icon name="chevron-down" className="size-4" />
+                      {device.verificationMethod === "telegram"
+                        ? "申请连接"
+                        : selectedTarget === "terminal"
+                          ? "终端"
+                          : "桌面"}
                     </Button>
-                    <Dropdown.Popover
-                      placement="bottom end"
-                      className="desktop-menu"
-                    >
-                      <Dropdown.Menu
-                        selectionMode="single"
-                        disallowEmptySelection
-                        selectedKeys={new Set([selectedTarget])}
-                        onSelectionChange={(keys) => {
-                          if (keys === "all") return;
-                          const key = keys.values().next().value;
-                          if (key === "desktop" || key === "terminal") {
-                            setTargets((prev) => ({
-                              ...prev,
-                              [device.id]: key,
-                            }));
-                          }
-                        }}
+                    <Dropdown>
+                      <Button
+                        variant="secondary"
+                        isIconOnly
+                        isDisabled={!device.online || !!desktops.connecting}
+                        aria-label={`切换 ${device.name} 连接方式`}
                       >
-                        <Dropdown.Item
-                          id="desktop"
-                          textValue="桌面"
-                          isDisabled={!device.captureAvailable}
-                        >
-                          <Icon name="display" className="size-4" />
-                          <Label>桌面</Label>
-                          <Dropdown.ItemIndicator />
-                        </Dropdown.Item>
-                        <Dropdown.Item
-                          id="terminal"
-                          textValue="终端"
-                          isDisabled={!device.terminalAvailable}
-                        >
-                          <Icon name="terminal" className="size-4" />
-                          <Label>终端</Label>
-                          <Dropdown.ItemIndicator />
-                        </Dropdown.Item>
-                      </Dropdown.Menu>
-                    </Dropdown.Popover>
-                  </Dropdown>
-                </ButtonGroup>
-              )}
-              {mode === "grants" ? (
-                <Button variant="secondary" onPress={() => setGrant(device)}>
-                  分配权限
-                </Button>
-              ) : (
-                (device.canManage ||
-                  administrator ||
-                  (device.manageCredentials &&
-                    device.platform === "windows-x64")) && (
-                  <Dropdown>
-                    <Button
-                      variant="ghost"
-                      isIconOnly
-                      aria-label={`管理设备 ${device.name}`}
-                    >
-                      <Icon name="ellipsis" />
-                    </Button>
-                    <Dropdown.Popover>
-                      <Dropdown.Menu
-                        onAction={(key) => {
-                          if (key === "grants") setGrant(device);
-                          else if (
-                            key === "rename" ||
-                            key === "transfer" ||
-                            key === "remove" ||
-                            key === "install" ||
-                            key === "credentials" ||
-                            key === "update"
-                          )
-                            setDialog({ action: key, device });
-                        }}
+                        <ButtonGroup.Separator />
+                        <Icon name="chevron-down" className="size-4" />
+                      </Button>
+                      <Dropdown.Popover
+                        placement="bottom end"
+                        className="desktop-menu"
                       >
-                        {administrator && (
-                          <Dropdown.Item id="transfer" textValue="修改所有者">
-                            <Label>修改所有者</Label>
+                        <Dropdown.Menu
+                          selectionMode="single"
+                          disallowEmptySelection
+                          selectedKeys={new Set([selectedTarget])}
+                          onSelectionChange={(keys) => {
+                            if (keys === "all") return;
+                            const key = keys.values().next().value;
+                            if (key === "desktop" || key === "terminal") {
+                              setTargets((prev) => ({
+                                ...prev,
+                                [device.id]: key,
+                              }));
+                            }
+                          }}
+                        >
+                          <Dropdown.Item
+                            id="desktop"
+                            textValue="桌面"
+                            isDisabled={!device.captureAvailable}
+                          >
+                            <Icon name="display" className="size-4" />
+                            <Label>桌面</Label>
+                            <Dropdown.ItemIndicator />
                           </Dropdown.Item>
-                        )}
-                        {(device.canManage || administrator) && (
-                          <>
-                            <Dropdown.Item id="grants" textValue="分配权限">
-                              <Label>分配权限</Label>
-                            </Dropdown.Item>
-                          </>
-                        )}
-                        {device.canManage && (
-                          <>
-                            <Dropdown.Item id="rename" textValue="重命名">
-                              <Label>重命名</Label>
-                            </Dropdown.Item>
-                            <Dropdown.Item id="install" textValue="安装与接入">
-                              <Label>安装与接入</Label>
-                            </Dropdown.Item>
-                            <Dropdown.Item
-                              id="update"
-                              textValue="更新 Agent"
-                              isDisabled={!device.online}
-                            >
-                              <Label>更新 Agent</Label>
-                            </Dropdown.Item>
-                          </>
-                        )}
-                        {device.manageCredentials &&
-                          device.platform === "windows-x64" && (
-                            <Dropdown.Item
-                              id="credentials"
-                              textValue="Windows 凭据"
-                            >
-                              <Label>Windows 凭据</Label>
+                          <Dropdown.Item
+                            id="terminal"
+                            textValue="终端"
+                            isDisabled={!device.terminalAvailable}
+                          >
+                            <Icon name="terminal" className="size-4" />
+                            <Label>终端</Label>
+                            <Dropdown.ItemIndicator />
+                          </Dropdown.Item>
+                        </Dropdown.Menu>
+                      </Dropdown.Popover>
+                    </Dropdown>
+                  </ButtonGroup>
+                )}
+                {mode === "grants" ? (
+                  <Button variant="secondary" onPress={() => setGrant(device)}>
+                    分配权限
+                  </Button>
+                ) : (
+                  (device.canManage ||
+                    administrator ||
+                    (device.manageCredentials &&
+                      device.platform === "windows-x64")) && (
+                    <Dropdown>
+                      <Button
+                        variant="ghost"
+                        isIconOnly
+                        aria-label={`管理设备 ${device.name}`}
+                      >
+                        <Icon name="ellipsis" />
+                      </Button>
+                      <Dropdown.Popover>
+                        <Dropdown.Menu
+                          onAction={(key) => {
+                            if (key === "grants") setGrant(device);
+                            else if (
+                              key === "rename" ||
+                              key === "transfer" ||
+                              key === "remove" ||
+                              key === "install" ||
+                              key === "credentials" ||
+                              key === "update"
+                            )
+                              setDialog({ action: key, device });
+                          }}
+                        >
+                          {administrator && (
+                            <Dropdown.Item id="transfer" textValue="修改所有者">
+                              <Label>修改所有者</Label>
                             </Dropdown.Item>
                           )}
-                        {device.canManage && (
-                          <Dropdown.Item
-                            id="remove"
-                            textValue="删除设备"
-                            variant="danger"
-                          >
-                            <Label>删除设备</Label>
-                          </Dropdown.Item>
-                        )}
-                      </Dropdown.Menu>
-                    </Dropdown.Popover>
-                  </Dropdown>
-                )
-              )}
-            </div>
-          </>
-        );
+                          {(device.canManage || administrator) && (
+                            <>
+                              <Dropdown.Item id="grants" textValue="分配权限">
+                                <Label>分配权限</Label>
+                              </Dropdown.Item>
+                            </>
+                          )}
+                          {device.canManage && (
+                            <>
+                              <Dropdown.Item id="rename" textValue="重命名">
+                                <Label>重命名</Label>
+                              </Dropdown.Item>
+                              <Dropdown.Item
+                                id="install"
+                                textValue="安装与接入"
+                              >
+                                <Label>安装与接入</Label>
+                              </Dropdown.Item>
+                              <Dropdown.Item
+                                id="update"
+                                textValue="更新 Agent"
+                                isDisabled={!device.online}
+                              >
+                                <Label>更新 Agent</Label>
+                              </Dropdown.Item>
+                            </>
+                          )}
+                          {device.manageCredentials &&
+                            device.platform === "windows-x64" && (
+                              <Dropdown.Item
+                                id="credentials"
+                                textValue="Windows 凭据"
+                              >
+                                <Label>Windows 凭据</Label>
+                              </Dropdown.Item>
+                            )}
+                          {device.canManage && (
+                            <Dropdown.Item
+                              id="remove"
+                              textValue="删除设备"
+                              variant="danger"
+                            >
+                              <Label>删除设备</Label>
+                            </Dropdown.Item>
+                          )}
+                        </Dropdown.Menu>
+                      </Dropdown.Popover>
+                    </Dropdown>
+                  )
+                )}
+              </div>
+            </>
+          );
+        },
       },
-    },
-  ];
+    ],
+    [personal, mode, administrator, targets, desktops.connecting, connect],
+  );
   return (
     <Page
       title={title}
@@ -468,9 +489,7 @@ function DeviceList({
               { id: "offline", label: "离线" },
             ]}
           />
-          <span className="text-muted text-sm">
-            {feed.devices.filter((item) => item.online).length} 台在线
-          </span>
+          <span className="text-muted text-sm">{onlineCount} 台在线</span>
         </search>
         {feed.loading ? (
           <LoadingSkeleton kind="table" label="正在加载设备" />
@@ -478,7 +497,7 @@ function DeviceList({
           <DataGrid
             aria-label="设备列表"
             columns={columns}
-            data={filtered.slice((currentPage - 1) * 12, currentPage * 12)}
+            data={pageData}
             getRowId={(item) => item.id}
             contentClassName="min-w-[740px]"
           />

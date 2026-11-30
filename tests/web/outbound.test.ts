@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import { DesktopOutbound } from "../../web/src/sessions/desktop/outbound.session";
 
 class Socket {
-  readyState: number = WebSocket.OPEN;
+  readyState: WebSocket["readyState"] = WebSocket.OPEN;
   bufferedAmount = 32768;
   sent: number[] = [];
   send(data: Parameters<WebSocket["send"]>[0]) {
     if (!(data instanceof Uint8Array)) throw new Error("Unexpected encoding");
-    this.sent.push(data[0]);
+    this.sent.push(data[0]!);
   }
 }
 
@@ -81,7 +81,7 @@ test("coalescing replaceable messages refreshes age and non-expiring control mes
     value: { now: () => now },
     configurable: true,
   });
-  const { socket, failures, writer } = fixture();
+  const { writer } = fixture();
   try {
     writer.send({ id: 10, generation: 2, input: true }, "pointer", true);
     writer.send({ id: 99, generation: 0, input: false }, "feedback", false);

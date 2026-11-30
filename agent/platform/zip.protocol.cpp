@@ -43,6 +43,7 @@ void appendLe64(std::string& out, std::uint64_t v) {
         out.push_back(static_cast<char>((v >> (i * 8)) & 0xFFu));
     }
 }
+} // namespace
 
 bool validUtf8(std::string_view text) noexcept {
     std::size_t i = 0;
@@ -87,7 +88,6 @@ bool validUtf8(std::string_view text) noexcept {
     }
     return true;
 }
-} // namespace
 
 struct StreamingZipWriter::Impl {
     std::vector<ZipCentralEntry> central;
@@ -258,14 +258,20 @@ bool StreamingZipWriter::validArchiveName(std::string_view name) noexcept {
         !validUtf8(name)) {
         return false;
     }
+    const bool trailingSlash = name.back() == '/';
+    const std::string_view body = trailingSlash ? name.substr(0, name.size() - 1) : name;
+    if (body.empty() || body.back() == '/') {
+        return false;
+    }
     std::size_t pos = 0;
-    while (pos < name.size()) {
-        const auto next = name.find('/', pos);
-        const auto segment = next == std::string_view::npos ? name.substr(pos) : name.substr(pos, next - pos);
-        if (segment == "." || segment == "..") {
+    while (pos < body.size()) {
+        const auto next = body.find('/', pos);
+        const auto segment = next == std::string_view::npos ? body.substr(pos) : body.substr(pos, next - pos);
+        if (segment.empty() || segment == "." || segment == "..") {
             return false;
         }
-        if (segment.empty() && next != name.size() - 1) {
+        if (segment.size() >= 2 && segment[1] == ':' &&
+            ((segment[0] >= 'A' && segment[0] <= 'Z') || (segment[0] >= 'a' && segment[0] <= 'z'))) {
             return false;
         }
         if (next == std::string_view::npos) {
