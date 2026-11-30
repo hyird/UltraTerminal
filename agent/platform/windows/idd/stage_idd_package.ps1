@@ -2,8 +2,6 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$DllPath,
-    [Parameter(Mandatory)][string]$Dll1709Path,
-    [Parameter(Mandatory)][string]$Dll1607Path,
     [Parameter(Mandatory)][string]$InfPath,
     [Parameter(Mandatory)][string]$StageDir,
     [Parameter(Mandatory)][string]$Inf2CatExe,
@@ -19,24 +17,17 @@ foreach ($stale in @('ultraterimal_idd.dll', 'ultraterimal_idd_1709.dll', 'ultra
 }
 
 $stagedDll = Join-Path $fullStage 'ultraterimal_idd.dll'
-$stagedDll1709 = Join-Path $fullStage 'ultraterimal_idd_1709.dll'
-$stagedDll1607 = Join-Path $fullStage 'ultraterimal_idd_1607.dll'
 $stagedInf = Join-Path $fullStage 'ultraterimal_idd.inf'
 $stagedCat = Join-Path $fullStage 'ultraterimal_idd.cat'
 $stagedCer = Join-Path $fullStage 'ultraterimal_idd.cer'
-$stagedDlls = @($stagedDll, $stagedDll1709, $stagedDll1607)
-$inf2CatOsList = '10_AU_X64,Server2016_X64,10_RS2_X64,10_RS3_X64,10_RS4_X64,10_RS5_X64,ServerRS5_X64,10_19H1_X64,10_VB_X64,ServerFE_X64,10_CO_X64,10_NI_X64,10_GE_X64,Server2025_X64'
+$inf2CatOsList = '10_19H1_X64,10_VB_X64,ServerFE_X64,10_CO_X64,10_NI_X64,10_GE_X64,Server2025_X64'
 
 Copy-Item -LiteralPath $DllPath -Destination $stagedDll -Force
-Copy-Item -LiteralPath $Dll1709Path -Destination $stagedDll1709 -Force
-Copy-Item -LiteralPath $Dll1607Path -Destination $stagedDll1607 -Force
 Copy-Item -LiteralPath $InfPath -Destination $stagedInf -Force
 
 if ($SignSha1) {
-    foreach ($dll in $stagedDlls) {
-        & $SignToolExe sign /fd SHA256 /sha1 $SignSha1 $dll
-        if ($LASTEXITCODE -ne 0) { throw "Failed to sign $dll with provided SHA1 thumbprint" }
-    }
+    & $SignToolExe sign /fd SHA256 /sha1 $SignSha1 $stagedDll
+    if ($LASTEXITCODE -ne 0) { throw "Failed to sign $stagedDll with provided SHA1 thumbprint" }
     & $Inf2CatExe "/driver:$fullStage" "/os:$inf2CatOsList"
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedCat)) { throw 'Inf2Cat failed to generate ultraterimal_idd.cat' }
     & $SignToolExe sign /fd SHA256 /sha1 $SignSha1 $stagedCat
@@ -77,11 +68,9 @@ if ($SignSha1) {
         [IO.File]::WriteAllBytes($tempPfx, $pfxBytes)
         [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
 
-        # Sign all UMDF binaries first, generate the catalog over the signed binaries, then sign the catalog.
-        foreach ($dll in $stagedDlls) {
-            & $SignToolExe sign /fd SHA256 /f $tempPfx /p $pfxPassword $dll
-            if ($LASTEXITCODE -ne 0) { throw "Failed to sign $dll" }
-        }
+        # Sign the UMDF binary first, generate the catalog over the signed binary, then sign the catalog.
+        & $SignToolExe sign /fd SHA256 /f $tempPfx /p $pfxPassword $stagedDll
+        if ($LASTEXITCODE -ne 0) { throw "Failed to sign $stagedDll" }
         & $Inf2CatExe "/driver:$fullStage" "/os:$inf2CatOsList"
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedCat)) { throw 'Inf2Cat failed to generate ultraterimal_idd.cat' }
         & $SignToolExe sign /fd SHA256 /f $tempPfx /p $pfxPassword $stagedCat
@@ -94,7 +83,7 @@ if ($SignSha1) {
     }
 }
 
-foreach ($signedFile in ($stagedDlls + @($stagedCat))) {
+foreach ($signedFile in @($stagedDll, $stagedCat)) {
     $sig = Get-AuthenticodeSignature -LiteralPath $signedFile
     if (-not $sig -or $sig.Status -notin @('Valid', 'UnknownError') -or -not $sig.SignerCertificate) {
         throw "IDD driver artifact has an invalid or missing Authenticode signature: $signedFile (status=$($sig.Status))"

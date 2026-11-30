@@ -39,16 +39,17 @@ int main() {
     assert(!isSoftwareDisplayAdapter(L"AMD Radeon RX 7900 XTX", 0x1002));
     assert(!isSoftwareDisplayAdapter(L"Intel(R) UHD Graphics 770", 0x8086));
 
-    // Windows build support check (Win10 1607 / Server 2016 build 14393+ through Win11 / Server 2025)
-    assert(isSupportedIddWindowsVersion(10, 14393));
-    assert(isSupportedIddWindowsVersion(10, 16299));
-    assert(isSupportedIddWindowsVersion(10, 17134));
-    assert(isSupportedIddWindowsVersion(10, 17763));
+    // Windows build support check (Win10 1903 / Server 2022+ build 18362+ through Win11 / Server 2025)
+    assert(!isSupportedIddWindowsVersion(6, 3));
+    assert(!isSupportedIddWindowsVersion(10, 14393));
+    assert(!isSupportedIddWindowsVersion(10, 16299));
+    assert(!isSupportedIddWindowsVersion(10, 17134));
+    assert(!isSupportedIddWindowsVersion(10, 17763));
+    assert(isSupportedIddWindowsVersion(10, 18362));
     assert(isSupportedIddWindowsVersion(10, 19041));
+    assert(isSupportedIddWindowsVersion(10, 20348));
     assert(isSupportedIddWindowsVersion(10, 26100));
     assert(isSupportedIddWindowsVersion(11, 0));
-    assert(!isSupportedIddWindowsVersion(10, 10586));
-    assert(!isSupportedIddWindowsVersion(6, 3));
 
     // 2. Dirty band computation tests
     {

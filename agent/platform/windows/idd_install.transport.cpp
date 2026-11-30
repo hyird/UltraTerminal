@@ -13,6 +13,8 @@
 #include <windows.h>
 #include <cfgmgr32.h>
 #include <devguid.h>
+#include <initguid.h>
+#include <devpkey.h>
 #include <setupapi.h>
 #include <wincrypt.h>
 // clang-format on
@@ -28,6 +30,8 @@ constexpr DWORD kInstallFlagForce = 0x00000001u;
 constexpr DWORD kErrorDeviceInstallInProgress = 0xE000023Du;
 constexpr int kMaxInstallInProgressAttempts = 20;
 constexpr DWORD kInstallInProgressRetryDelayMs = 500u;
+constexpr int kMaxStartVerifyAttempts = 30;
+constexpr DWORD kStartVerifyPollMs = 100u;
 constexpr wchar_t kEphemeralIddCertCommonName[] = L"Ultraterimal IDD Driver";
 
 [[noreturn]] void throwWin32Error(const char* operation, DWORD code) {
@@ -260,6 +264,7 @@ std::optional<std::wstring> readInfDriverVersion(const std::filesystem::path& in
 
 struct ExistingIddStatus {
     bool present = false;
+    bool healthy = false;
     bool healthyAndCurrent = false;
 };
 
@@ -283,13 +288,89 @@ ExistingIddStatus inspectAndPruneIddDevices(const std::optional<std::wstring>& t
             continue;
         }
         result.present = true;
-        if (state == DevNodeState::kPresentStarted && targetVersion) {
-            const auto installed = queryInstalledDriverVersion(devInfo.value, devData);
-            result.healthyAndCurrent = installed.has_value() && *installed == *targetVersion;
+        if (state == DevNodeState::kPresentStarted) {
+            result.healthy = true;
+            if (targetVersion) {
+                const auto installed = queryInstalledDriverVersion(devInfo.value, devData);
+                result.healthyAndCurrent = installed.has_value() && *installed == *targetVersion;
+            }
         }
         devData.cbSize = sizeof(devData);
     }
     return result;
+}
+
+std::optional<std::uint32_t> queryDevNodeProblemStatus(HDEVINFO devInfo, SP_DEVINFO_DATA& devData) noexcept {
+    DEVPROPTYPE propType = 0;
+    LONG statusValue = 0;
+    if (!SetupDiGetDevicePropertyW(devInfo, &devData, &DEVPKEY_Device_ProblemStatus, &propType,
+                                   reinterpret_cast<PBYTE>(&statusValue), sizeof(statusValue), nullptr, 0)) {
+        return std::nullopt;
+    }
+    if (propType != DEVPROP_TYPE_NTSTATUS) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(statusValue);
+}
+
+void verifyInstalledIddDevice(bool rebootRequired, bool removeOnFailure) {
+    ULONG lastStatus = 0;
+    ULONG lastProblem = 0;
+    bool foundPresent = false;
+
+    for (int attempt = 0; attempt < kMaxStartVerifyAttempts; ++attempt) {
+        DevInfoGuard devInfo{SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT)};
+        if (devInfo.value != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA devData{};
+            devData.cbSize = sizeof(devData);
+            for (DWORD i = 0; SetupDiEnumDeviceInfo(devInfo.value, i, &devData); ++i) {
+                if (!hasHardwareId(devInfo.value, devData, idd::kHardwareId)) {
+                    devData.cbSize = sizeof(devData);
+                    continue;
+                }
+                ULONG status = 0;
+                ULONG problem = 0;
+                if (CM_Get_DevNode_Status(&status, &problem, devData.DevInst, 0) != CR_SUCCESS) {
+                    devData.cbSize = sizeof(devData);
+                    continue;
+                }
+                foundPresent = true;
+                lastStatus = status;
+                lastProblem = problem;
+                if ((status & DN_STARTED) != 0 && (status & DN_HAS_PROBLEM) == 0 && problem == 0) {
+                    return;
+                }
+                if (rebootRequired && problem == CM_PROB_NEED_RESTART) {
+                    return;
+                }
+                if ((status & DN_HAS_PROBLEM) != 0 || problem != 0) {
+                    const auto problemStatus = queryDevNodeProblemStatus(devInfo.value, devData);
+                    if (removeOnFailure) {
+                        removeIddDriver();
+                    }
+                    const std::string detail = problemStatus
+                                                   ? std::format("IDD device failed to start (ProblemCode={}, ProblemStatus=0x{:08X})",
+                                                                 problem, *problemStatus)
+                                                   : std::format("IDD device failed to start (ProblemCode={})", problem);
+                    throw std::runtime_error(detail);
+                }
+                break;
+            }
+        }
+        if (attempt + 1 < kMaxStartVerifyAttempts) {
+            Sleep(kStartVerifyPollMs);
+        }
+    }
+
+    if (removeOnFailure) {
+        removeIddDriver();
+    }
+    if (!foundPresent) {
+        throw std::runtime_error("IDD device was not present after installation");
+    }
+    throw std::runtime_error(std::format(
+        "IDD device did not reach started state after installation (DevNodeStatus=0x{:08X}, ProblemCode={})",
+        lastStatus, lastProblem));
 }
 
 void importCertificateIfPresent(const std::filesystem::path& cerPath) {
@@ -430,20 +511,19 @@ std::optional<std::wstring> parseInfDriverVersion(std::string_view infContent) n
 void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdate) {
     if (const auto version = queryWindowsVersion();
         version && !isSupportedIddWindowsVersion(version->first, version->second)) {
+        // Remove any leftover failed Root\UltraterimalIdd device node from an older release.
+        removeIddDriver();
         throw std::runtime_error(std::format(
-            "IDD driver requires Windows 10 build {}+ (detected {}.0.{})",
+            "IDD driver requires Windows 10 1903 (build {})+ / Server 2022+ (detected {}.0.{})",
             kMinIddWindowsBuild, version->first, version->second));
     }
     const auto fullDir = std::filesystem::weakly_canonical(iddDirectory);
     const auto infPath = fullDir / L"ultraterimal_idd.inf";
     const auto dllPath = fullDir / L"ultraterimal_idd.dll";
-    const auto dll1709Path = fullDir / L"ultraterimal_idd_1709.dll";
-    const auto dll1607Path = fullDir / L"ultraterimal_idd_1607.dll";
     const auto catPath = fullDir / L"ultraterimal_idd.cat";
+    const auto cerPath = fullDir / L"ultraterimal_idd.cer";
     if (!std::filesystem::is_regular_file(infPath) ||
         !std::filesystem::is_regular_file(dllPath) ||
-        !std::filesystem::is_regular_file(dll1709Path) ||
-        !std::filesystem::is_regular_file(dll1607Path) ||
         !std::filesystem::is_regular_file(catPath)) {
         throw std::runtime_error("IDD driver package files are missing");
     }
@@ -454,7 +534,7 @@ void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdat
         return;
     }
 
-    importCertificateIfPresent(fullDir / L"ultraterimal_idd.cer");
+    importCertificateIfPresent(cerPath);
 
     NonInteractiveSetupGuard nonInteractive;
     // Stage the signed package into the Windows Driver Store before registering
@@ -490,6 +570,7 @@ void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdat
     for (int attempt = 0; attempt < kMaxInstallInProgressAttempts; ++attempt) {
         BOOL rebootRequired = FALSE;
         if (updateFn(nullptr, idd::kHardwareId, infPath.c_str(), kInstallFlagForce, &rebootRequired)) {
+            verifyInstalledIddDevice(rebootRequired != FALSE, createdNewDevice || !existing.healthy);
             return;
         }
         lastError = GetLastError();

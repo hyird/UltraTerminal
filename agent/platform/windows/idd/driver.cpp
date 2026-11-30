@@ -550,7 +550,7 @@ class SwapChainProcessor {
                 continue;
             }
 #endif
-            // Non-system-memory swapchain (hardware GPU or IddCx < 1.6 such as Server 2016/2019)
+            // Non-system-memory swapchain (hardware GPU or IddCx 1.4-1.5 such as Win10 1903/1909)
             // cannot serve zero-copy SHM; drain frames so DXGI handles capture while keeping
             // driverActive=1 so custom resolution control remains available.
             IDARG_OUT_RELEASEANDACQUIREBUFFER out{};

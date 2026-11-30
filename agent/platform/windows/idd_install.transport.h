@@ -8,9 +8,11 @@
 
 namespace ultraterimal::agent {
 
-// Minimum Windows build required by ultraterimal_idd.inf (Windows 10 1607 / Server 2016+).
+// Minimum Windows build required by ultraterimal_idd.inf (Windows 10 1903 / Server 2022+).
+// Earlier Windows 10 builds (1607-1809 / Server 2016-2019) enforce a Microsoft-root signature
+// restriction on non-USB software IDD devices inside IddCx.dll and are not supported.
 inline constexpr std::uint32_t kMinIddWindowsMajor = 10u;
-inline constexpr std::uint32_t kMinIddWindowsBuild = 14393u;
+inline constexpr std::uint32_t kMinIddWindowsBuild = 18362u;
 
 // Returns whether the Windows version satisfies ultraterimal_idd.inf requirements.
 bool isSupportedIddWindowsVersion(std::uint32_t majorVersion, std::uint32_t buildNumber) noexcept;
