@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { Button, Card } from "@heroui/react";
+import { useEffect, useRef, useState } from "react";
+import { Button, Card, toast } from "@heroui/react";
 import { useNavigate } from "react-router";
-import { Field, Notice, failureText } from "../../components/form";
+import { Field, failureText } from "../../components/form";
 import { ApiError } from "../../lib/http";
 import { login } from "../identity/identity.service";
 import { useAuth } from "../../store/auth";
@@ -14,16 +14,23 @@ export function LoginPage() {
   const [step, setStep] = useState<"password" | "totp" | "recovery">(
     "password",
   );
-  const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const errorToastId = useRef<string | null>(null);
+  function clearErrorToast() {
+    if (errorToastId.current !== null) {
+      toast.close(errorToastId.current);
+      errorToastId.current = null;
+    }
+  }
   useEffect(() => {
     document.title = `${step === "password" ? "登录" : "身份验证"} · Ultraterimal`;
   }, [step]);
+  useEffect(() => clearErrorToast, []);
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (busy) return;
     setBusy(true);
-    setError("");
+    clearErrorToast();
     try {
       const user = await login(
         username,
@@ -38,12 +45,20 @@ export function LoginPage() {
       if (reason instanceof ApiError && reason.code === "factor_required") {
         setStep("totp");
         setCode("");
-      } else
-        setError(
+      } else {
+        const message =
           reason instanceof ApiError && reason.status === 401
             ? "账号、密码或验证码不正确，请重新输入"
-            : failureText(reason),
-        );
+            : failureText(reason);
+        clearErrorToast();
+        let id: string | null = null;
+        id = toast.danger(message, {
+          onClose: () => {
+            if (errorToastId.current === id) errorToastId.current = null;
+          },
+        });
+        errorToastId.current = id;
+      }
     } finally {
       setBusy(false);
     }
@@ -72,7 +87,6 @@ export function LoginPage() {
           className="flex flex-col gap-3"
           onSubmit={submit}
         >
-          <Notice>{error}</Notice>
           {step === "password" ? (
             <>
               <Field
@@ -118,7 +132,7 @@ export function LoginPage() {
                 variant="ghost"
                 onPress={() => {
                   setCode("");
-                  setError("");
+                  clearErrorToast();
                   setStep(step === "totp" ? "recovery" : "totp");
                 }}
               >
@@ -130,7 +144,7 @@ export function LoginPage() {
                   setStep("password");
                   setPassword("");
                   setCode("");
-                  setError("");
+                  clearErrorToast();
                 }}
               >
                 返回登录
