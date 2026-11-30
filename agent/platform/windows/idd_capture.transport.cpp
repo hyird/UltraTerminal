@@ -103,7 +103,7 @@ IddSharedCapture::IddSharedCapture() : state_(std::make_unique<State>()) {
 
 IddSharedCapture::~IddSharedCapture() = default;
 
-bool IddSharedCapture::isActiveInSystemMemory() const noexcept {
+bool IddSharedCapture::isDriverActive() const noexcept {
     if (!state_ || !state_->region) {
         return false;
     }
@@ -112,8 +112,7 @@ bool IddSharedCapture::isActiveInSystemMemory() const noexcept {
         header.version.load(std::memory_order_acquire) != idd::kShmVersion) {
         return false;
     }
-    if (header.driverActive.load(std::memory_order_acquire) == 0 ||
-        header.inSystemMemory.load(std::memory_order_acquire) == 0) {
+    if (header.driverActive.load(std::memory_order_acquire) == 0) {
         return false;
     }
     const auto heartbeat = header.heartbeatQpc.load(std::memory_order_acquire);
@@ -133,6 +132,10 @@ bool IddSharedCapture::isActiveInSystemMemory() const noexcept {
         return false;
     }
     return true;
+}
+
+bool IddSharedCapture::isActiveInSystemMemory() const noexcept {
+    return isDriverActive() && state_->region->header.inSystemMemory.load(std::memory_order_acquire) != 0;
 }
 
 bool IddSharedCapture::waitForDriverReady(std::chrono::milliseconds timeout,
@@ -182,6 +185,9 @@ bool IddSharedCapture::waitForDriverReady(std::chrono::milliseconds timeout,
         while (Clock::now() < deadline) {
             if (hasFrame()) {
                 break;
+            }
+            if (isDriverActive() && !isActiveInSystemMemory()) {
+                return false;
             }
             if (!nudged && isActiveInSystemMemory()) {
                 nudged = true;
@@ -258,7 +264,7 @@ bool IddSharedCapture::waitForDriverReady(std::chrono::milliseconds timeout,
 
 bool IddSharedCapture::requestCustomMode(std::uint32_t width, std::uint32_t height,
                                          std::chrono::milliseconds timeout) noexcept {
-    if (!state_ || !state_->region || !idd::isValidCustomMode(width, height) || !isActiveInSystemMemory()) {
+    if (!state_ || !state_->region || !idd::isValidCustomMode(width, height) || !isDriverActive()) {
         return false;
     }
     auto& header = state_->region->header;

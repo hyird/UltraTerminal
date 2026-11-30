@@ -1,10 +1,12 @@
 #include "idd_install.transport.h"
 
 #include <cctype>
+#include <format>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 // clang-format off
@@ -21,8 +23,34 @@ namespace ultraterimal::agent {
 namespace {
 
 using UpdateDriverFn = BOOL(WINAPI*)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
+using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
 constexpr DWORD kInstallFlagForce = 0x00000001u;
 constexpr DWORD kErrorDeviceInstallInProgress = 0xE000023Du;
+constexpr int kMaxInstallInProgressAttempts = 20;
+constexpr DWORD kInstallInProgressRetryDelayMs = 500u;
+constexpr wchar_t kEphemeralIddCertCommonName[] = L"Ultraterimal IDD Driver";
+
+[[noreturn]] void throwWin32Error(const char* operation, DWORD code) {
+    const std::string context = std::format("{} (0x{:08X})", operation, code);
+    throw std::system_error(static_cast<int>(code), std::system_category(), context);
+}
+
+std::optional<std::pair<std::uint32_t, std::uint32_t>> queryWindowsVersion() noexcept {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) {
+        return std::nullopt;
+    }
+    auto* fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+    if (!fn) {
+        return std::nullopt;
+    }
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (fn(&info) != 0) {
+        return std::nullopt;
+    }
+    return std::pair{static_cast<std::uint32_t>(info.dwMajorVersion), static_cast<std::uint32_t>(info.dwBuildNumber)};
+}
 
 struct DevInfoGuard {
     HDEVINFO value = INVALID_HANDLE_VALUE;
@@ -51,6 +79,23 @@ struct CertStoreGuard {
     }
 };
 
+struct CertContextGuard {
+    PCCERT_CONTEXT value = nullptr;
+    ~CertContextGuard() {
+        if (value) {
+            CertFreeCertificateContext(value);
+        }
+    }
+};
+
+struct NonInteractiveSetupGuard {
+    BOOL previous = FALSE;
+    NonInteractiveSetupGuard() noexcept : previous(SetupSetNonInteractiveMode(TRUE)) {}
+    ~NonInteractiveSetupGuard() {
+        (void)SetupSetNonInteractiveMode(previous);
+    }
+};
+
 struct RegKeyGuard {
     HKEY value = reinterpret_cast<HKEY>(INVALID_HANDLE_VALUE);
     ~RegKeyGuard() {
@@ -59,6 +104,40 @@ struct RegKeyGuard {
         }
     }
 };
+
+std::wstring readCertCommonName(PCCERT_CONTEXT cert, DWORD flags) {
+    const DWORD chars = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, flags,
+                                           const_cast<char*>(szOID_COMMON_NAME), nullptr, 0);
+    if (chars <= 1) {
+        return {};
+    }
+    std::wstring name(chars, L'\0');
+    const DWORD written = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, flags,
+                                             const_cast<char*>(szOID_COMMON_NAME), name.data(), chars);
+    if (written <= 1) {
+        return {};
+    }
+    name.resize(written - 1);
+    return name;
+}
+
+bool isEphemeralIddCert(PCCERT_CONTEXT cert) {
+    return readCertCommonName(cert, 0) == kEphemeralIddCertCommonName &&
+           readCertCommonName(cert, CERT_NAME_ISSUER_FLAG) == kEphemeralIddCertCommonName;
+}
+
+std::vector<BYTE> readCertSha1(PCCERT_CONTEXT cert) {
+    DWORD size = 0;
+    if (!CertGetCertificateContextProperty(cert, CERT_HASH_PROP_ID, nullptr, &size) || size == 0) {
+        return {};
+    }
+    std::vector<BYTE> hash(size);
+    if (!CertGetCertificateContextProperty(cert, CERT_HASH_PROP_ID, hash.data(), &size)) {
+        return {};
+    }
+    hash.resize(size);
+    return hash;
+}
 
 std::string_view trimAscii(std::string_view text) noexcept {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r')) {
@@ -225,19 +304,39 @@ void importCertificateIfPresent(const std::filesystem::path& cerPath) {
     if (bytes.empty()) {
         throw std::runtime_error("IDD driver certificate is empty");
     }
+    CertContextGuard incoming{CertCreateCertificateContext(
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, bytes.data(), static_cast<DWORD>(bytes.size()))};
+    if (!incoming.value) {
+        throwWin32Error("CertCreateCertificateContext", GetLastError());
+    }
+    const bool pruneOlderEphemeral = isEphemeralIddCert(incoming.value);
+    const auto incomingHash = pruneOlderEphemeral ? readCertSha1(incoming.value) : std::vector<BYTE>{};
+
     for (const wchar_t* storeName : {L"Root", L"TrustedPublisher"}) {
         // Omit CERT_STORE_OPEN_EXISTING_FLAG so LocalMachine\TrustedPublisher is
         // created automatically on clean Windows installations where it does not exist yet.
         CertStoreGuard store{CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
                                            CERT_SYSTEM_STORE_LOCAL_MACHINE, storeName)};
         if (!store.value) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CertOpenStore");
+            throwWin32Error("CertOpenStore", GetLastError());
         }
-        if (!CertAddEncodedCertificateToStore(store.value, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                                              bytes.data(), static_cast<DWORD>(bytes.size()),
+        if (!CertAddCertificateContextToStore(store.value, incoming.value,
                                               CERT_STORE_ADD_REPLACE_EXISTING, nullptr)) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
-                                    "CertAddEncodedCertificateToStore");
+            throwWin32Error("CertAddCertificateContextToStore", GetLastError());
+        }
+        if (pruneOlderEphemeral && !incomingHash.empty()) {
+            std::vector<PCCERT_CONTEXT> stale;
+            for (PCCERT_CONTEXT existing = CertEnumCertificatesInStore(store.value, nullptr);
+                 existing != nullptr;
+                 existing = CertEnumCertificatesInStore(store.value, existing)) {
+                if (isEphemeralIddCert(existing) && readCertSha1(existing) != incomingHash) {
+                    stale.push_back(CertDuplicateCertificateContext(existing));
+                }
+            }
+            for (PCCERT_CONTEXT cert : stale) {
+                // CertDeleteCertificateFromStore always releases the passed certificate context.
+                (void)CertDeleteCertificateFromStore(cert);
+            }
         }
     }
 }
@@ -245,13 +344,13 @@ void importCertificateIfPresent(const std::filesystem::path& cerPath) {
 void createRootIddDevice() {
     DevInfoGuard devInfo{SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, nullptr)};
     if (devInfo.value == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "SetupDiCreateDeviceInfoList");
+        throwWin32Error("SetupDiCreateDeviceInfoList", GetLastError());
     }
     SP_DEVINFO_DATA devData{};
     devData.cbSize = sizeof(devData);
     if (!SetupDiCreateDeviceInfoW(devInfo.value, L"Display", &GUID_DEVCLASS_DISPLAY,
                                   idd::kAdapterFriendlyName, nullptr, DICD_GENERATE_ID, &devData)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "SetupDiCreateDeviceInfoW");
+        throwWin32Error("SetupDiCreateDeviceInfoW", GetLastError());
     }
     std::wstring hwIdMultiSz(idd::kHardwareId);
     hwIdMultiSz.push_back(L'\0');
@@ -259,14 +358,19 @@ void createRootIddDevice() {
     if (!SetupDiSetDeviceRegistryPropertyW(devInfo.value, &devData, SPDRP_HARDWAREID,
                                            reinterpret_cast<const BYTE*>(hwIdMultiSz.data()),
                                            static_cast<DWORD>(hwIdMultiSz.size() * sizeof(wchar_t)))) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "SetupDiSetDeviceRegistryPropertyW");
+        throwWin32Error("SetupDiSetDeviceRegistryPropertyW", GetLastError());
     }
     if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, devInfo.value, &devData)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "SetupDiCallClassInstaller(DIF_REGISTERDEVICE)");
+        throwWin32Error("SetupDiCallClassInstaller(DIF_REGISTERDEVICE)", GetLastError());
     }
 }
 
 } // namespace
+
+bool isSupportedIddWindowsVersion(std::uint32_t majorVersion, std::uint32_t buildNumber) noexcept {
+    return majorVersion > kMinIddWindowsMajor ||
+           (majorVersion == kMinIddWindowsMajor && buildNumber >= kMinIddWindowsBuild);
+}
 
 std::optional<std::wstring> parseInfDriverVersion(std::string_view infContent) noexcept {
     try {
@@ -324,12 +428,22 @@ std::optional<std::wstring> parseInfDriverVersion(std::string_view infContent) n
 }
 
 void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdate) {
+    if (const auto version = queryWindowsVersion();
+        version && !isSupportedIddWindowsVersion(version->first, version->second)) {
+        throw std::runtime_error(std::format(
+            "IDD driver requires Windows 10 build {}+ (detected {}.0.{})",
+            kMinIddWindowsBuild, version->first, version->second));
+    }
     const auto fullDir = std::filesystem::weakly_canonical(iddDirectory);
     const auto infPath = fullDir / L"ultraterimal_idd.inf";
     const auto dllPath = fullDir / L"ultraterimal_idd.dll";
+    const auto dll1709Path = fullDir / L"ultraterimal_idd_1709.dll";
+    const auto dll1607Path = fullDir / L"ultraterimal_idd_1607.dll";
     const auto catPath = fullDir / L"ultraterimal_idd.cat";
     if (!std::filesystem::is_regular_file(infPath) ||
         !std::filesystem::is_regular_file(dllPath) ||
+        !std::filesystem::is_regular_file(dll1709Path) ||
+        !std::filesystem::is_regular_file(dll1607Path) ||
         !std::filesystem::is_regular_file(catPath)) {
         throw std::runtime_error("IDD driver package files are missing");
     }
@@ -342,6 +456,13 @@ void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdat
 
     importCertificateIfPresent(fullDir / L"ultraterimal_idd.cer");
 
+    NonInteractiveSetupGuard nonInteractive;
+    // Stage the signed package into the Windows Driver Store before registering
+    // the virtual root device so PnP immediately resolves it without racing.
+    if (!SetupCopyOEMInfW(infPath.c_str(), fullDir.c_str(), SPOST_PATH, 0, nullptr, 0, nullptr, nullptr)) {
+        throwWin32Error("SetupCopyOEMInfW", GetLastError());
+    }
+
     bool createdNewDevice = false;
     if (!existing.present) {
         createRootIddDevice();
@@ -350,38 +471,38 @@ void installIddDriver(const std::filesystem::path& iddDirectory, bool forceUpdat
 
     ModuleGuard newdev{LoadLibraryExW(L"newdev.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
     if (!newdev.value) {
-        const int err = static_cast<int>(GetLastError());
+        const DWORD err = GetLastError();
         if (createdNewDevice) {
             removeIddDriver();
         }
-        throw std::system_error(err, std::system_category(), "LoadLibraryW(newdev.dll)");
+        throwWin32Error("LoadLibraryExW(newdev.dll)", err);
     }
     auto* updateFn = reinterpret_cast<UpdateDriverFn>(GetProcAddress(newdev.value, "UpdateDriverForPlugAndPlayDevicesW"));
     if (!updateFn) {
-        const int err = static_cast<int>(GetLastError());
+        const DWORD err = GetLastError();
         if (createdNewDevice) {
             removeIddDriver();
         }
-        throw std::system_error(err, std::system_category(), "GetProcAddress(UpdateDriverForPlugAndPlayDevicesW)");
+        throwWin32Error("GetProcAddress(UpdateDriverForPlugAndPlayDevicesW)", err);
     }
 
     DWORD lastError = ERROR_SUCCESS;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < kMaxInstallInProgressAttempts; ++attempt) {
         BOOL rebootRequired = FALSE;
         if (updateFn(nullptr, idd::kHardwareId, infPath.c_str(), kInstallFlagForce, &rebootRequired)) {
             return;
         }
         lastError = GetLastError();
-        if (lastError != kErrorDeviceInstallInProgress || attempt == 2) {
+        if (lastError != kErrorDeviceInstallInProgress || attempt + 1 >= kMaxInstallInProgressAttempts) {
             break;
         }
-        Sleep(500);
+        Sleep(kInstallInProgressRetryDelayMs);
     }
 
     if (createdNewDevice) {
         removeIddDriver();
     }
-    throw std::system_error(static_cast<int>(lastError), std::system_category(), "UpdateDriverForPlugAndPlayDevicesW");
+    throwWin32Error("UpdateDriverForPlugAndPlayDevicesW", lastError);
 }
 
 void removeIddDriver() {

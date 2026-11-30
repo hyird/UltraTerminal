@@ -89,12 +89,12 @@ if (-not $SkipIdd) {
         throw 'IDD driver package directory is missing; build ultraterimal-idd-driver with WDK enabled or pass -IddDriverDir.'
     }
     New-Item -ItemType Directory -Path $iddStage -Force | Out-Null
-    foreach ($name in @('ultraterimal_idd.dll', 'ultraterimal_idd.inf', 'ultraterimal_idd.cat')) {
+    foreach ($name in @('ultraterimal_idd.dll', 'ultraterimal_idd_1709.dll', 'ultraterimal_idd_1607.dll', 'ultraterimal_idd.inf', 'ultraterimal_idd.cat')) {
         $src = Join-Path $IddDriverDir $name
         if (-not (Test-Path -LiteralPath $src)) { throw "Missing IDD driver file: $src" }
         Copy-Item -LiteralPath $src -Destination (Join-Path $iddStage $name) -Force
     }
-    foreach ($signedName in @('ultraterimal_idd.dll', 'ultraterimal_idd.cat')) {
+    foreach ($signedName in @('ultraterimal_idd.dll', 'ultraterimal_idd_1709.dll', 'ultraterimal_idd_1607.dll', 'ultraterimal_idd.cat')) {
         $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $iddStage $signedName)
         if (-not $sig -or $sig.Status -notin @('Valid', 'UnknownError') -or -not $sig.SignerCertificate) {
             throw "Refusing to package invalid or unsigned IDD driver artifact: $signedName (status=$($sig.Status))"

@@ -348,7 +348,7 @@ jobs:
         with:
           path: ${{ github.workspace }}/build/tools/wdk/c
           key: wdk-v1-${{ runner.os }}-${{ runner.arch }}-10.0.26100.6584-c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e
-      - name: Install Windows WDK (UMDF 2.31 + IddCx 1.6)
+      - name: Install Windows WDK (UMDF 2.19-2.25 + IddCx 1.0/1.2/1.6)
         if: steps.wdk.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -366,8 +366,10 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $wdkRoot)
           Remove-Item -LiteralPath $nupkg -Force
-          if (-not (Test-Path -LiteralPath (Join-Path $wdkRoot 'c/Include/wdf/umdf/2.31/wdf.h'))) {
-            throw 'Extracted WDK is missing UMDF 2.31 headers'
+          foreach ($umdf in @('2.19', '2.23', '2.25')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $wdkRoot "c/Include/wdf/umdf/$umdf/wdf.h"))) {
+              throw "Extracted WDK is missing UMDF $umdf headers"
+            }
           }
       - name: Restore vcpkg binary cache
         id: vcpkg

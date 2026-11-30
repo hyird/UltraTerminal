@@ -4,24 +4,26 @@ Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ManufacturerName%
 CatalogFile=ultraterimal_idd.cat
-DriverVer=11/29/2026,1.0.72.0
+DriverVer=11/30/2026,1.0.76.0
 PnpLockdown=1
 
 [Manufacturer]
-%ManufacturerName%=Standard,NTamd64.10.0...19041
+%ManufacturerName%=Standard,NTamd64.10.0...17134,NTamd64.10.0...16299,NTamd64.10.0...14393
 
-[Standard.NTamd64.10.0...19041]
+[Standard.NTamd64.10.0...17134]
 %DeviceName%=UltraterimalIdd_Install, Root\UltraterimalIdd
+
+[Standard.NTamd64.10.0...16299]
+%DeviceName%=UltraterimalIdd_1709_Install, Root\UltraterimalIdd
+
+[Standard.NTamd64.10.0...14393]
+%DeviceName%=UltraterimalIdd_1607_Install, Root\UltraterimalIdd
 
 [UltraterimalIdd_Install.NT]
 CopyFiles=UMDriverCopy
 
 [UltraterimalIdd_Install.NT.HW]
 AddReg=UltraterimalIdd_HW_AddReg
-
-[UltraterimalIdd_HW_AddReg]
-HKR,,"UpperFilters",0x00010000,"IndirectKmd"
-HKR,"WUDF","DeviceGroup",0x00000000,"IddCx"
 
 [UltraterimalIdd_Install.NT.Services]
 AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
@@ -34,9 +36,55 @@ UmdfHostProcessSharing=ProcessSharingDisabled
 UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
 
 [UltraterimalIdd_Install_Wdf]
-UmdfLibraryVersion=2.31.0
+UmdfLibraryVersion=2.25.0
 ServiceBinary=%13%\ultraterimal_idd.dll
 UmdfExtensions=IddCx0102
+
+[UltraterimalIdd_1709_Install.NT]
+CopyFiles=UMDriverCopy1709
+
+[UltraterimalIdd_1709_Install.NT.HW]
+AddReg=UltraterimalIdd_HW_AddReg
+
+[UltraterimalIdd_1709_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[UltraterimalIdd_1709_Install.NT.Wdf]
+UmdfService=UltraterimalIdd,UltraterimalIdd_1709_Install_Wdf
+UmdfServiceOrder=UltraterimalIdd
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+
+[UltraterimalIdd_1709_Install_Wdf]
+UmdfLibraryVersion=2.23.0
+ServiceBinary=%12%\UMDF\ultraterimal_idd_1709.dll
+UmdfExtensions=IddCx0102
+
+[UltraterimalIdd_1607_Install.NT]
+CopyFiles=UMDriverCopy1607
+
+[UltraterimalIdd_1607_Install.NT.HW]
+AddReg=UltraterimalIdd_HW_AddReg
+
+[UltraterimalIdd_1607_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[UltraterimalIdd_1607_Install.NT.Wdf]
+UmdfService=UltraterimalIdd,UltraterimalIdd_1607_Install_Wdf
+UmdfServiceOrder=UltraterimalIdd
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+
+[UltraterimalIdd_1607_Install_Wdf]
+UmdfLibraryVersion=2.19.0
+ServiceBinary=%12%\UMDF\ultraterimal_idd_1607.dll
+UmdfExtensions=IddCx0100
+
+[UltraterimalIdd_HW_AddReg]
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+HKR,"WUDF","DeviceGroup",0x00000000,"IddCx"
 
 [WUDFRD_ServiceInstall]
 DisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
@@ -47,12 +95,22 @@ ServiceBinary=%12%\WUDFRd.sys
 
 [DestinationDirs]
 UMDriverCopy=13
+UMDriverCopy1709=12,UMDF
+UMDriverCopy1607=12,UMDF
 
 [UMDriverCopy]
 ultraterimal_idd.dll
 
+[UMDriverCopy1709]
+ultraterimal_idd_1709.dll
+
+[UMDriverCopy1607]
+ultraterimal_idd_1607.dll
+
 [SourceDisksFiles]
 ultraterimal_idd.dll=1
+ultraterimal_idd_1709.dll=1
+ultraterimal_idd_1607.dll=1
 
 [SourceDisksNames]
 1=%DiskName%

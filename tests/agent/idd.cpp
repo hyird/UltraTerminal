@@ -29,10 +29,26 @@ int main() {
     assert(isSoftwareDisplayAdapter(L"Microsoft Hyper-V Video", 0));
     assert(isSoftwareDisplayAdapter(L"Red Hat QXL controller", 0x1B36));
     assert(isSoftwareDisplayAdapter(L"VMware SVGA 3D", 0x15AD));
+    assert(isSoftwareDisplayAdapter(L"SiliconMotion WDDM Display Driver", 0x19E5));
+    assert(isSoftwareDisplayAdapter(L"SiliconMotion WDDM Display Driver", 0));
+    assert(isSoftwareDisplayAdapter(L"ASPEED Graphics Family(WDDM)", 0x1A03));
+    assert(isSoftwareDisplayAdapter(L"Matrox G200eW3 (Nuvoton) WDDM 2.0", 0x102B));
+    assert(isSoftwareDisplayAdapter(L"Generic Server BMC", 0x126F));
     assert(!isSoftwareDisplayAdapter(L"Ultraterimal Virtual Display", 0));
     assert(!isSoftwareDisplayAdapter(L"NVIDIA GeForce RTX 4090", 0x10DE));
     assert(!isSoftwareDisplayAdapter(L"AMD Radeon RX 7900 XTX", 0x1002));
     assert(!isSoftwareDisplayAdapter(L"Intel(R) UHD Graphics 770", 0x8086));
+
+    // Windows build support check (Win10 1607 / Server 2016 build 14393+ through Win11 / Server 2025)
+    assert(isSupportedIddWindowsVersion(10, 14393));
+    assert(isSupportedIddWindowsVersion(10, 16299));
+    assert(isSupportedIddWindowsVersion(10, 17134));
+    assert(isSupportedIddWindowsVersion(10, 17763));
+    assert(isSupportedIddWindowsVersion(10, 19041));
+    assert(isSupportedIddWindowsVersion(10, 26100));
+    assert(isSupportedIddWindowsVersion(11, 0));
+    assert(!isSupportedIddWindowsVersion(10, 10586));
+    assert(!isSupportedIddWindowsVersion(6, 3));
 
     // 2. Dirty band computation tests
     {

@@ -543,6 +543,7 @@ struct DesktopCapture::State {
     bool pixelsCaptured = false;
     std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
     std::unique_ptr<IddSharedCapture> iddCapture;
+    bool useIddPixels = false;
     StagingReadback readback;
     DxgiPointerTracker pointer;
 };
@@ -613,9 +614,15 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
         auto idd = std::make_unique<IddSharedCapture>();
         if (idd->waitForDriverReady(std::chrono::milliseconds(500), expectedW, expectedH) && idd->isActiveInSystemMemory()) {
             state_->iddCapture = std::move(idd);
+            state_->useIddPixels = true;
             state_->description.DesktopImageInSystemMemory = TRUE;
             state_->description.Rotation = outputDescription.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED ? outputDescription.Rotation : DXGI_MODE_ROTATION_IDENTITY;
             return;
+        }
+        if (idd->isDriverActive()) {
+            // Keep the SHM channel for custom resolution control while DXGI handles pixel capture.
+            state_->iddCapture = std::move(idd);
+            state_->useIddPixels = false;
         }
     }
     require(D3D11CreateDevice(selectedAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -639,7 +646,7 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
 }
 DesktopCapture::~DesktopCapture() = default;
 bool DesktopCapture::customModeSupported() const noexcept {
-    return state_->iddCapture != nullptr;
+    return state_->iddCapture != nullptr && state_->iddCapture->isDriverActive();
 }
 std::vector<DesktopCapture::DisplayMode> DesktopCapture::displayModes() const {
     ScopedDpiContext dpi;
@@ -789,7 +796,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             state_->bounds, static_cast<std::uint32_t>(state_->description.Rotation),
             state_->captureEpoch, state_->sourceSerial, timing->stages);
     };
-    if (state_->iddCapture) {
+    if (state_->useIddPixels && state_->iddCapture) {
         resetCaptureTiming(true);
         if (!readPixels) {
             return pollCursorOnly();

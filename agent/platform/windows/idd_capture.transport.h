@@ -21,6 +21,10 @@ class IddSharedCapture {
     IddSharedCapture& operator=(const IddSharedCapture&) = delete;
 
     // Returns true if the shared memory channel is open and the IDD driver is
+    // alive (heartbeat fresh), regardless of whether system-memory pixel SHM is active.
+    bool isDriverActive() const noexcept;
+
+    // Returns true if the shared memory channel is open and the IDD driver is
     // actively publishing frames from system memory (inSystemMemory == 1).
     bool isActiveInSystemMemory() const noexcept;
 

@@ -1,8 +1,13 @@
 #include "platform/windows/service.runtime.h"
 
+#include <algorithm>
+#include <array>
+#include <fstream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -55,6 +60,62 @@ void awaitState(SC_HANDLE service, DWORD target) {
             throw std::runtime_error("Service transition timed out after 30 seconds");
         }
         Sleep(100);
+    }
+}
+void reportServiceWarning(std::string_view stage, std::string_view message) noexcept {
+    const auto source = RegisterEventSourceA(nullptr, "UltraterimalAgent");
+    if (!source) {
+        return;
+    }
+    std::array<char, 64> stageText{};
+    std::array<char, 1025> detail{};
+    const auto copy = [](std::string_view value, auto& destination) {
+        const auto length = std::min(value.size(), destination.size() - 1);
+        for (std::size_t index = 0; index < length; ++index) {
+            const auto ch = static_cast<unsigned char>(value[index]);
+            destination[index] = ch < 32 || ch == 127 ? ' ' : static_cast<char>(ch);
+        }
+    };
+    copy(stage, stageText);
+    copy(message, detail);
+    std::array<const char*, 2> strings{stageText.data(), detail.data()};
+    (void)ReportEventA(source, EVENTLOG_WARNING_TYPE, 0, 1002, nullptr,
+                       static_cast<WORD>(strings.size()), 0, strings.data(), nullptr);
+    DeregisterEventSource(source);
+}
+
+void recordIddInstallStatus(const std::filesystem::path& root, std::optional<std::string_view> error) noexcept {
+    try {
+        const auto statusFile = root / L"idd_install.error";
+        std::error_code ec;
+        if (!error) {
+            std::filesystem::remove(statusFile, ec);
+            return;
+        }
+        std::ofstream output(statusFile, std::ios::binary | std::ios::trunc);
+        output << *error << '\n';
+    } catch (...) {
+    }
+}
+
+void ensureBundledIddDriverInstalled(const char* stage) noexcept {
+    try {
+        const auto root = agentExecutablePath().parent_path();
+        const auto iddDir = root / L"idd";
+        if (!std::filesystem::is_regular_file(iddDir / L"ultraterimal_idd.inf")) {
+            return;
+        }
+        try {
+            installIddDriver(iddDir, /*forceUpdate=*/false);
+            recordIddInstallStatus(root, std::nullopt);
+        } catch (const std::exception& error) {
+            reportServiceWarning(stage, error.what());
+            recordIddInstallStatus(root, error.what());
+        } catch (...) {
+            reportServiceWarning(stage, "Unknown exception during IDD driver installation");
+            recordIddInstallStatus(root, "Unknown exception during IDD driver installation");
+        }
+    } catch (...) {
     }
 }
 } // namespace
@@ -138,14 +199,7 @@ void WINAPI serviceMain(DWORD, wchar_t**) noexcept {
                 return;
             }
         }
-        try {
-            const auto iddDir = agentExecutablePath().parent_path() / L"idd";
-            if (std::filesystem::is_regular_file(iddDir / L"ultraterimal_idd.inf")) {
-                installIddDriver(iddDir, /*forceUpdate=*/false);
-            }
-        } catch (...) {
-            // IDD is optional; DXGI Desktop Duplication remains available as fallback.
-        }
+        ensureBundledIddDriverInstalled("service_start_idd_install");
         runtime.task(runtime.stopSource.get_token(), runtime.consoleEvents);
         std::lock_guard lock(runtime.mutex);
         runtime.publish(SERVICE_STOPPED);
@@ -201,14 +255,7 @@ void installService() {
         DeleteService(service.get());
         throw;
     }
-    try {
-        const auto iddDir = agentExecutablePath().parent_path() / L"idd";
-        if (std::filesystem::is_regular_file(iddDir / L"ultraterimal_idd.inf")) {
-            installIddDriver(iddDir);
-        }
-    } catch (...) {
-        // IDD is optional; DXGI Desktop Duplication remains available as fallback.
-    }
+    ensureBundledIddDriverInstalled("service_install_idd_install");
 }
 void uninstallService() {
     ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));

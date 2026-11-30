@@ -379,7 +379,7 @@ bool isSoftwareDisplayAdapter(std::wstring_view description, std::uint32_t vendo
     if (isUltraterimalIddAdapter(description)) {
         return false;
     }
-    // Known software / virtual GPU PCI vendor IDs:
+    // Known software, virtual, and server BMC/IPMI VGA PCI vendor IDs:
     // 0x1414 Microsoft (Basic Display / WARP / Hyper-V)
     // 0x1AF4 Red Hat VirtIO
     // 0x1B36 Red Hat QEMU/QXL
@@ -387,11 +387,16 @@ bool isSoftwareDisplayAdapter(std::wstring_view description, std::uint32_t vendo
     // 0x15AD VMware
     // 0x80EE VirtualBox
     // 0x1AB8 Parallels
+    // 0x19E5 Huawei Hi1710/Hi1711 iBMC VGA
+    // 0x1A03 ASPEED AST BMC VGA
+    // 0x126F Silicon Motion BMC VGA
     if (vendorId == 0x1414u || vendorId == 0x1AF4u || vendorId == 0x1B36u ||
-        vendorId == 0x1234u || vendorId == 0x15ADu || vendorId == 0x80EEu || vendorId == 0x1AB8u) {
+        vendorId == 0x1234u || vendorId == 0x15ADu || vendorId == 0x80EEu ||
+        vendorId == 0x1AB8u || vendorId == 0x19E5u || vendorId == 0x1A03u ||
+        vendorId == 0x126Fu) {
         return true;
     }
-    constexpr std::array<std::wstring_view, 11> kSoftwareKeywords = {
+    constexpr std::array<std::wstring_view, 15> kSoftwareKeywords = {
         L"Microsoft Basic Display",
         L"Microsoft Basic Render",
         L"Microsoft Hyper-V Video",
@@ -403,6 +408,10 @@ bool isSoftwareDisplayAdapter(std::wstring_view description, std::uint32_t vendo
         L"VMware SVGA",
         L"VirtualBox",
         L"Parallels",
+        L"SiliconMotion",
+        L"Silicon Motion",
+        L"ASPEED",
+        L"Matrox G200e",
     };
     for (const auto keyword : kSoftwareKeywords) {
         if (containsIgnoreCase(description, keyword)) {

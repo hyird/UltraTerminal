@@ -1,11 +1,19 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace ultraterimal::agent {
+
+// Minimum Windows build required by ultraterimal_idd.inf (Windows 10 1607 / Server 2016+).
+inline constexpr std::uint32_t kMinIddWindowsMajor = 10u;
+inline constexpr std::uint32_t kMinIddWindowsBuild = 14393u;
+
+// Returns whether the Windows version satisfies ultraterimal_idd.inf requirements.
+bool isSupportedIddWindowsVersion(std::uint32_t majorVersion, std::uint32_t buildNumber) noexcept;
 
 // Extracts the dotted driver version from the [Version] DriverVer directive of an INF file.
 std::optional<std::wstring> parseInfDriverVersion(std::string_view infContent) noexcept;

@@ -3,6 +3,34 @@
 param([Parameter(Mandatory)][string]$GatewayHost, [string]$GatewayAddress = '', [ValidateRange(1,65535)][int]$GatewayPort = 7443, [switch]$MsiInstalled, [switch]$EnrollmentFromStdin, [string]$ExpectedDeviceId = '')
 $ErrorActionPreference = 'Stop'
 $installDirectory = Join-Path $env:ProgramFiles 'Ultraterimal'
+function Install-BundledIddDriver([string]$InstallRoot) {
+    $iddInf = Join-Path $InstallRoot 'idd\ultraterimal_idd.inf'
+    if (-not (Test-Path -LiteralPath $iddInf)) {
+        Write-Warning 'Bundled IDD virtual display driver package not found; skipping IDD installation.'
+        return
+    }
+    Write-Host 'Installing virtual display driver (IDD)...'
+    $agentExe = Join-Path $InstallRoot 'agent.exe'
+    $previousErrorAction = $ErrorActionPreference
+    $iddExitCode = 0
+    $iddOutput = @()
+    try {
+        $ErrorActionPreference = 'Continue'
+        $iddOutput = @(& $agentExe --install-idd 2>&1)
+        $iddExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($iddExitCode -ne 0) {
+        $detail = (($iddOutput | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+        }) -join ' ').Trim()
+        if (-not $detail) { $detail = "exit code $iddExitCode" }
+        Write-Warning "IDD virtual display driver installation failed (continuing with DXGI Desktop Duplication fallback): $detail"
+    } else {
+        Write-Host 'Virtual display driver (IDD) is installed.'
+    }
+}
 if ($MsiInstalled) {
     if ([IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') -cne [IO.Path]::GetFullPath($installDirectory).TrimEnd('\')) { throw 'Run the installer script from the MSI installation directory.' }
     $service = Get-CimInstance Win32_Service -Filter "Name='UltraterimalAgent'"
@@ -15,6 +43,7 @@ if ($MsiInstalled) {
     if ($hasConfig) {
         $existing = Get-Content -LiteralPath (Join-Path $installDirectory 'agent.json') -Raw | ConvertFrom-Json
         if ($ExpectedDeviceId -and $existing.device_id -cne $ExpectedDeviceId) { throw 'This computer is already bound to a different device. Use its own installation command.' }
+        Install-BundledIddDriver $installDirectory
         Set-Service -Name UltraterimalAgent -StartupType Automatic
         if ((Get-Service -Name UltraterimalAgent).Status -ne 'Running') {
             & $expectedExecutable --start
@@ -43,6 +72,10 @@ foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544')) {
 Set-Acl -LiteralPath $installDirectory -AclObject $acl
 if (-not $MsiInstalled) {
     foreach ($file in @('agent.exe', 'ultraterimal_login.dll', 'ca.pem')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $installDirectory $file) }
+    $sourceIdd = Join-Path $PSScriptRoot 'idd'
+    if (Test-Path -LiteralPath (Join-Path $sourceIdd 'ultraterimal_idd.inf')) {
+        Copy-Item -LiteralPath $sourceIdd -Destination (Join-Path $installDirectory 'idd') -Recurse -Force
+    }
 }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $taskName = 'UltraterimalEnroll-' + [Guid]::NewGuid().ToString('N')
@@ -115,6 +148,7 @@ try {
     if ($enrollStatus -ne 'ok') { throw 'Enrollment failed; inspect the protected enroll.error file.' }
     $registered = Get-Content -LiteralPath (Join-Path $installDirectory 'agent.json') -Raw | ConvertFrom-Json
     if ($ExpectedDeviceId -and $registered.device_id -cne $ExpectedDeviceId) { throw 'Enrollment returned an unexpected device identity' }
+    Install-BundledIddDriver $installDirectory
     if (-not $MsiInstalled) {
         & (Join-Path $installDirectory 'agent.exe') --install
         if ($LASTEXITCODE -ne 0) { throw 'Service installation failed' }

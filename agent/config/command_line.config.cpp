@@ -61,6 +61,7 @@ std::expected<CommandLine, std::wstring> parseCommandLine(std::span<const std::w
         std::pair{L"--probe", Command::kProbe}, std::pair{L"--service", Command::kService},
         std::pair{L"--install", Command::kInstall}, std::pair{L"--uninstall", Command::kUninstall},
         std::pair{L"--install-login-provider", Command::kInstallLoginProvider}, std::pair{L"--remove-login-provider", Command::kRemoveLoginProvider},
+        std::pair{L"--install-idd", Command::kInstallIdd}, std::pair{L"--remove-idd", Command::kRemoveIdd},
         std::pair{L"--start", Command::kStart}, std::pair{L"--stop", Command::kStop},
         std::pair{L"--status", Command::kStatus}, std::pair{L"--terminal-check", Command::kTerminalCheck}};
     for (const auto& [name, command] : commands) {

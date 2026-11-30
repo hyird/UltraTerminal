@@ -25,6 +25,10 @@
 
 #include "idd_shared.protocol.h"
 
+#ifndef IDD_STRUCTURE_SIZE
+#define IDD_STRUCTURE_SIZE(StructName) static_cast<ULONG>(sizeof(StructName))
+#endif
+
 using Microsoft::WRL::ComPtr;
 using namespace ultraterimal::agent::idd;
 
@@ -102,7 +106,7 @@ void fillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& mode, UINT width, UINT heig
 
 IDDCX_MONITOR_MODE createMonitorMode(UINT width, UINT height, UINT vSync) {
     IDDCX_MONITOR_MODE mode{};
-    mode.Size = sizeof(mode);
+    mode.Size = IDD_STRUCTURE_SIZE(IDDCX_MONITOR_MODE);
     mode.Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
     // IddCx requires vSyncFreqDivider == 0 for IDDCX_MONITOR_MODE.
     fillSignalInfo(mode.MonitorVideoSignalInfo, width, height, vSync, 0);
@@ -111,7 +115,7 @@ IDDCX_MONITOR_MODE createMonitorMode(UINT width, UINT height, UINT vSync) {
 
 IDDCX_TARGET_MODE createTargetMode(UINT width, UINT height, UINT vSync) {
     IDDCX_TARGET_MODE mode{};
-    mode.Size = sizeof(mode);
+    mode.Size = IDD_STRUCTURE_SIZE(IDDCX_TARGET_MODE);
     // IddCx requires vSyncFreqDivider != 0 for IDDCX_TARGET_MODE.
     fillSignalInfo(mode.TargetVideoSignalInfo.targetVideoSignalInfo, width, height, vSync, 1);
     return mode;
@@ -210,7 +214,10 @@ class SharedMemoryPublisher {
         }
         header_->inSystemMemory.store(inSysMem ? 1u : 0u, std::memory_order_relaxed);
         header_->heartbeatQpc.store(queryQpcTicks(), std::memory_order_relaxed);
-        header_->driverActive.store(active ? 1u : 0u, std::memory_order_release);
+        const auto previous = header_->driverActive.exchange(active ? 1u : 0u, std::memory_order_acq_rel);
+        if (previous == 0u && active && event_) {
+            SetEvent(event_);
+        }
     }
 
     void close() noexcept {
@@ -452,9 +459,16 @@ class SwapChainProcessor {
             return;
         }
         BOOL inSysMem = FALSE;
-        (void)IddCxSwapChainInSystemMemory(swapChain_, &inSysMem);
+#if IDDCX_VERSION_MINOR >= 6
+        const bool hasSysMemApi =
+            IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainInSystemMemory) &&
+            IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireSystemBuffer);
+        if (hasSysMemApi) {
+            (void)IddCxSwapChainInSystemMemory(swapChain_, &inSysMem);
+        }
+#endif
         SharedMemoryPublisher publisher;
-        publisher.markActive(inSysMem != FALSE, inSysMem != FALSE);
+        publisher.markActive(true, inSysMem != FALSE);
         std::vector<std::uint8_t> cachedFrame;
         UINT cachedWidth = 0;
         UINT cachedHeight = 0;
@@ -493,11 +507,12 @@ class SwapChainProcessor {
             if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
                 break;
             }
+#if IDDCX_VERSION_MINOR >= 6
             if (inSysMem) {
                 IDDCX_METADATA meta{};
-                meta.Size = sizeof(meta);
+                meta.Size = IDD_STRUCTURE_SIZE(IDDCX_METADATA);
                 IDDCX_SYSTEM_BUFFER_INFO sysInfo{};
-                sysInfo.Size = sizeof(sysInfo);
+                sysInfo.Size = IDD_STRUCTURE_SIZE(IDDCX_SYSTEM_BUFFER_INFO);
                 IDARG_OUT_RELEASEANDACQUIRESYSTEMBUFFER out{};
                 out.pMetaData = &meta;
                 out.pBufferInfo = &sysInfo;
@@ -532,25 +547,29 @@ class SwapChainProcessor {
                     cacheFrameOnce(sysInfo.pBuffer, sysInfo.Width, sysInfo.Height, sysInfo.Pitch, sysInfo.Format);
                 }
                 (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
-            } else {
-                // Non-system-memory swapchain cannot serve zero-copy SHM; drain without GPU readback so DXGI handles capture.
-                IDARG_OUT_RELEASEANDACQUIREBUFFER out{};
-                const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &out);
-                if (hr == E_PENDING) {
-                    const DWORD waited = WaitForMultipleObjects(2, waitHandles, FALSE, 25);
-                    if (waited == WAIT_OBJECT_0 + 1) {
-                        break;
-                    }
-                    if (waited == WAIT_TIMEOUT) {
-                        publisher.markActive(false, false);
-                    }
-                    continue;
-                }
-                if (FAILED(hr)) {
+                continue;
+            }
+#endif
+            // Non-system-memory swapchain (hardware GPU or IddCx < 1.6 such as Server 2016/2019)
+            // cannot serve zero-copy SHM; drain frames so DXGI handles capture while keeping
+            // driverActive=1 so custom resolution control remains available.
+            IDARG_OUT_RELEASEANDACQUIREBUFFER out{};
+            const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &out);
+            if (hr == E_PENDING) {
+                const DWORD waited = WaitForMultipleObjects(2, waitHandles, FALSE, 25);
+                if (waited == WAIT_OBJECT_0 + 1) {
                     break;
                 }
-                (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
+                if (waited == WAIT_TIMEOUT) {
+                    publisher.markActive(true, false);
+                }
+                continue;
             }
+            if (FAILED(hr)) {
+                break;
+            }
+            publisher.markActive(true, false);
+            (void)IddCxSwapChainFinishedProcessingFrame(swapChain_);
         }
         publisher.markActive(false, inSysMem != FALSE);
     }
@@ -678,10 +697,10 @@ NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
     attr.EvtCleanupCallback = EvtMonitorContextCleanup;
 
     IDDCX_MONITOR_INFO info{};
-    info.Size = sizeof(info);
+    info.Size = IDD_STRUCTURE_SIZE(IDDCX_MONITOR_INFO);
     info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
     info.ConnectorIndex = 0;
-    info.MonitorDescription.Size = sizeof(info.MonitorDescription);
+    info.MonitorDescription.Size = IDD_STRUCTURE_SIZE(IDDCX_MONITOR_DESCRIPTION);
     info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
     info.MonitorDescription.DataSize = 0;
     info.MonitorDescription.pData = nullptr;
@@ -795,13 +814,23 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) noexcept {
     if (ctx->adapter) {
         return STATUS_SUCCESS;
     }
-    static IDDCX_ENDPOINT_VERSION fwVer{sizeof(IDDCX_ENDPOINT_VERSION), 1, 0, 0};
-    static IDDCX_ENDPOINT_VERSION hwVer{sizeof(IDDCX_ENDPOINT_VERSION), 1, 0, 0};
+    static IDDCX_ENDPOINT_VERSION fwVer = [] {
+        IDDCX_ENDPOINT_VERSION v{};
+        v.Size = IDD_STRUCTURE_SIZE(IDDCX_ENDPOINT_VERSION);
+        v.MajorVer = 1;
+        return v;
+    }();
+    static IDDCX_ENDPOINT_VERSION hwVer = [] {
+        IDDCX_ENDPOINT_VERSION v{};
+        v.Size = IDD_STRUCTURE_SIZE(IDDCX_ENDPOINT_VERSION);
+        v.MajorVer = 1;
+        return v;
+    }();
 
     IDDCX_ADAPTER_CAPS caps{};
-    caps.Size = sizeof(caps);
+    caps.Size = IDD_STRUCTURE_SIZE(IDDCX_ADAPTER_CAPS);
     caps.MaxMonitorsSupported = 1;
-    caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
+    caps.EndPointDiagnostics.Size = IDD_STRUCTURE_SIZE(IDDCX_ENDPOINT_DIAGNOSTIC_INFO);
     caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
     caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
     caps.EndPointDiagnostics.pEndPointFriendlyName = kAdapterFriendlyName;

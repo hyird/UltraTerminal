@@ -6,11 +6,13 @@
 #include <csignal>
 #include <event_loop.h>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <optional>
 #include <stop_token>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -24,6 +26,7 @@
 #include "features/desktop/worker.runtime.h"
 #include "platform/windows/desktop_process.transport.h"
 #include "platform/windows/desktop_tool.transport.h"
+#include "platform/windows/idd_install.transport.h"
 #include "platform/windows/login_install.transport.h"
 #include "platform/windows/pipe.transport.h"
 #endif
@@ -117,6 +120,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
                          "  --install-login-provider  Register bundled Windows login provider (administrator)\n"
                          "  --remove-login-provider   Unregister bundled Windows login provider (administrator)\n"
+                         "  --install-idd             Install or update bundled virtual display driver (administrator)\n"
+                         "  --remove-idd              Remove virtual display driver device (administrator)\n"
                          "  --desktop --session <id> --pipe <name> --parent <pid>  Internal desktop worker\n"
 #endif
                          "  --service    Service entry point; not an interactive command\n"
@@ -135,6 +140,27 @@ int main(int argc, char** argv) {
             removeWindowsLoginProvider(agentExecutablePath().parent_path() / L"ultraterimal_login.dll");
 #else
             throw std::runtime_error("Windows login provider is only supported on Windows");
+#endif
+            break;
+        case Command::kInstallIdd:
+#ifdef _WIN32
+        {
+            const auto root = agentExecutablePath().parent_path();
+            installIddDriver(root / L"idd", /*forceUpdate=*/false);
+            std::error_code ec;
+            std::filesystem::remove(root / L"idd_install.error", ec);
+            std::cout << "idd_installed\n";
+        }
+#else
+            throw std::runtime_error("IDD virtual display driver is only supported on Windows");
+#endif
+        break;
+        case Command::kRemoveIdd:
+#ifdef _WIN32
+            removeIddDriver();
+            std::cout << "idd_removed\n";
+#else
+            throw std::runtime_error("IDD virtual display driver is only supported on Windows");
 #endif
             break;
         case Command::kDesktop:

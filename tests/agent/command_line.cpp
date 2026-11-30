@@ -16,8 +16,12 @@ int main() {
     const std::array install{L"--install"sv};
     const std::array installLogin{L"--install-login-provider"sv};
     const std::array removeLogin{L"--remove-login-provider"sv};
+    const std::array installIdd{L"--install-idd"sv};
+    const std::array removeIdd{L"--remove-idd"sv};
     if (!parseCommandLine(installLogin) || parseCommandLine(installLogin)->command != Command::kInstallLoginProvider ||
-        !parseCommandLine(removeLogin) || parseCommandLine(removeLogin)->command != Command::kRemoveLoginProvider) {
+        !parseCommandLine(removeLogin) || parseCommandLine(removeLogin)->command != Command::kRemoveLoginProvider ||
+        !parseCommandLine(installIdd) || parseCommandLine(installIdd)->command != Command::kInstallIdd ||
+        !parseCommandLine(removeIdd) || parseCommandLine(removeIdd)->command != Command::kRemoveIdd) {
         return 14;
     }
     const std::array enroll{L"--enroll"sv, L"bootstrap.json"sv};
