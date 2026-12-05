@@ -18,6 +18,12 @@ set(agent_common_sources
 
 if(WIN32)
     find_package(Opus CONFIG REQUIRED)
+    find_path(WINPTY_INCLUDE_DIR winpty.h PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include" NO_DEFAULT_PATH REQUIRED)
+    find_library(WINPTY_LIBRARY_RELEASE NAMES winpty PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(WINPTY_LIBRARY_DEBUG NAMES winpty PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/debug/lib" NO_DEFAULT_PATH REQUIRED)
+    find_program(WINPTY_AGENT_EXE NAMES winpty-agent
+        PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/winpty"
+        NO_DEFAULT_PATH REQUIRED)
     add_library(ultraterimal-login-serialization STATIC
         platform/windows/login_serialization.transport.cpp
         platform/windows/login_provider.transport.cpp
@@ -119,10 +125,10 @@ if(WIN32)
         CXX_EXTENSIONS OFF)
     target_link_options(ultraterimal-agent-core INTERFACE "$<$<CONFIG:Release>:/LTCG>")
     target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_23)
-    target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_definitions(ultraterimal-agent-core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${WINPTY_INCLUDE_DIR}")
+    target_compile_definitions(ultraterimal-agent-core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 PRIVATE BUILD_STATIC)
     target_compile_options(ultraterimal-agent-core PRIVATE /bigobj /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
-    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization OpenSSL::SSL OpenSSL::Crypto advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB
+    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization OpenSSL::SSL OpenSSL::Crypto advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB optimized "${WINPTY_LIBRARY_RELEASE}" debug "${WINPTY_LIBRARY_DEBUG}"
         PUBLIC ultraterimal::protocol ruvia::core)
     add_subdirectory(platform/windows/idd)
     add_executable(ultraterimal-agent main.cpp platform/windows/agent.manifest)
@@ -130,6 +136,8 @@ if(WIN32)
     target_compile_options(ultraterimal-agent PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
     target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
     target_link_options(ultraterimal-agent PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>")
+    add_custom_command(TARGET ultraterimal-agent POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WINPTY_AGENT_EXE}" "$<TARGET_FILE_DIR:ultraterimal-agent>/winpty-agent.exe")
 else()
     add_library(ultraterimal-agent-core STATIC
         ${agent_common_sources}

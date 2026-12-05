@@ -44,6 +44,9 @@ $stage = Join-Path $repository 'build\agent-msi'
 $payload = Join-Path $stage 'payload'
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 Copy-Item -LiteralPath $AgentExe -Destination (Join-Path $payload 'agent.exe') -Force
+$winptyAgentExe = Join-Path $DependencyRoot 'tools\winpty\winpty-agent.exe'
+if (-not (Test-Path -LiteralPath $winptyAgentExe)) { throw "Missing winpty-agent.exe: $winptyAgentExe" }
+Copy-Item -LiteralPath $winptyAgentExe -Destination (Join-Path $payload 'winpty-agent.exe') -Force
 Copy-Item -LiteralPath $LoginDll -Destination (Join-Path $payload 'ultraterimal_login.dll') -Force
 Copy-Item -LiteralPath $CaBundle -Destination (Join-Path $payload 'ca.pem') -Force
 Copy-Item -LiteralPath (Join-Path $repository 'agent\COPYING') -Destination $payload -Force

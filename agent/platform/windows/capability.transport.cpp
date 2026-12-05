@@ -1,5 +1,7 @@
 #include "platform/windows/capability.transport.h"
 
+#include <array>
+#include <filesystem>
 #include <format>
 #include <stdexcept>
 #include <system_error>
@@ -16,6 +18,13 @@ Capabilities detectCapabilities() {
     Capabilities result;
     const auto kernel = GetModuleHandleW(L"kernel32.dll");
     result.conpty = kernel && GetProcAddress(kernel, "CreatePseudoConsole") && GetProcAddress(kernel, "ResizePseudoConsole") && GetProcAddress(kernel, "ClosePseudoConsole");
+    std::array<wchar_t, 32768> modulePath{};
+    const auto moduleLen = GetModuleFileNameW(nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+    if (moduleLen > 0 && moduleLen < modulePath.size()) {
+        const auto winptyAgent = std::filesystem::path(std::wstring_view(modulePath.data(), moduleLen)).parent_path() / L"winpty-agent.exe";
+        const auto attrs = GetFileAttributesW(winptyAgent.c_str());
+        result.winpty = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
     // Optional DLL presence is not a claim that a usable encoder exists.
     const auto media = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     result.mediaFoundationPresent = media != nullptr;
@@ -79,8 +88,8 @@ Capabilities detectCapabilities() {
     return result;
 }
 std::string capabilityJson(const Capabilities& c) {
-    return std::format(R"({{"conpty_api":{},"media_foundation_present":{},"elevated":{},"process_session":{},"active_console_session":{},"attached_displays":{},"graphics_error":{},"gateway_connected":false}})",
-                       c.conpty, c.mediaFoundationPresent, c.elevated, c.processSession,
+    return std::format(R"({{"conpty_api":{},"winpty_available":{},"media_foundation_present":{},"elevated":{},"process_session":{},"active_console_session":{},"attached_displays":{},"graphics_error":{},"gateway_connected":false}})",
+                       c.conpty, c.winpty, c.mediaFoundationPresent, c.elevated, c.processSession,
                        c.activeConsoleSession == 0xffffffff ? "null" : std::to_string(c.activeConsoleSession), c.attachedDisplays, c.graphicsError);
 }
 } // namespace ultraterimal::agent

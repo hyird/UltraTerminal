@@ -155,7 +155,7 @@ location / {
 
 桌面工作进程异常写入 Windows `Application` 事件日志（来源 `UltraterimalDesktop`，事件 ID `1001`）。
 
-Windows Server 2016（桌面体验）的远程桌面需要支持 DXGI Desktop Duplication 的显示输出。Windows Server LTSC 上的交互终端要求 Server 2019 或更新版本，附带的虚拟显示驱动要求 Server 2022 或更新版本。
+Windows Server 2016（桌面体验）的远程桌面需要支持 DXGI Desktop Duplication 的显示输出；交互终端在无 ConPTY 的旧版系统（如 Server 2016）上通过随附的 WinPTY 运行，附带的虚拟显示驱动要求 Server 2022 或更新版本。
 
 ## 持续集成
 

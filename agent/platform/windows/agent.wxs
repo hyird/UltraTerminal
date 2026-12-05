@@ -14,6 +14,7 @@
             <Directory Id="INSTALLFOLDER" Name="Ultraterimal">
                 <Component Id="AgentExecutable" Guid="D2F2FCA5-0E75-49B0-ACB0-59B25836A6A0" Bitness="always64">
                     <File Id="AgentExe" Source="$(var.Payload)\agent.exe" KeyPath="yes" />
+                    <File Id="WinptyAgentExe" Source="$(var.Payload)\winpty-agent.exe" />
                     <ServiceInstall Id="AgentService" Name="UltraterimalAgent" DisplayName="Ultraterimal Agent" Description="Ultraterimal remote desktop Agent and authorized Windows login service." Type="ownProcess" Start="demand" ErrorControl="normal" Arguments="--service" />
                     <ServiceControl Id="AgentServiceControl" Name="UltraterimalAgent" Stop="both" Remove="uninstall" Wait="yes" />
                 </Component>

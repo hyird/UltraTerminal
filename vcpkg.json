@@ -23,6 +23,10 @@
       "name": "opus",
       "platform": "windows"
     },
+    {
+      "name": "winpty",
+      "platform": "windows"
+    },
     "protobuf"
   ],
   "features": {

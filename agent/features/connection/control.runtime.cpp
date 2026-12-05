@@ -52,7 +52,7 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     reported->set_system_restart(canManageSystemPower());
     reported->set_boot_time_unix_seconds(systemBootTimeUnixSeconds());
 #ifdef _WIN32
-    reported->set_terminal(capabilities.conpty);
+    reported->set_terminal(capabilities.conpty || capabilities.winpty);
     reported->set_windows_login_settings(true);
     const auto selected = currentDesktopSession();
     const bool desktopAvailable = desktop && selected && selected != 0xffffffff &&

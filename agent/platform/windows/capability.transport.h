@@ -5,6 +5,7 @@
 namespace ultraterimal::agent {
 struct Capabilities {
     bool conpty = false;
+    bool winpty = false;
     bool mediaFoundationPresent = false;
     bool elevated = false;
     std::uint32_t processSession = 0;
