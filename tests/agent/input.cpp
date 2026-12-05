@@ -3,11 +3,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
 
 #include "platform/windows/input.transport.h"
+#include "platform/windows/win32_platform.transport.h"
 
 namespace {
 using namespace ultraterimal;
@@ -73,11 +75,11 @@ int main() {
     try {
         keys.reserve(64); // No allocation or exception may cross the hook callback.
         Hook hook;
-        const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        require(previous != nullptr, "Cannot select physical coordinates");
-        const auto width = static_cast<std::uint32_t>(GetSystemMetrics(SM_CXSCREEN));
-        const auto height = static_cast<std::uint32_t>(GetSystemMetrics(SM_CYSCREEN));
-        SetThreadDpiAwarenessContext(previous);
+        const auto [width, height] = [] {
+            const agent::ScopedDpiContext dpi;
+            require(dpi.valid(), "Cannot select physical coordinates");
+            return std::pair{static_cast<std::uint32_t>(GetSystemMetrics(SM_CXSCREEN)), static_cast<std::uint32_t>(GetSystemMetrics(SM_CYSCREEN))};
+        }();
         wire::InputEvent key;
         key.set_kind(wire::InputEvent::KEY);
         key.set_code(VK_F24);

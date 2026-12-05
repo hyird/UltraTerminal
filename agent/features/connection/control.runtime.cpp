@@ -47,12 +47,12 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     auto* reported = hello.mutable_hello()->mutable_capabilities();
     reported->set_platform(std::string(platformName()));
     reported->set_file_transfer(true);
-    reported->set_terminal(true);
     reported->set_exec_command(true);
     reported->set_agent_update(canManageSystemPower());
     reported->set_system_restart(canManageSystemPower());
     reported->set_boot_time_unix_seconds(systemBootTimeUnixSeconds());
 #ifdef _WIN32
+    reported->set_terminal(capabilities.conpty);
     reported->set_windows_login_settings(true);
     const auto selected = currentDesktopSession();
     const bool desktopAvailable = desktop && selected && selected != 0xffffffff &&
@@ -64,6 +64,7 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
 #else
     (void)capabilities;
     (void)desktop;
+    reported->set_terminal(true);
     reported->set_windows_login_settings(false);
     reported->set_capture_available(false);
     reported->set_desktop_automation(false);

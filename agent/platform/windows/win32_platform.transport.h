@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <windows.h>
 
@@ -11,11 +12,14 @@ namespace ultraterimal::agent {
 class ScopedDpiContext {
   public:
     ScopedDpiContext() noexcept {
-        if (AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        static const auto context = IsValidDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                                        ? DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                                        : DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE;
+        if (AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context)) {
             alreadyAware_ = true;
             return;
         }
-        previous_ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        previous_ = SetThreadDpiAwarenessContext(context);
     }
     ~ScopedDpiContext() {
         if (previous_) {

@@ -125,7 +125,7 @@ if(WIN32)
     target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization OpenSSL::SSL OpenSSL::Crypto advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB
         PUBLIC ultraterimal::protocol ruvia::core)
     add_subdirectory(platform/windows/idd)
-    add_executable(ultraterimal-agent main.cpp)
+    add_executable(ultraterimal-agent main.cpp platform/windows/agent.manifest)
     set_target_properties(ultraterimal-agent PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME agent)
     target_compile_options(ultraterimal-agent PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
     target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
