@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -271,6 +273,24 @@ struct ScopedScreenDc {
     }
 };
 
+struct ScopedCursor {
+    HCURSOR handle;
+    ~ScopedCursor() {
+        if (handle) {
+            DestroyCursor(handle);
+        }
+    }
+};
+
+bool hasVisiblePixels(std::span<const std::uint8_t> bgra) {
+    for (std::size_t alpha = 3; alpha < bgra.size(); alpha += 4) {
+        if (bgra[alpha] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool readBitmapBgra(HDC dc, HBITMAP bitmap, std::uint32_t width, std::uint32_t height, std::vector<std::uint8_t>& out) {
     if (!dc || !bitmap || !width || !height || width > 1024 || height > 2048) {
         return false;
@@ -316,14 +336,7 @@ std::optional<CachedCursorShape> extractCursorShape(HCURSOR cursor) {
         if (!readBitmapBgra(screenDc.dc, info.hbmColor, width, height, bgra)) {
             return std::nullopt;
         }
-        bool hasAlpha = false;
-        for (std::size_t i = 3; i < bgra.size(); i += 4) {
-            if (bgra[i] != 0) {
-                hasAlpha = true;
-                break;
-            }
-        }
-        if (!hasAlpha && info.hbmMask) {
+        if (!hasVisiblePixels(bgra) && info.hbmMask) {
             std::vector<std::uint8_t> mask;
             if (readBitmapBgra(screenDc.dc, info.hbmMask, width, height, mask)) {
                 for (std::size_t i = 0; i + 3 < bgra.size(); i += 4) {
@@ -386,6 +399,9 @@ std::optional<CachedCursorShape> extractCursorShape(HCURSOR cursor) {
         return std::nullopt;
     }
 
+    if (!hasVisiblePixels(bgra)) {
+        return std::nullopt;
+    }
     shape.bgra = std::make_shared<const std::vector<std::uint8_t>>(std::move(bgra));
     shape.serial = nextCursorShapeSerial();
     shape.hotspotX = std::clamp<std::int32_t>(static_cast<std::int32_t>(info.xHotspot), 0, static_cast<std::int32_t>(shape.width - 1));
@@ -410,52 +426,66 @@ void populateFrameCursor(CapturedFrame& frame, const CachedCursorShape& shape, P
 } // namespace
 
 struct SystemCursorSuppression::State {
+    struct SystemCursor {
+        HCURSOR originalHandle = nullptr;
+        HCURSOR replacementHandle = nullptr;
+        std::optional<CachedCursorShape> shape;
+        bool replaced = false;
+    };
+    struct VisibleCursor {
+        CachedCursorShape shape;
+        POINT position;
+    };
+
+    bool suppressionAttempted = false;
     bool suppressed = false;
-    bool lastVisible = false;
-    HCURSOR lastHandle = nullptr;
-    POINT lastPos{};
-    std::unordered_map<HCURSOR, CachedCursorShape> systemShapes;
+    std::optional<VisibleCursor> lastCursor;
+    std::array<SystemCursor, kSystemCursorIds.size()> systemCursors;
     std::unordered_map<HCURSOR, CachedCursorShape> customShapes;
 
+    static HCURSOR loadSystemCursor(UINT id) {
+        return static_cast<HCURSOR>(LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    }
+
     void activateSuppression() {
-        if (suppressed) {
+        suppressionAttempted = true;
+        for (std::size_t i = 0; i < systemCursors.size(); ++i) {
+            auto& cursor = systemCursors[i];
+            cursor.originalHandle = loadSystemCursor(kSystemCursorIds[i]);
+            cursor.shape = extractCursorShape(cursor.originalHandle);
+        }
+        // Monochrome cursor masks have word-aligned scan lines.
+        constexpr std::array<BYTE, 2> kAndMask{0x80, 0};
+        constexpr std::array<BYTE, 2> kXorMask{};
+        const ScopedCursor blank{CreateCursor(nullptr, 0, 0, 1, 1, kAndMask.data(), kXorMask.data())};
+        if (!blank.handle) {
             return;
         }
-        systemShapes.clear();
-        for (const UINT id : kSystemCursorIds) {
-            auto* handle = static_cast<HCURSOR>(LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED));
-            if (!handle) {
+        for (std::size_t i = 0; i < systemCursors.size(); ++i) {
+            auto& cursor = systemCursors[i];
+            if (!cursor.shape) {
                 continue;
             }
-            if (auto shape = extractCursorShape(handle)) {
-                systemShapes.emplace(handle, std::move(*shape));
-            }
-        }
-        constexpr BYTE kAndMask = 0xFF;
-        constexpr BYTE kXorMask = 0x00;
-        HCURSOR blank = CreateCursor(nullptr, 0, 0, 1, 1, &kAndMask, &kXorMask);
-        if (!blank) {
-            return;
-        }
-        bool replacedAny = false;
-        for (const UINT id : kSystemCursorIds) {
-            auto* copy = static_cast<HCURSOR>(CopyImage(blank, IMAGE_CURSOR, 0, 0, 0));
+            auto* copy = static_cast<HCURSOR>(CopyImage(blank.handle, IMAGE_CURSOR, 0, 0, 0));
             if (!copy) {
                 continue;
             }
+            const auto id = kSystemCursorIds[i];
             if (SetSystemCursor(copy, id)) {
-                replacedAny = true;
+                suppressed = true;
+                cursor.replaced = true;
+                cursor.replacementHandle = loadSystemCursor(id);
             } else {
                 DestroyCursor(copy);
             }
         }
-        DestroyCursor(blank);
-        suppressed = replacedAny;
     }
 
     const CachedCursorShape* resolveShape(HCURSOR handle) {
-        if (const auto it = systemShapes.find(handle); it != systemShapes.end()) {
-            return &it->second;
+        for (const auto& cursor : systemCursors) {
+            if (cursor.replaced && (cursor.originalHandle == handle || cursor.replacementHandle == handle)) {
+                return &*cursor.shape;
+            }
         }
         if (const auto it = customShapes.find(handle); it != customShapes.end()) {
             return &it->second;
@@ -467,7 +497,49 @@ struct SystemCursorSuppression::State {
             auto [inserted, _] = customShapes.emplace(handle, std::move(*shape));
             return &inserted->second;
         }
+        // Win32 can expose a different shared handle after a system cursor is replaced.
+        for (std::size_t i = 0; i < systemCursors.size(); ++i) {
+            auto& cursor = systemCursors[i];
+            if (cursor.replaced) {
+                cursor.replacementHandle = loadSystemCursor(kSystemCursorIds[i]);
+                if (cursor.replacementHandle == handle) {
+                    return &*cursor.shape;
+                }
+            }
+        }
         return nullptr;
+    }
+
+    bool refreshCursor(bool allowSuppress) {
+        CURSORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetCursorInfo(&info)) {
+            return false;
+        }
+        const auto* shape = (info.flags & CURSOR_SHOWING) && info.hCursor ? resolveShape(info.hCursor) : nullptr;
+        if (!shape) {
+            return std::exchange(lastCursor, std::nullopt).has_value();
+        }
+        if (allowSuppress && !suppressionAttempted) {
+            activateSuppression();
+        }
+        if (lastCursor && lastCursor->shape.serial == shape->serial &&
+            lastCursor->position.x == info.ptScreenPos.x && lastCursor->position.y == info.ptScreenPos.y) {
+            return false;
+        }
+        lastCursor = VisibleCursor{*shape, info.ptScreenPos};
+        return true;
+    }
+
+    void applyCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop) const {
+        if (lastCursor) {
+            populateFrameCursor(frame, lastCursor->shape, lastCursor->position, desktopLeft, desktopTop);
+        } else {
+            frame.pointerVisible = false;
+            frame.pointerShape.clear();
+            frame.pointerShapeRef.reset();
+            frame.pointerShapeSerial = 0;
+        }
     }
 };
 
@@ -483,68 +555,34 @@ bool SystemCursorSuppression::active() const {
 
 void SystemCursorSuppression::applyFallbackCursor(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop, bool allowSuppress) {
     ScopedDpiContext dpi;
-    CURSORINFO ci{};
-    ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) {
-        state_->lastVisible = false;
-        state_->lastHandle = nullptr;
-        return;
-    }
-    if (allowSuppress) {
-        state_->activateSuppression();
-    }
-    state_->lastVisible = true;
-    state_->lastHandle = ci.hCursor;
-    state_->lastPos = ci.ptScreenPos;
-    if (const auto* shape = state_->resolveShape(ci.hCursor)) {
-        populateFrameCursor(frame, *shape, ci.ptScreenPos, desktopLeft, desktopTop);
-    }
+    state_->refreshCursor(allowSuppress);
+    state_->applyCursor(frame, desktopLeft, desktopTop);
 }
 
-bool SystemCursorSuppression::pollCursorChange(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop) {
-    if (!state_ || !state_->suppressed) {
-        return false;
-    }
+bool SystemCursorSuppression::pollCursorChange(CapturedFrame& frame, std::int32_t desktopLeft, std::int32_t desktopTop, bool allowSuppress) {
     ScopedDpiContext dpi;
-    CURSORINFO ci{};
-    ci.cbSize = sizeof(ci);
-    const bool visible = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr;
-    HCURSOR handle = visible ? ci.hCursor : nullptr;
-    const bool moved = visible && (ci.ptScreenPos.x != state_->lastPos.x || ci.ptScreenPos.y != state_->lastPos.y);
-    if (visible == state_->lastVisible && handle == state_->lastHandle && !moved) {
+    if (!state_->refreshCursor(allowSuppress)) {
         return false;
     }
-    state_->lastVisible = visible;
-    state_->lastHandle = handle;
-    if (!visible) {
-        frame.pointerVisible = false;
-        frame.pointerShape.clear();
-        frame.pointerShapeRef.reset();
-        frame.pointerShapeSerial = 0;
-        return true;
-    }
-    state_->lastPos = ci.ptScreenPos;
-    if (const auto* shape = state_->resolveShape(handle)) {
-        populateFrameCursor(frame, *shape, ci.ptScreenPos, desktopLeft, desktopTop);
-        return true;
-    }
-    return false;
+    state_->applyCursor(frame, desktopLeft, desktopTop);
+    return true;
 }
 
-void SystemCursorSuppression::restore() {
-    if (!state_ || !state_->suppressed) {
-        return;
+bool SystemCursorSuppression::restore() {
+    if (state_->suppressed) {
+        try {
+            (void)requireInputDesktop();
+        } catch (...) {
+        }
+        if (!SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0)) {
+            return false;
+        }
+        state_->suppressed = false;
     }
-    try {
-        (void)requireInputDesktop();
-    } catch (...) {
-    }
-    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
-    state_->suppressed = false;
-    state_->lastVisible = false;
-    state_->lastHandle = nullptr;
-    state_->lastPos = {};
-    state_->systemShapes.clear();
+    state_->suppressionAttempted = false;
+    state_->lastCursor.reset();
+    state_->systemCursors = {};
     state_->customShapes.clear();
+    return true;
 }
 } // namespace ultraterimal::agent

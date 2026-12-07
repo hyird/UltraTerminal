@@ -484,21 +484,38 @@ class DxgiPointerTracker {
         frame.pointerPitch = pointerInfo_.Pitch;
         frame.hotspotX = pointerInfo_.HotSpot.x;
         frame.hotspotY = pointerInfo_.HotSpot.y;
-        if (frame.pointerVisible) {
+        if (!frame.pointerVisible) {
+            applyFallbackOnly(frame, bounds);
+            return;
+        }
+        if (cursorSuppression_.active()) {
+            // The driver may have sampled the transparent system cursor we installed.
+            pointerShapeRef_.reset();
+            pointerShapeSerial_ = 0;
+            frame.pointerShapeRef.reset();
+            frame.pointerShapeSerial = 0;
             cursorSuppression_.restore();
-        } else {
-            cursorSuppression_.applyFallbackCursor(frame, bounds.left, bounds.top, allowCursorSuppression_);
+        }
+        if (frame.pointerShapeBytes().empty()) {
+            cursorSource_ = CursorSource::kWin32;
+            cursorSuppression_.applyFallbackCursor(frame, bounds.left, bounds.top, false);
+            return;
+        }
+        if (cursorSource_ != CursorSource::kDxgi) {
+            cursorSuppression_.restore();
+            cursorSource_ = CursorSource::kDxgi;
         }
     }
 
     void applyFallbackOnly(CapturedFrame& frame, const RECT& bounds) {
+        cursorSource_ = CursorSource::kComposited;
         cursorSuppression_.applyFallbackCursor(frame, bounds.left, bounds.top, allowCursorSuppression_);
     }
 
     std::optional<CapturedFrame> pollCursorOnly(bool pixelsCaptured, std::uint32_t lastWidth, std::uint32_t lastHeight,
                                                 const RECT& bounds, std::uint32_t rotation, std::uint64_t captureEpoch,
                                                 std::uint64_t sourceSerial, const CaptureStageTiming& stages) {
-        if (!cursorSuppression_.active() || !pixelsCaptured || !lastWidth || !lastHeight) {
+        if (cursorSource_ == CursorSource::kDxgi || !pixelsCaptured || !lastWidth || !lastHeight) {
             return std::nullopt;
         }
         CapturedFrame cursorFrame;
@@ -509,19 +526,29 @@ class DxgiPointerTracker {
         cursorFrame.rotation = rotation;
         cursorFrame.captureEpoch = captureEpoch;
         cursorFrame.sourceSerial = sourceSerial;
-        if (cursorSuppression_.pollCursorChange(cursorFrame, bounds.left, bounds.top)) {
-            cursorFrame.stageTiming = stages;
-            return cursorFrame;
+        const bool allowSuppression = cursorSource_ == CursorSource::kComposited && allowCursorSuppression_;
+        if (cursorSource_ == CursorSource::kWin32 && cursorSuppression_.active() && cursorSuppression_.restore()) {
+            cursorSuppression_.applyFallbackCursor(cursorFrame, bounds.left, bounds.top, false);
+        } else if (!cursorSuppression_.pollCursorChange(cursorFrame, bounds.left, bounds.top, allowSuppression)) {
+            return std::nullopt;
         }
-        return std::nullopt;
+        cursorFrame.stageTiming = stages;
+        return cursorFrame;
     }
 
   private:
+    enum class CursorSource {
+        kDxgi,
+        kWin32,
+        kComposited
+    };
+
     DXGI_OUTDUPL_POINTER_SHAPE_INFO pointerInfo_{};
     DXGI_OUTDUPL_POINTER_POSITION pointerPosition_{};
     std::shared_ptr<const std::vector<std::uint8_t>> pointerShapeRef_;
     std::uint64_t pointerShapeSerial_ = 0;
     SystemCursorSuppression cursorSuppression_;
+    CursorSource cursorSource_ = CursorSource::kDxgi;
     bool allowCursorSuppression_ = true;
 };
 } // namespace

@@ -71,7 +71,7 @@ function cursorHarness() {
   };
 }
 
-test("DesktopCursorController applies initial hidden cursor and detects shape updates", () => {
+test("DesktopCursorController falls back to the default arrow whenever the remote cursor is unavailable", () => {
   const h = cursorHarness();
   try {
     const controller = new DesktopCursorController(
@@ -80,9 +80,12 @@ test("DesktopCursorController applies initial hidden cursor and detects shape up
       true,
     );
 
-    // First update hides the cursor; must still apply `--desktop-cursor: none`.
-    controller.applyUpdate({ visible: false, rgba: new Uint8Array(0) }, false);
-    expect(h.styleProperties.get("--desktop-cursor")).toBe("none");
+    controller.applyUpdate({ visible: false }, false);
+    controller.applyUpdate({ visible: false }, false);
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
+
+    controller.applyUpdate({ visible: true }, false);
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
 
     const rgbaA = new Uint8Array(16);
     rgbaA.fill(0xff);
@@ -101,6 +104,12 @@ test("DesktopCursorController applies initial hidden cursor and detects shape up
     expect(firstCursor).toContain("cursor-1");
     expect(h.renderCount).toBe(1);
 
+    controller.applyUpdate({ visible: false }, false);
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
+    controller.applyUpdate({ visible: true, x: 10, y: 20 }, false);
+    expect(h.styleProperties.get("--desktop-cursor")).toBe(firstCursor);
+    expect(h.renderCount).toBe(1);
+
     // Identical cursor bytes + hotspot hit the cache without re-rendering.
     controller.applyUpdate(
       {
@@ -116,8 +125,8 @@ test("DesktopCursorController applies initial hidden cursor and detects shape up
     expect(h.renderCount).toBe(1);
 
     // Distinct pixels with identical dimensions render a fresh data URL.
-    const rgbaB = new Uint8Array(rgbaA);
-    rgbaB[0] = 0x10;
+    const rgbaB = new Uint8Array(rgbaA.length);
+    rgbaB[15] = 0x80;
     controller.applyUpdate(
       {
         visible: true,
@@ -132,11 +141,38 @@ test("DesktopCursorController applies initial hidden cursor and detects shape up
     expect(h.renderCount).toBe(2);
     expect(h.styleProperties.get("--desktop-cursor")).toContain("cursor-2");
 
+    controller.applyUpdate(
+      {
+        visible: true,
+        width: 1,
+        height: 1,
+        rgba: new Uint8Array([255, 255, 255, 0]),
+      },
+      false,
+    );
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
+    controller.applyUpdate({ visible: true, x: 30, y: 40 }, false);
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
+    expect(h.renderCount).toBe(2);
+
+    controller.applyUpdate(
+      {
+        visible: true,
+        width: 2,
+        height: 2,
+        hotspotX: 1,
+        hotspotY: 1,
+        rgba: rgbaB,
+      },
+      false,
+    );
+    expect(h.styleProperties.get("--desktop-cursor")).toContain("cursor-2");
+    expect(h.renderCount).toBe(2);
+
     controller.clear();
     expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
-    // After clear(), another hidden cursor update must re-apply `none`.
-    controller.applyUpdate({ visible: false, rgba: new Uint8Array(0) }, false);
-    expect(h.styleProperties.get("--desktop-cursor")).toBe("none");
+    controller.applyUpdate({ visible: false }, false);
+    expect(h.styleProperties.has("--desktop-cursor")).toBe(false);
   } finally {
     h.restore();
   }

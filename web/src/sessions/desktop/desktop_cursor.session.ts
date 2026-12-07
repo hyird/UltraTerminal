@@ -22,11 +22,18 @@ function bytesEqual(a: Uint8ClampedArray, b: Uint8Array): boolean {
   return true;
 }
 
+function hasVisiblePixels(rgba: Uint8Array): boolean {
+  for (let alpha = 3; alpha < rgba.length; alpha += 4) {
+    if (rgba[alpha] !== 0) return true;
+  }
+  return false;
+}
+
 export class DesktopCursorController {
   private cursorShape: ImageData | null = null;
   private cursorShapeHash = "";
   private hotspot = { x: 0, y: 0 };
-  private visible: boolean | null = null;
+  private visible = false;
   private lastAppliedCursor = "";
   private sourceCanvas: HTMLCanvasElement | null = null;
   private sourceContext: CanvasRenderingContext2D | null = null;
@@ -89,11 +96,9 @@ export class DesktopCursorController {
         this.hotspot.y !== hotspotY
       ) {
         if (pixelsChanged) {
-          this.cursorShape = new ImageData(
-            new Uint8ClampedArray(rgba),
-            width,
-            height,
-          );
+          this.cursorShape = hasVisiblePixels(rgba)
+            ? new ImageData(new Uint8ClampedArray(rgba), width, height)
+            : null;
           this.cursorShapeHash = nextHash;
         }
         this.hotspot.x = hotspotX;
@@ -108,16 +113,16 @@ export class DesktopCursorController {
   }
 
   updateLocal(stopped: boolean): void {
-    if (!this.writeControl || stopped || this.visible === null) return;
-    if (!this.visible) {
-      if (this.lastAppliedCursor !== "none") {
-        this.lastAppliedCursor = "none";
-        this.canvas.style.setProperty("--desktop-cursor", "none");
+    if (!this.writeControl || stopped) return;
+    const shape = this.cursorShape;
+    if (!this.visible || !shape) {
+      if (this.lastAppliedCursor) {
+        this.canvas.style.removeProperty("--desktop-cursor");
+        this.lastAppliedCursor = "";
       }
       return;
     }
-    const shape = this.cursorShape;
-    if (!shape || !this.source.width || !this.source.height) return;
+    if (!this.source.width || !this.source.height) return;
     const bounds = this.canvas.getBoundingClientRect();
     let scaleX = bounds.width / this.source.width;
     let scaleY = bounds.height / this.source.height;
@@ -180,7 +185,7 @@ export class DesktopCursorController {
     this.cursorDataUrlCache.clear();
     this.cursorShape = null;
     this.cursorShapeHash = "";
-    this.visible = null;
+    this.visible = false;
     this.lastAppliedCursor = "";
     this.canvas.style.removeProperty("--desktop-cursor");
     this.sourceCanvas = null;
