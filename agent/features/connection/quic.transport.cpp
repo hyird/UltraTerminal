@@ -16,7 +16,9 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <ruvia/asio_bridge.h>
 
+#include "deadline.runtime.h"
 #include "ultraterimal/protocol/stream.protocol.h"
 
 namespace ultraterimal::agent {
@@ -41,7 +43,6 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     std::unique_ptr<SSL, decltype(&SSL_free)> connection{nullptr, SSL_free};
     asio::ip::udp::resolver resolver;
     asio::ip::udp::socket socket;
-    asio::steady_timer connectDeadline;
     asio::steady_timer eventTimer;
     asio::steady_timer readWaitTimer;
     asio::steady_timer writeWaitTimer;
@@ -55,7 +56,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     bool eventArmed = false, scheduledWrite = false;
 
     State(ruvia::event_loop loop, ConnectionConfig settings, std::size_t limit)
-        : config(std::move(settings)), maximum(limit), resolver(loop.executor()), socket(loop.executor()), connectDeadline(loop.executor()), eventTimer(loop.executor()), readWaitTimer(loop.executor()), writeWaitTimer(loop.executor()) {
+        : config(std::move(settings)), maximum(limit), resolver(ruvia::asio_executor(loop)), socket(ruvia::asio_executor(loop)), eventTimer(ruvia::asio_executor(loop)), readWaitTimer(ruvia::asio_executor(loop)), writeWaitTimer(ruvia::asio_executor(loop)) {
         if (config.host.empty() || config.host.find('\0') != std::string::npos || maximum == 0 || maximum > protocol::kMaximumMessageBytes || config.connectTimeout <= std::chrono::seconds::zero()) {
             throw std::invalid_argument("Invalid QUIC configuration");
         }
@@ -80,7 +81,6 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         connected = false;
         eventArmed = false;
         resolver.cancel();
-        connectDeadline.cancel();
         eventTimer.cancel();
         readWaitTimer.cancel();
         writeWaitTimer.cancel();
@@ -227,21 +227,8 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         self->started = true;
         const auto deadline = Clock::now() + std::min(self->config.connectTimeout, std::chrono::seconds(2));
-        auto connectAlive = std::make_shared<bool>(true);
-        struct ConnectTimerGuard {
-            asio::steady_timer& timer;
-            std::shared_ptr<bool> alive;
-            ~ConnectTimerGuard() {
-                *alive = false;
-                timer.cancel();
-            }
-        } connectGuard{self->connectDeadline, connectAlive};
-        self->connectDeadline.expires_at(deadline);
-        self->connectDeadline.async_wait([self, connectAlive](const asio::error_code& error) {
-            if (!error && *connectAlive) {
-                self->cancel();
-            }
-        });
+        ScopedDeadline connectDeadline;
+        connectDeadline.armAt(deadline, [self] { self->cancel(); });
         try {
             asio::error_code error;
             const auto endpoints = co_await self->resolver.async_resolve(self->config.address.empty() ? self->config.host : self->config.address, self->config.port, asio::redirect_error(asio::use_awaitable, error));
@@ -351,8 +338,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
                     co_return false;
                 }
             }
-            *connectAlive = false;
-            self->connectDeadline.cancel();
+            connectDeadline.disarm();
             const unsigned char* selectedAlpn = nullptr;
             unsigned length = 0;
             SSL_get0_alpn_selected(self->connection.get(), &selectedAlpn, &length);

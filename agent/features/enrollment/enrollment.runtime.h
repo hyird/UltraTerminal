@@ -1,7 +1,8 @@
 #pragma once
 #include <asio/awaitable.hpp>
-#include <event_loop.h>
 #include <string>
+
+#include <ruvia/event_loop.h>
 
 #include "features/connection/connection.config.h"
 

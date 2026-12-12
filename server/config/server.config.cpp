@@ -1,9 +1,11 @@
 #include "server.config.h"
 
-#include <binary_text_encoding.h>
 #include <fstream>
-#include <model.h>
 #include <stdexcept>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/http_authority.h>
+#include <ruvia/model_json.h>
 
 namespace ultraterimal::server {
 namespace {
@@ -38,7 +40,7 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
     if (!parsed.has_value()) {
         throw std::invalid_argument("Invalid gateway configuration");
     }
-    const auto model = std::move(parsed).take_value();
+    const auto& model = *parsed;
     const auto readText = [](const ruvia::string& value) {
         const auto v = value.view();
         if (v.empty() || v.find('\0') != std::string_view::npos) {
@@ -80,27 +82,20 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
     }
     config.database = parseDatabaseConfig(model.get<"database">().view());
     config.origin = readText(model.get<"origin">());
-    if (!config.origin.starts_with("https://") || config.origin.find_first_of("\r\n ") != std::string::npos || config.origin.find('/', 8) != std::string::npos) {
+    constexpr std::string_view https = "https://";
+    if (!config.origin.starts_with(https)) {
         throw std::invalid_argument("Expected HTTPS origin without a path");
     }
-    const auto originAuthority = config.origin.substr(8);
-    const auto separator = originAuthority.rfind(':');
-    const auto originHost = separator == std::string::npos ? originAuthority : originAuthority.substr(0, separator);
-    if (separator != std::string::npos) {
-        const auto portText = originAuthority.substr(separator + 1);
-        if (portText.empty() || portText.size() > 5 || portText.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::invalid_argument("Invalid HTTPS origin port");
-        }
-        const auto portValue = std::stoul(portText);
-        if (portValue < 1 || portValue > 65535) {
-            throw std::invalid_argument("Invalid HTTPS origin port");
-        }
+    const auto authority = ruvia::parse_http_authority(std::string_view(config.origin).substr(https.size()));
+    if (!authority || authority->port_kind() == ruvia::http_authority_port_kind::empty || authority->port_text().size() > 5 || (authority->port() && authority->port()->value() == 0)) {
+        throw std::invalid_argument("Invalid HTTPS origin");
     }
+    const auto originHost = authority->host();
     const auto& nativeHost = model.get<"native_host">();
-    config.nativeHost = nativeHost ? readText(*nativeHost) : originHost;
+    config.nativeHost = nativeHost ? readText(*nativeHost) : std::string(originHost);
     const auto& nativePublicAddress = model.get<"native_public_address">();
     config.nativePublicAddress = nativePublicAddress ? readText(*nativePublicAddress) : config.nativeHost;
-    const auto validHost = [](const std::string& value) {
+    const auto validHost = [](std::string_view value) {
         return !value.empty() && value.size() <= 253 && value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == std::string::npos && value.front() != '.' && value.back() != '.';
     };
     if (!validHost(originHost) || !validHost(config.nativeHost) || !validHost(config.nativePublicAddress)) {

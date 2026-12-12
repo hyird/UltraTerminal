@@ -1,11 +1,9 @@
 #include "terminal.controller.h"
 
-#include <streaming.h>
-
 #include "terminal_exchange.runtime.h"
 
 namespace ultraterimal::server {
-ruvia::task<void> TerminalController::terminal(ruvia::context& context) {
-    co_await runTerminalChannel(context, context.websocket(), protocol::ChannelSource::kBrowser);
+ruvia::task<void> TerminalController::terminal(ruvia::upgraded_context& context, ruvia::websocket& socket) {
+    return runTerminalChannel(context, socket, context.state().get<UserIdentity>());
 }
 } // namespace ultraterimal::server

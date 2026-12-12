@@ -1,8 +1,6 @@
 #include "security.protocol.h"
 
 #include <array>
-#include <binary_text_encoding.h>
-#include <crypto.h>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -10,6 +8,8 @@
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/crypto.h>
 
 namespace ultraterimal::server {
 namespace {

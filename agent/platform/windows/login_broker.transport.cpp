@@ -1,16 +1,20 @@
 #include "login_broker.transport.h"
 
 #include <array>
+#include <asio/buffer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/windows/object_handle.hpp>
 #include <asio/windows/stream_handle.hpp>
-#include <asio_bridge.h>
 #include <chrono>
-#include <event_loop.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 #include <sddl.h>
 
 #include "features/connection/deadline.runtime.h"
@@ -43,7 +47,7 @@ struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
     bool stopped = false, started = false;
 
     State(ruvia::event_loop owner, std::filesystem::path path, DWORD selected)
-        : loop(owner), credentialFile(std::move(path)), session(selected), ready(owner.executor()), pipe(owner.executor()), deadline(owner.executor()) {
+        : loop(owner), credentialFile(std::move(path)), session(selected), ready(ruvia::asio_executor(owner)), pipe(ruvia::asio_executor(owner)) {
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) {
             throw std::runtime_error("Cannot protect login readiness event");

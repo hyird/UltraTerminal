@@ -1,7 +1,8 @@
 #pragma once
 #include <chrono>
-#include <controller.h>
-#include <task.h>
+
+#include <ruvia/controller.h>
+#include <ruvia/task.h>
 
 #include "middleware/authentication.h"
 
@@ -20,6 +21,6 @@ class TerminalController final {
             .deflate_ = {.enabled_ = false},
         };
     }
-    ruvia::task<void> terminal(ruvia::context& context);
+    ruvia::task<void> terminal(ruvia::upgraded_context& context, ruvia::websocket& socket);
 };
 } // namespace ultraterimal::server

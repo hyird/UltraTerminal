@@ -1,10 +1,11 @@
 #pragma once
-#include <db_migration.h>
-#include <vector>
+#include <array>
+
+#include <ruvia/db_migration.h>
 
 namespace ultraterimal::server {
-// 全新安装基线：所有表结构与初始种子均在此以 C++ 声明，由 ruvia::db_migrator 管理。
-inline const std::vector<ruvia::db_migration> kSchemaMigrations{
+// 只追加迁移；Ruvia 按历史 ID 和 SQL 原文的 SHA-256 校验已应用的迁移。
+inline const std::array kSchemaMigrations{
     ruvia::db_migration({.id_ = "001_users", .sql_ = R"SQL(
 CREATE TABLE IF NOT EXISTS users (
     id VARCHAR(128) PRIMARY KEY,

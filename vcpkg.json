@@ -34,8 +34,14 @@
       "description": "Ruvia gateway and MariaDB storage",
       "dependencies": [
         "brotli",
+        "tl-expected",
         "zstd",
-        "libmariadb"
+        {
+          "name": "libmariadb",
+          "features": [
+            "openssl"
+          ]
+        }
       ]
     }
   }

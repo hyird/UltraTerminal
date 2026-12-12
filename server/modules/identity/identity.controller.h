@@ -1,18 +1,19 @@
 #pragma once
-#include <controller.h>
-#include <middleware.h>
-#include <model_binding.h>
-#include <security_middleware.h>
-#include <task.h>
+#include <ruvia/controller.h>
+#include <ruvia/middleware.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/rate_limiting.h>
+#include <ruvia/task.h>
 
 #include "common/http.h"
 #include "identity.types.h"
 #include "middleware/authentication.h"
+#include "middleware/csrf.h"
 
 namespace ultraterimal::server {
 class IdentityController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/api", ruvia::csrf_middleware)
+    RUVIA_CONTROLLER_GROUP("/api", BrowserCsrf)
     RUVIA_ROUTES_BEGIN(IdentityController)
     RUVIA_GET("/health", health);
     RUVIA_POST("/login", login, BrowserOrigin, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<LoginRequest>);

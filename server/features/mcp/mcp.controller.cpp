@@ -1,11 +1,12 @@
 #include "features/mcp/mcp.controller.h"
 
-#include <json_codec.h>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include <ruvia/json_codec.h>
+#include <ruvia/model_json.h>
 
 #include "common/http.h"
 #include "features/mcp/mcp.protocol.h"
@@ -19,20 +20,20 @@ RUVIA_MODEL(ToolCallParams,
             RUVIA_OPTIONAL_FIELD(arguments, ruvia::json_object));
 
 ruvia::http_response mcpJsonResponse(ruvia::context& context, std::string payload) {
-    context.policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Cache-Control", "no-store");
     return context.json_raw(std::move(payload));
 }
 } // namespace
 
 ruvia::task<ruvia::http_response> McpController::get(ruvia::context& context) {
-    context.policy().header("Allow", "POST");
-    context.policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Allow", "POST");
+    context.response_policy().header("Cache-Control", "no-store");
     co_return context.error({.status_ = ruvia::http_status::method_not_allowed, .code_ = "method_not_allowed", .message_ = "Use POST for MCP requests"});
 }
 
 ruvia::task<ruvia::http_response> McpController::post(ruvia::context& context) {
-    const auto& token = context.request_state<AuthenticatedToken>();
-    const auto body = co_await context.request().collect_body({.stop_token_ = context.stop_token()});
+    const auto& token = context.state().get<AuthenticatedToken>();
+    const auto body = co_await context.read_body_text({.stop_token_ = context.stop_token()});
     const auto parsed = parseMcpRequest(body);
     if (!parsed) {
         co_return mcpJsonResponse(context, formatJsonRpcError(parsed.error().idJson, parsed.error().code, parsed.error().message));
@@ -40,7 +41,7 @@ ruvia::task<ruvia::http_response> McpController::post(ruvia::context& context) {
     const auto& req = *parsed;
 
     if (req.isNotification) {
-        context.policy().header("Cache-Control", "no-store");
+        context.response_policy().header("Cache-Control", "no-store");
         co_return context.body({.status_ = ruvia::http_status::accepted});
     }
 
@@ -64,7 +65,7 @@ ruvia::task<ruvia::http_response> McpController::post(ruvia::context& context) {
         if (!paramsParsed.has_value()) {
             co_return mcpJsonResponse(context, formatJsonRpcError(req.idJson, -32602, "Invalid tools/call params"));
         }
-        const auto params = std::move(paramsParsed).take_value();
+        const auto& params = *paramsParsed;
         const std::string toolName = textValue(params.get<"name">());
         const std::string argsJson = params.get<"arguments">() ? std::string(params.get<"arguments">()->view()) : std::string("{}");
 

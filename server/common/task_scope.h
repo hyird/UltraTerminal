@@ -1,37 +1,33 @@
 #pragma once
 
 #include <exception>
-#include <task.h>
-#include <task_scope.h>
-#include <utility>
+
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
+#include <ruvia/worker_ref.h>
 
 namespace ultraterimal::server {
-template <typename Worker, typename Body, typename OnError>
-ruvia::task<void> runTaskScope(Worker worker, Body body, OnError onError) {
+template <typename Body, typename OnError>
+ruvia::task<void> runTaskScope(const ruvia::worker_ref& worker, Body body, OnError onError) {
     ruvia::task_scope scope(worker);
-    bool scopeJoined = false;
-    std::exception_ptr scopeFailure;
+    std::exception_ptr bodyFailure;
     try {
         co_await body(scope);
-        scope.request_stop();
-        scopeJoined = true;
-        co_await scope.join();
     } catch (...) {
-        scopeFailure = std::current_exception();
+        bodyFailure = std::current_exception();
         onError();
     }
-    if (!scopeJoined) {
-        scope.request_stop();
-        try {
-            co_await scope.join();
-        } catch (...) {
-            if (!scopeFailure) {
-                scopeFailure = std::current_exception();
-            }
+    scope.request_stop();
+    try {
+        co_await scope.join();
+    } catch (...) {
+        if (!bodyFailure) {
+            onError();
+            throw;
         }
     }
-    if (scopeFailure) {
-        std::rethrow_exception(scopeFailure);
+    if (bodyFailure) {
+        std::rethrow_exception(bodyFailure);
     }
 }
 } // namespace ultraterimal::server

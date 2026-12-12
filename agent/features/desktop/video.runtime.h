@@ -1,11 +1,12 @@
 #pragma once
 #include <asio/awaitable.hpp>
-#include <blocking_pool.h>
 #include <chrono>
 #include <cstdint>
-#include <event_loop.h>
 #include <memory>
 #include <optional>
+
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 
 #include "video.types.h"
 
@@ -22,7 +23,9 @@ class DesktopVideoRuntime {
     asio::awaitable<std::optional<DesktopVideoUpdate>> next(bool refresh = false);
     // Call between next() operations; display changes run on the capture worker.
     asio::awaitable<bool> resize(std::uint32_t width, std::uint32_t height);
-    void stop();       // Owning event loop only.
+    void stop(); // Owning event loop only.
+    // After next()/resize() has returned, drain background work before releasing the display lease.
+    asio::awaitable<void> shutdown();
     void wake();       // Interrupts idle/background pacing on the owning event loop.
     void invalidate(); // Discard an in-flight old frame and rebuild the source.
     void feedback(const wire::QualityFeedback& feedback);

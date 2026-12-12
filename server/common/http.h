@@ -1,12 +1,13 @@
 #pragma once
-#include <context.h>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <ruvia/context.h>
+#include <ruvia/model_json.h>
+
 namespace ultraterimal::server {
-inline constexpr bool noNul(const ruvia::string& value) noexcept {
+inline bool noNul(const ruvia::string& value) noexcept {
     return value.view().find('\0') == std::string_view::npos;
 }
 inline std::string textValue(const ruvia::string& value) {
@@ -24,7 +25,7 @@ inline OkResponse okResponse(bool value = true) {
 }
 template <typename T>
 inline ruvia::http_response jsonResponse(ruvia::context& context, const T& value, ruvia::response_options options = {}) {
-    context.policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Cache-Control", "no-store");
     return context.json(value, options);
 }
 } // namespace ultraterimal::server

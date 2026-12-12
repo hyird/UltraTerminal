@@ -1,7 +1,8 @@
 #pragma once
 #include <asio/awaitable.hpp>
 #include <cstdint>
-#include <event_loop.h>
+
+#include <ruvia/event_loop.h>
 
 #include "ultraterimal/protocol/automation.protocol.h"
 

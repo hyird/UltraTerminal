@@ -1,24 +1,26 @@
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
-#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
-#include <blocking_pool.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
-#include <event_loop.h>
 #include <exception>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 #include <windows.h>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/event_loop.h>
 
 #include "desktop_process.fixture.h"
 #include "features/desktop/optimization.runtime.h"
@@ -299,8 +301,6 @@ void run(const std::wstring& executable, const std::string& mode) {
     DWORD session = 0;
     require(ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0, "Interactive test session required");
     asio::io_context io;
-    ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
-    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
     agent::NamedPipeTransport pipe(io.get_executor(), agent::currentLogonSid());
     Child child(executable, pipe.name(), mode == "process_session" ? session + 1 : session);
     if (mode == "process_session") {
@@ -308,13 +308,14 @@ void run(const std::wstring& executable, const std::string& mode) {
         std::cout << mode << " desktop process passed\n";
         return;
     }
+    ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
     asio::steady_timer deadline(io);
     bool timedOut = false;
     deadline.expires_after(mode == "probe_timeout" ? std::chrono::seconds(65) : mode == "probe_delayed_recover" ? std::chrono::seconds(15)
                                                                                                                 : std::chrono::seconds(10));
     deadline.async_wait([&](std::error_code error) { if (!error) { timedOut = true; pipe.cancel(); } });
     std::exception_ptr failure;
-    asio::co_spawn(attachment.loop().executor(), exchange(pipe, child, session, mode), [&](std::exception_ptr error) {
+    asio::co_spawn(ruvia::asio_executor(attachment.loop()), exchange(pipe, child, session, mode), [&](std::exception_ptr error) {
         failure = error;
         deadline.cancel();
         pipe.cancel();

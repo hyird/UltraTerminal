@@ -1,11 +1,12 @@
 #pragma once
 #include <atomic>
-#include <db_executor.h>
-#include <event_loop.h>
-#include <memory>
 #include <optional>
-#include <stop_token.h>
 #include <string>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
 
 #include "config/database.config.h"
 
@@ -19,10 +20,14 @@ class GatewayRuntime {
     bool failed() const;
 
   private:
+    ruvia::task<void> initialize();
+    ruvia::task<void> watch(ruvia::stop_token stopToken);
+    ruvia::task<void> shutdown(bool acquired);
+
     std::string ownerId_;
     ruvia::event_loop_pool pool_{{.loop_count_ = 1, .queue_capacity_ = 64}};
-    std::shared_ptr<ruvia::db_client> client_;
-    std::shared_ptr<std::atomic<bool>> failed_ = std::make_shared<std::atomic<bool>>(false);
+    ruvia::db_client client_;
+    std::atomic<bool> failed_{false};
     ruvia::stop_source stop_;
     std::optional<ruvia::root_task<void>> watcher_;
     bool started_ = false;

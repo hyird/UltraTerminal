@@ -1,7 +1,8 @@
 #pragma once
 #include <asio/awaitable.hpp>
-#include <event_loop.h>
-#include <stop_token.h>
+
+#include <ruvia/event_loop.h>
+#include <ruvia/stop_token.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/file.protocol.h"

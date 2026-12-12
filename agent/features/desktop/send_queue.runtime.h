@@ -1,14 +1,15 @@
 #pragma once
 
-#include <channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <one_shot.h>
 #include <optional>
 #include <stdexcept>
-#include <task.h>
 #include <utility>
+
+#include <ruvia/channel.h>
+#include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
 
 #include "ultraterimal/protocol/message.protocol.h"
 

@@ -1,15 +1,18 @@
 #include <algorithm>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
-#include <blocking_pool.h>
 #include <chrono>
-#include <event_loop.h>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
 
 #include <windows.h>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 
 #include "features/desktop/video.runtime.h"
 
@@ -53,6 +56,7 @@ asio::awaitable<void> measure(ultraterimal::agent::DesktopVideoRuntime& video) {
     const auto elapsed = std::chrono::duration<double>(Clock::now() - started).count();
     std::cout << "{\"workload\":\"hidden_desktop\",\"seconds\":" << elapsed << ",\"calls\":" << calls << ",\"frames\":" << frames
               << ",\"cpu_ms\":" << (cpuTicks() - cpu) / 10000.0 << "}\n";
+    co_await video.shutdown();
 }
 } // namespace
 int main() {
@@ -63,7 +67,7 @@ int main() {
         ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
         ultraterimal::agent::DesktopVideoRuntime video(attachment.loop(), blockingPool, 0);
         std::exception_ptr failure;
-        asio::co_spawn(attachment.loop().executor(), measure(video), [&](std::exception_ptr error) {
+        asio::co_spawn(ruvia::asio_executor(attachment.loop()), measure(video), [&](std::exception_ptr error) {
             failure = error;
             video.stop();
             attachment.request_stop();

@@ -25,15 +25,15 @@ TelegramSendMessageRequest buildInlinePrompt(std::int64_t chatId, std::string_vi
 }
 } // namespace
 ruvia::task<ruvia::http_response> TelegramController::state(ruvia::context& context) {
-    const auto result = co_await context.worker_state<ServerRuntime>().telegram.state(context.db(), context.request_state<UserIdentity>().id);
+    const auto result = co_await context.worker_state<ServerRuntime>().telegram.state(ruvia::db(context), context.state().get<UserIdentity>().id);
     TelegramStateResponse response;
     response.set<"bot_username">(result.botUsername).set<"telegram_id">(result.telegramId);
     co_return jsonResponse(context, response);
 }
 ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& context, const TelegramConfigureRequest& body) {
-    const auto user = context.request_state<UserIdentity>();
+    const auto& user = context.state().get<UserIdentity>();
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
+    const auto db = ruvia::db(context);
     const bool allowed = user.role == "admin" && (co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context));
     if (!allowed || runtime.shared->telegramConfiguring->exchange(true, std::memory_order_acq_rel)) {
         co_return rejected(context);
@@ -71,15 +71,11 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
     if (!me) {
         co_return rejected(context);
     }
-    auto parsedMe = ruvia::parse_json<TelegramBotUser>(*me);
-    if (!parsedMe.has_value()) {
+    auto botUser = ruvia::parse_json<TelegramBotUser>(*me);
+    if (!botUser || !botUser->get<"is_bot">()) {
         co_return rejected(context);
     }
-    const auto botUser = std::move(parsedMe).take_value();
-    if (!botUser.get<"is_bot">()) {
-        co_return rejected(context);
-    }
-    config.username = std::string(botUser.get<"username">().view());
+    config.username = std::move(*botUser).take<"username">().take_string();
     if (config.username.empty() || config.username.size() > 64 || config.username.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos) {
         co_return rejected(context);
     }
@@ -110,9 +106,9 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
     co_return jsonResponse(context, okResponse());
 }
 ruvia::task<ruvia::http_response> TelegramController::bind(ruvia::context& context, const TelegramReauthRequest& body) {
-    const auto user = context.request_state<UserIdentity>();
+    const auto& user = context.state().get<UserIdentity>();
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
+    const auto db = ruvia::db(context);
     if (!(co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context))) {
         co_return rejected(context);
     }
@@ -126,8 +122,8 @@ ruvia::task<ruvia::http_response> TelegramController::bind(ruvia::context& conte
 }
 ruvia::task<ruvia::http_response> TelegramController::unbind(ruvia::context& context, const TelegramReauthRequest& body) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>();
-    const auto db = context.db();
+    const auto& user = context.state().get<UserIdentity>();
+    const auto db = ruvia::db(context);
     if (!(co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context))) {
         co_return rejected(context);
     }
@@ -137,8 +133,8 @@ ruvia::task<ruvia::http_response> TelegramController::unbind(ruvia::context& con
 }
 ruvia::task<ruvia::http_response> TelegramController::verify(ruvia::context& context) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>();
-    const auto db = context.db();
+    const auto& user = context.state().get<UserIdentity>();
+    const auto db = ruvia::db(context);
     const auto config = co_await runtime.telegram.configuration(db);
     if (!config) {
         co_return rejected(context);
@@ -158,23 +154,23 @@ ruvia::task<ruvia::http_response> TelegramController::verify(ruvia::context& con
     co_return jsonResponse(context, response);
 }
 ruvia::task<ruvia::http_response> TelegramController::webhook(ruvia::context& context) {
-    const auto providedSecret = context.request().header("X-Telegram-Bot-Api-Secret-Token").value_or("");
-    if (providedSecret.empty() || providedSecret.size() > 128) {
+    const auto providedSecret = context.request().unique_header("X-Telegram-Bot-Api-Secret-Token");
+    if (providedSecret.status_ != ruvia::unique_lookup_status::found || providedSecret.value_.empty() || providedSecret.value_.size() > 128) {
         co_return rejected(context);
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
+    const auto db = ruvia::db(context);
     const auto config = co_await runtime.telegram.configuration(db);
-    if (!config || !constantEqual(providedSecret, config->webhookSecret)) {
+    if (!config || !constantEqual(providedSecret.value_, config->webhookSecret)) {
         co_return rejected(context);
     }
-    const auto bytes = co_await context.request().body_text();
-    auto parsedUpdate = ruvia::parse_json<TelegramWebhookUpdate>(bytes);
-    if (!parsedUpdate.has_value()) {
+    const auto bytes = co_await context.read_body_text();
+    const auto parsedUpdate = ruvia::parse_json<TelegramWebhookUpdate>(bytes);
+    if (!parsedUpdate) {
         // Ignore unsupported or malformed events without retrying a poison update.
         co_return jsonResponse(context, okResponse());
     }
-    const auto update = std::move(parsedUpdate).take_value();
+    const auto& update = *parsedUpdate;
     if (const auto& message = update.get<"message">()) {
         const auto& sender = message->get<"from">();
         if (!sender || sender->get<"is_bot">()) {
@@ -229,8 +225,8 @@ ruvia::task<ruvia::http_response> TelegramController::webhook(ruvia::context& co
 }
 ruvia::task<ruvia::http_response> TelegramController::request(ruvia::context& context, const TelegramApprovalRequest& body) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>();
-    const auto db = context.db();
+    const auto& user = context.state().get<UserIdentity>();
+    const auto db = ruvia::db(context);
     const auto dispatch = co_await runtime.telegram.requestApproval(db, user, textValue(body.get<"device_id">()), body.get<"write_control">());
     if (!dispatch) {
         co_return rejected(context);
@@ -251,7 +247,7 @@ ruvia::task<ruvia::http_response> TelegramController::request(ruvia::context& co
     co_return jsonResponse(context, response);
 }
 ruvia::task<ruvia::http_response> TelegramController::approvals(ruvia::context& context) {
-    const auto approvals = co_await context.worker_state<ServerRuntime>().telegram.approvals(context.db(), context.request_state<UserIdentity>());
+    const auto approvals = co_await context.worker_state<ServerRuntime>().telegram.approvals(ruvia::db(context), context.state().get<UserIdentity>());
     ruvia::array<TelegramApprovalItem> result;
     for (const auto& a : approvals) {
         TelegramApprovalItem item;
@@ -262,8 +258,8 @@ ruvia::task<ruvia::http_response> TelegramController::approvals(ruvia::context& 
 }
 ruvia::task<ruvia::http_response> TelegramController::cancel(ruvia::context& context, const TelegramCancelRequest& body) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>();
-    co_await runtime.telegram.cancel(context.db(), user, textValue(body.get<"id">()));
+    const auto& user = context.state().get<UserIdentity>();
+    co_await runtime.telegram.cancel(ruvia::db(context), user, textValue(body.get<"id">()));
     publishClusterStatus(runtime, "u:" + user.id);
     co_return jsonResponse(context, okResponse());
 }

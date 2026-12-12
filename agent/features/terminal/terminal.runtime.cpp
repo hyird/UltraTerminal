@@ -2,18 +2,17 @@
 
 #include <algorithm>
 #include <asio/experimental/awaitable_operators.hpp>
-#include <asio/redirect_error.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/use_awaitable.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <cstdint>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+
 #include "features/connection/connection.transport.h"
+#include "features/connection/deadline.runtime.h"
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
@@ -32,15 +31,13 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     std::shared_ptr<PlatformTerminal> terminal;
     std::uint64_t outgoingSequence = 1;
     std::uint64_t incomingSequence = 1;
-    std::uint64_t connectDeadlineGeneration = 0;
-    std::uint64_t exitDrainGeneration = 0;
     std::uint32_t exitCode = 0;
-    asio::steady_timer exitDrainTimer;
+    ScopedDeadline exitDrainTimer;
     bool stopped = false;
     bool eofSent = false;
 
     State(ruvia::event_loop owner, ConnectionConfig settings, wire::Envelope grant)
-        : loop(std::move(owner)), config(std::move(settings)), sessionOpen(std::move(grant)), sessionId(sessionOpen.session_id()), exitDrainTimer(loop.executor()) {
+        : loop(std::move(owner)), config(std::move(settings)), sessionOpen(std::move(grant)), sessionId(sessionOpen.session_id()) {
         if (sessionOpen.session_open().kind() != wire::SSH || sessionOpen.session_open().channels_size() != 1 ||
             !sessionOpen.session_open().write_control()) {
             throw std::invalid_argument("Invalid terminal session grant");
@@ -55,8 +52,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
 
     void stop() {
         stopped = true;
-        ++exitDrainGeneration;
-        exitDrainTimer.cancel();
+        exitDrainTimer.disarm();
         if (terminal) {
             terminal->close();
         }
@@ -66,13 +62,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     }
 
     void armExitDrain() {
-        const auto generation = ++exitDrainGeneration;
-        exitDrainTimer.expires_after(std::chrono::milliseconds(1500));
-        exitDrainTimer.async_wait([self = shared_from_this(), generation](const std::error_code& error) {
-            if (!error && self->exitDrainGeneration == generation) {
-                self->stop();
-            }
-        });
+        exitDrainTimer.arm(std::chrono::milliseconds(1500), [self = shared_from_this()] { self->stop(); });
     }
 
     std::string encodeEnvelope(wire::Envelope message) {
@@ -169,8 +159,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
         } catch (...) {
             if (eofSent) {
                 // Peer closed the channel after receiving terminal_exit.
-                ++exitDrainGeneration;
-                exitDrainTimer.cancel();
+                exitDrainTimer.disarm();
                 co_return;
             }
             if (!stopped) {
@@ -178,8 +167,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 throw;
             }
         }
-        ++exitDrainGeneration;
-        exitDrainTimer.cancel();
+        exitDrainTimer.disarm();
         if (!eofSent) {
             stop();
         }
@@ -190,14 +178,8 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
         result.terminal.set_session_id(self->sessionId);
         try {
             self->transport = std::make_unique<DeviceTransport>(self->loop, self->config, protocol::kMaximumMessageBytes, wire::NativeConnect::TERMINAL_CHANNEL);
-            asio::steady_timer connectDeadline(self->loop.executor());
-            const auto connectGen = ++self->connectDeadlineGeneration;
-            connectDeadline.expires_after(std::chrono::seconds(15));
-            connectDeadline.async_wait([self, connectGen](const std::error_code& error) {
-                if (!error && self->connectDeadlineGeneration == connectGen) {
-                    self->stop();
-                }
-            });
+            ScopedDeadline connectDeadline;
+            connectDeadline.arm(std::chrono::seconds(15), [self] { self->stop(); });
             co_await self->transport->connect(std::move(credential));
             wire::Envelope open;
             open.set_protocol_version(protocol::kVersion);
@@ -218,8 +200,7 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
                 ready->channel_id() != self->channelId || ready->channel_ready().purpose() != wire::SSH_STREAM) {
                 throw std::runtime_error("Terminal channel readiness rejected");
             }
-            ++self->connectDeadlineGeneration;
-            connectDeadline.cancel();
+            connectDeadline.disarm();
             if (self->stopped) {
                 result.terminal.mutable_session_close()->set_reason("cancelled");
                 co_return result;

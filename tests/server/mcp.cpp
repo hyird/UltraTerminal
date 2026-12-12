@@ -1,7 +1,8 @@
 #include <iostream>
-#include <json_codec.h>
 #include <stdexcept>
 #include <string>
+
+#include <ruvia/json_value.h>
 
 #include "features/mcp/mcp.protocol.h"
 #include "modules/tokens/token.service.h"
@@ -29,9 +30,11 @@ int main() {
         require(!parseMcpRequest(R"({"jsonrpc":"1.0","id":1,"method":"ping"})"), "Wrong JSON-RPC version accepted");
         require(!parseMcpRequest(R"({"jsonrpc":"2.0","id":1,"method":"ping","params":123})"), "Non-object params accepted");
 
-        require(base64Encode("Man") == "TWFu", "Base64 encode mismatch");
-        require(base64Encode("hi") == "aGk=", "Base64 padding mismatch");
-        require(jsonEscape("a\"b\nc") == "\"a\\\"b\\nc\"", "JSON string escape mismatch");
+        const auto image = formatMcpToolImageAndTextResult("hi", "a\"b\nc");
+        require(image == R"({"content":[{"type":"image","data":"aGk=","mimeType":"image/png"},{"type":"text","text":"a\"b\nc"}],"isError":false})",
+                "MCP image data or metadata encoding mismatch");
+        require(formatMcpToolImageAndTextResult(std::string_view("\0\xff\x01", 3), "{}").find(R"("data":"AP8B")") != std::string::npos,
+                "MCP binary image data was truncated");
 
         const auto vkEnter = resolveVirtualKeyCode("Enter");
         const auto vkCtrl = resolveVirtualKeyCode("ctrl");
@@ -50,7 +53,7 @@ int main() {
         const auto initJson = mcpInitializeResultJson();
         auto initParsed = ruvia::json_object::parse(initJson);
         require(initParsed.has_value(), "MCP initialize JSON is invalid");
-        const auto initObj = std::move(initParsed).take_value();
+        const auto initObj = std::move(*initParsed);
         const auto protoVer = initObj.get<ruvia::string>("protocolVersion");
         const auto instr = initObj.get<ruvia::string>("instructions");
         require(protoVer.status() == ruvia::unique_lookup_status::found && protoVer.value() && protoVer.value()->view() == "2025-03-26",

@@ -1,8 +1,10 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
-#include <db_executor.h>
 #include <string>
 #include <string_view>
+
+#include <ruvia/db_config.h>
 
 namespace ultraterimal::server {
 struct DatabaseConfig {

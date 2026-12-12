@@ -5,8 +5,8 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     SessionRequest request;
     request.verificationCode = optionalTextValue(body.get<"verification_code">());
     request.reconnectSessionId = optionalTextValue(body.get<"reconnect_session_id">());
-    request.userId = context.request_state<UserIdentity>().id;
-    request.loginHash = context.request_state<UserIdentity>().loginHash;
+    request.userId = context.state().get<UserIdentity>().id;
+    request.loginHash = context.state().get<UserIdentity>().loginHash;
     if (const auto& approvalId = body.get<"approval_id">()) {
         request.approvalId = textValue(*approvalId);
     }
@@ -15,7 +15,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     request.kind = kind == "desktop" ? wire::DESKTOP : kind == "ssh" ? wire::SSH
                                                                      : wire::SESSION_UNSPECIFIED;
     request.writeControl = body.get<"write_control">();
-    request.preempt = body.get<"preempt">().value_or(false);
+    request.preempt = body.get<"preempt">();
     if (request.kind == wire::SESSION_UNSPECIFIED) {
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_kind", .message_ = "Unsupported session kind"});
     }
@@ -32,7 +32,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     const auto caps = co_await queryDeviceSessionCapabilities(context.worker(), runtime, request.deviceId, request.kind, request.writeControl, request.desktopInputContract);
     request.agentInputContractSupported = caps.inputSupported;
     request.agentRequestedSupported = caps.requestedSupported;
-    const auto db = context.db();
+    const auto db = ruvia::db(context);
     // Authorize before exposing online/capability state or dispatching to the device.
     const auto issued = co_await runtime.sessions.create(db, request);
     if (!issued) {
@@ -78,7 +78,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     co_return jsonResponse(context, response, {.status_ = ruvia::http_status::accepted});
 }
 ruvia::task<ruvia::http_response> SessionController::get(ruvia::context& context) {
-    const auto info = co_await context.worker_state<ServerRuntime>().sessions.get(context.db(), context.request_state<UserIdentity>().id, std::string(context.request().param("id").value_or("")));
+    const auto info = co_await context.worker_state<ServerRuntime>().sessions.get(ruvia::db(context), context.state().get<UserIdentity>().id, std::string(context.request().param("id").value_or("")));
     if (!info) {
         co_return context.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Session not found"});
     }
@@ -88,8 +88,8 @@ ruvia::task<ruvia::http_response> SessionController::get(ruvia::context& context
 }
 ruvia::task<ruvia::http_response> SessionController::close(ruvia::context& context) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
-    const auto user = context.request_state<UserIdentity>().id;
+    const auto db = ruvia::db(context);
+    const auto& user = context.state().get<UserIdentity>().id;
     const auto session = std::string(context.request().param("id").value_or(""));
     const auto info = co_await runtime.sessions.get(db, user, session);
     if (!info) {

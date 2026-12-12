@@ -68,7 +68,7 @@ ruvia::task<std::unordered_map<std::string, DeviceOnlineState>> queryDeviceOnlin
         }
         co_return states;
     }
-    std::unordered_map<ruvia::worker_id_type, std::pair<ruvia::web_worker_ref, std::vector<std::string>>> buckets;
+    std::unordered_map<ruvia::worker_id, std::pair<ruvia::web_worker_ref, std::vector<std::string>>> buckets;
     for (const auto& id : deviceIds) {
         auto worker = ruvia::app().worker_for(id);
         auto& bucket = buckets[worker.id()];

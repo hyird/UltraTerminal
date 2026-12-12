@@ -1,17 +1,18 @@
 #pragma once
 #include <atomic>
-#include <channel.h>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <one_shot.h>
 #include <optional>
 #include <string>
-#include <task.h>
-#include <task_scope.h>
 #include <unordered_map>
 #include <utility>
+
+#include <ruvia/channel.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
+#include <ruvia/task_scope.h>
 
 #include "common/task_scope.h"
 #include "features/native/native.transport.h"
@@ -139,17 +140,11 @@ ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_r
 
 template <typename Context, typename Connection>
 ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTransferHub& hub, const std::string& deviceId) {
-    const auto first = co_await [&]() {
-        if constexpr (requires { socket.read(std::chrono::seconds(15)); }) {
-            return socket.read(std::chrono::seconds(15));
-        } else {
-            return socket.read();
-        }
-    }();
-    if (!first || !first->binary()) {
+    const auto first = co_await socket.read(std::chrono::seconds(15));
+    if (!first || !first->is_binary()) {
         co_return;
     }
-    const auto hello = protocol::decodeFileTransferFrame(first->payload());
+    const auto hello = protocol::decodeFileTransferFrame(first->text());
     if (!hello || !hello->has_hello()) {
         co_return;
     }
@@ -183,23 +178,11 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
 
             try {
                 while (!scope.stop_requested()) {
-                    auto msg = co_await [&]() {
-                        if constexpr (requires { socket.read(std::chrono::seconds(90)); }) {
-                            return socket.read(std::chrono::seconds(90));
-                        } else {
-                            return socket.read();
-                        }
-                    }();
-                    if (!msg || !msg->binary()) {
+                    auto msg = co_await socket.read(std::chrono::seconds(90));
+                    if (!msg || !msg->is_binary()) {
                         break;
                     }
-                    std::string payload;
-                    if constexpr (requires { msg->takeBytes(); }) {
-                        payload = msg->takeBytes();
-                    } else {
-                        payload.assign(msg->payload());
-                    }
-                    const auto sent = co_await bridge->toHttp.first.send_wait(std::move(payload), {.stop_token_ = scope.token()});
+                    const auto sent = co_await bridge->toHttp.first.send_wait(msg->takeBytes(), {.stop_token_ = scope.token()});
                     if (!sent.accepted()) {
                         break;
                     }

@@ -1,8 +1,9 @@
 #pragma once
 #include <cstdint>
-#include <model.h>
 #include <optional>
 #include <string>
+
+#include <ruvia/model_schema.h>
 
 #include "common/http.h"
 

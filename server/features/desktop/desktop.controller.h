@@ -1,7 +1,8 @@
 #pragma once
 #include <chrono>
-#include <controller.h>
-#include <task.h>
+
+#include <ruvia/controller.h>
+#include <ruvia/task.h>
 
 #include "middleware/authentication.h"
 
@@ -23,7 +24,7 @@ class DesktopController final {
             .deflate_ = {.enabled_ = false},
         };
     }
-    ruvia::task<void> control(ruvia::context& context);
-    ruvia::task<void> video(ruvia::context& context);
+    ruvia::task<void> control(ruvia::upgraded_context& context, ruvia::websocket& socket);
+    ruvia::task<void> video(ruvia::upgraded_context& context, ruvia::websocket& socket);
 };
 } // namespace ultraterimal::server

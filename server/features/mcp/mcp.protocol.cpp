@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <json_codec.h>
-#include <model.h>
+#include <span>
 
-#include <openssl/evp.h>
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
+#include <ruvia/json_codec.h>
+#include <ruvia/json_value.h>
 
 #include "ultraterimal/protocol/automation.protocol.h"
 
@@ -36,32 +38,12 @@ std::string asciiLower(std::string_view input) {
 }
 } // namespace
 
-std::string jsonEscape(std::string_view text) {
-    return ruvia::to_json(ruvia::string(text));
-}
-
-std::string base64Encode(std::string_view binary) {
-    if (binary.empty()) {
-        return {};
-    }
-    const std::size_t outLen = ((binary.size() + 2) / 3) * 4;
-    std::string out(outLen, '\0');
-    const int written = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
-                                        reinterpret_cast<const unsigned char*>(binary.data()),
-                                        static_cast<int>(binary.size()));
-    if (written < 0) {
-        return {};
-    }
-    out.resize(static_cast<std::size_t>(written));
-    return out;
-}
-
 std::expected<McpRequest, McpParseError> parseMcpRequest(std::string_view body) {
     auto parsed = ruvia::json_object::parse(body);
     if (!parsed.has_value()) {
         return std::unexpected(McpParseError{-32700, "null", "Parse error: invalid JSON object"});
     }
-    const auto obj = std::move(parsed).take_value();
+    const auto& obj = *parsed;
 
     McpRequest req;
     const auto idLookup = obj.get<ruvia::json_value>("id");
@@ -117,29 +99,33 @@ std::string formatJsonRpcError(std::string_view idJson, int code, std::string_vi
     std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
     out.append(idJson.empty() ? "null" : idJson);
     out.append(",\"error\":{\"code\":");
-    out.append(std::to_string(code));
+    ruvia::append_decimal(out, code);
     out.append(",\"message\":");
-    out.append(jsonEscape(message));
+    ruvia::append_json_string(out, message);
     out.append("}}");
     return out;
 }
 
 std::string formatMcpToolTextResult(std::string_view text, bool isError) {
     std::string out = "{\"content\":[{\"type\":\"text\",\"text\":";
-    out.append(jsonEscape(text));
+    ruvia::append_json_string(out, text);
     out.append("}],\"isError\":");
     out.append(isError ? "true" : "false");
     out.push_back('}');
     return out;
 }
 
-std::string formatMcpToolImageAndTextResult(std::string_view base64Png, std::string_view metadataText) {
+std::string formatMcpToolImageAndTextResult(std::string_view png, std::string_view metadataText) {
     std::string out;
-    out.reserve(base64Png.size() + metadataText.size() + 128);
+    const auto encodedSize = ruvia::base64_encoded_size(png.size());
+    out.reserve(encodedSize + metadataText.size() + 128);
     out.append("{\"content\":[{\"type\":\"image\",\"data\":\"");
-    out.append(base64Png);
+    const auto offset = out.size();
+    out.resize_and_overwrite(offset + encodedSize, [offset, png](char* data, std::size_t size) noexcept {
+        return offset + ruvia::base64_encode(std::span(data + offset, size - offset), png).size();
+    });
     out.append("\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":");
-    out.append(jsonEscape(metadataText));
+    ruvia::append_json_string(out, metadataText);
     out.append("}],\"isError\":false}");
     return out;
 }

@@ -5,20 +5,21 @@
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
-#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
 #include <deque>
-#include <event_loop.h>
 #include <exception>
 #include <limits>
 #include <map>
 #include <random>
 #include <stdexcept>
-#include <task_scope.h>
 #include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/worker_signal.h>
+#include <ruvia/worker_timer.h>
 
 #include "config/version.config.h"
 #include "connection.transport.h"
@@ -90,14 +91,14 @@ void runOnOwnerLoop(ruvia::event_loop ownerLoop, Fn&& fn) {
 
 class ControlSendQueue {
   public:
-    explicit ControlSendQueue(const asio::any_io_executor& executor) : writeReady_(executor) {}
+    explicit ControlSendQueue(const ruvia::worker_ref& worker) : writeReady_(worker) {}
 
     void resetConnection() noexcept { outgoingSequence_ = 1; }
     void clear() noexcept {
         outbound_.clear();
         queuedBytes_ = 0;
     }
-    void cancel() noexcept { writeReady_.cancel(); }
+    void cancel() noexcept { writeReady_.notify(); }
     bool empty() const noexcept { return outbound_.empty(); }
 
     void enqueue(wire::Envelope message) {
@@ -111,17 +112,17 @@ class ControlSendQueue {
         if (outbound_.size() >= 64 || queuedBytes_ + bytes.size() > 1024 * 1024) {
             throw std::runtime_error("Control send queue exhausted");
         }
-        queuedBytes_ += bytes.size();
         outbound_.push_back(std::move(bytes));
-        writeReady_.cancel();
+        queuedBytes_ += outbound_.back().size();
+        if (outbound_.size() == 1) {
+            writeReady_.notify();
+        }
     }
 
-    asio::awaitable<std::optional<std::string>> next(const bool& ended) {
+    ruvia::task<std::optional<std::string>> next(const bool& ended) {
         while (!ended) {
             if (outbound_.empty()) {
-                writeReady_.expires_at(std::chrono::steady_clock::time_point::max());
-                std::error_code error;
-                co_await writeReady_.async_wait(asio::redirect_error(asio::use_awaitable, error));
+                co_await writeReady_.wait();
                 continue;
             }
             auto bytes = std::move(outbound_.front());
@@ -133,7 +134,7 @@ class ControlSendQueue {
     }
 
   private:
-    asio::steady_timer writeReady_;
+    ruvia::worker_signal writeReady_;
     std::deque<std::string> outbound_;
     std::size_t queuedBytes_ = 0;
     std::uint64_t outgoingSequence_ = 1;
@@ -142,7 +143,7 @@ class ControlSendQueue {
 
 asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, ConnectionConfig config) {
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes);
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(config.connectTimeout * 2, [transport] { transport->cancel(); });
     try {
         auto startup = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
@@ -191,10 +192,12 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     ruvia::event_loop loop;
     ruvia::event_loop_pool* loopPool = nullptr;
     ruvia::stop_source stopSource;
-    asio::any_io_executor executor;
     ConnectionConfig config;
     ControlSendQueue sendQueue;
-    asio::steady_timer heartbeatTimer, deadline, backoff, sessionsDone, logTimer;
+    ScopedDeadline deadline;
+    ruvia::worker_signal sessionsDone{loop.worker()};
+    std::optional<ruvia::stop_source> connectionStop;
+    asio::steady_timer backoff{ruvia::asio_executor(loop)};
     std::filesystem::path desktopExecutable;
     ConsoleSessionEvents* consoleEvents;
     struct SessionEntry {
@@ -209,7 +212,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     std::map<std::string, std::shared_ptr<TerminalSession>> terminalSessions;
     std::string credential;
     std::unique_ptr<DeviceTransport> transport;
-    std::uint64_t incomingSequence = 0, deadlineGeneration = 0, connectionGeneration = 0;
+    std::uint64_t incomingSequence = 0, connectionGeneration = 0;
     unsigned activeExecCommands = 0, activeDesktopTools = 0, activeDesktopToolRejections = 0, activeFileOps = 0, activeFileTransfers = 0, activeSystemOps = 0, activeSessionTasks = 0;
     ControlStatistics statistics;
     std::mt19937 random{std::random_device{}()};
@@ -221,8 +224,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     unsigned heartbeatSeconds = 0;
 
     State(ruvia::event_loop owner, ConnectionConfig settings, std::filesystem::path executable, ConsoleSessionEvents* events, ruvia::event_loop_pool* pool)
-        : loop(owner), loopPool(pool), executor(owner.executor()), config(std::move(settings)), sendQueue(executor), heartbeatTimer(executor), deadline(executor), backoff(executor),
-          sessionsDone(executor), logTimer(executor), desktopExecutable(std::move(executable)), consoleEvents(events) {
+        : loop(owner), loopPool(pool), config(std::move(settings)), sendQueue(loop.worker()), desktopExecutable(std::move(executable)), consoleEvents(events) {
         if (!desktopExecutable.empty() && !desktopExecutable.is_absolute()) {
             throw std::invalid_argument("Desktop executable must be absolute");
         }
@@ -242,11 +244,11 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     void disconnect() {
         ended = true;
         statistics.connected = false;
-        ++deadlineGeneration;
-        deadline.cancel();
+        deadline.disarm();
         sendQueue.cancel();
-        heartbeatTimer.cancel();
-        logTimer.cancel();
+        if (connectionStop) {
+            connectionStop->request_stop();
+        }
         if (transport) {
             transport->cancel();
         }
@@ -271,14 +273,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         try {
             asio::co_spawn(
-                targetLoop.executor(),
-                factory(),
+                ruvia::asio_executor(targetLoop),
+                std::forward<TaskFactory>(factory),
                 [self, ownerLoop = loop, activeCounter](std::exception_ptr) mutable {
                     runOnOwnerLoop(ownerLoop, [self = std::move(self), activeCounter] {
                         if (self.get()->*activeCounter > 0) {
                             --(self.get()->*activeCounter);
                         }
-                        self->sessionsDone.cancel();
+                        self->sessionsDone.notify();
                     });
                 });
         } catch (...) {
@@ -299,7 +301,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         try {
             asio::co_spawn(
-                loop.executor(),
+                ruvia::asio_executor(loop),
                 [self, activeCounter, generation, work = std::forward<Work>(work), buildResponse = std::forward<BuildResponse>(buildResponse), buildError = std::forward<BuildError>(buildError)]() mutable -> asio::awaitable<void> {
                     struct OpGuard {
                         std::shared_ptr<State> state;
@@ -308,7 +310,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                             if (state.get()->*counter > 0) {
                                 --(state.get()->*counter);
                             }
-                            state->sessionsDone.cancel();
+                            state->sessionsDone.notify();
                         }
                     } guard{self, activeCounter};
                     wire::Envelope response;
@@ -331,28 +333,23 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             if (this->*activeCounter > 0) {
                 --(this->*activeCounter);
             }
-            sessionsDone.cancel();
+            sessionsDone.notify();
             throw;
         }
     }
 
     void armDeadline(std::chrono::seconds duration) {
-        const auto generation = ++deadlineGeneration;
-        deadline.expires_after(duration);
-        deadline.async_wait([weak = weak_from_this(), generation](std::error_code error) {
-            if (const auto self = weak.lock(); self && !error && generation == self->deadlineGeneration) {
+        deadline.arm(duration, [weak = weak_from_this()] {
+            if (const auto self = weak.lock()) {
                 self->connectionFailure(self->statistics.connected ? wire::AgentLog::HEARTBEAT_TIMEOUT : wire::AgentLog::CONNECT_FAILED);
                 self->disconnect();
             }
         });
     }
     void enqueue(wire::Envelope message) { sendQueue.enqueue(std::move(message)); }
-    ruvia::task<void> waitForStop(const ruvia::worker_ref& worker) {
-        (void)co_await ruvia::sleep_for(worker, std::chrono::hours(24), stopSource.token());
-    }
     asio::awaitable<void> writeLoop() {
         try {
-            while (auto bytes = co_await sendQueue.next(ended)) {
+            while (auto bytes = co_await ruvia::as_awaitable(sendQueue.next(ended))) {
                 co_await transport->send(std::move(*bytes));
             }
         } catch (...) {
@@ -361,13 +358,16 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
-    asio::awaitable<void> logLoop() {
+    ruvia::task<void> logLoop() {
         try {
             while (!ended) {
                 // The durable update result is a recovery record, not a local log.
                 if (!startupUpdateChecked || updating) {
                     try {
-                        const auto result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [root = desktopExecutable.parent_path()] { return takeAgentUpdateResult(root); }))).take_value());
+                        const auto result = (co_await ruvia::run_blocking(loop.worker(), [root = desktopExecutable.parent_path()] { return takeAgentUpdateResult(root); })).take_value();
+                        if (ended) {
+                            co_return;
+                        }
                         startupUpdateChecked = true;
                         if (result) {
                             updating = false;
@@ -388,16 +388,16 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                         logPending = true;
                     }
                 }
-                logTimer.expires_after(std::chrono::seconds(1));
-                std::error_code error;
-                co_await logTimer.async_wait(asio::redirect_error(asio::use_awaitable, error));
+                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(1), connectionStop->token()) != ruvia::sleep_status::elapsed) {
+                    co_return;
+                }
             }
         } catch (...) {
             disconnect();
             throw;
         }
     }
-    asio::awaitable<void> heartbeatLoop() {
+    ruvia::task<void> heartbeatLoop() {
         try {
             while (!ended) {
                 if (!heartbeatPending) {
@@ -408,8 +408,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                     heartbeatPending = true;
                     armDeadline(std::chrono::seconds(heartbeatSeconds * 2));
                 }
-                heartbeatTimer.expires_after(std::chrono::seconds(heartbeatSeconds));
-                co_await heartbeatTimer.async_wait(asio::use_awaitable);
+                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(heartbeatSeconds), connectionStop->token()) != ruvia::sleep_status::elapsed) {
+                    co_return;
+                }
             }
         } catch (...) {
             disconnect();
@@ -614,14 +615,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 auto toolLoop = loopPool ? loopPool->next_loop() : loop;
                 try {
                     asio::co_spawn(
-                        toolLoop.executor(),
+                        ruvia::asio_executor(toolLoop),
                         runDesktopAction(toolLoop, desktopExecutable, std::move(req)),
                         [self = shared_from_this(), ownerLoop = loop, generation, requestId](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
                             runOnOwnerLoop(ownerLoop, [self = std::move(self), generation, requestId, failure = std::move(failure), result = std::move(result)]() mutable {
                                 if (self->activeDesktopTools > 0) {
                                     --self->activeDesktopTools;
                                 }
-                                self->sessionsDone.cancel();
+                                self->sessionsDone.notify();
                                 if (!self->ended && self->connectionGeneration == generation) {
                                     try {
                                         if (failure) {
@@ -663,8 +664,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 throw std::runtime_error("Unexpected heartbeat acknowledgment");
             }
             heartbeatPending = false;
-            ++deadlineGeneration;
-            deadline.cancel();
+            deadline.disarm();
             ++statistics.acknowledgments;
             return true;
         }
@@ -736,14 +736,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             ++activeSessionTasks;
             ++statistics.startedSessions;
             try {
-                asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, TerminalSessionResult result) mutable {
+                asio::co_spawn(ruvia::asio_executor(sessionLoop), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, TerminalSessionResult result) mutable {
                     runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                         self->terminalSessions.erase(id);
                         if (self->activeSessionTasks > 0) {
                             --self->activeSessionTasks;
                         }
                         ++self->statistics.completedSessions;
-                        self->sessionsDone.cancel();
+                        self->sessionsDone.notify();
                         if (!self->ended) {
                             try {
                                 if (failure) {
@@ -800,14 +800,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         ++statistics.startedSessions;
         log(wire::AgentLog::DESKTOP_STARTED, message.session_id());
         try {
-            asio::co_spawn(sessionLoop.executor(), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, DesktopSessionResult result) mutable {
+            asio::co_spawn(ruvia::asio_executor(sessionLoop), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, DesktopSessionResult result) mutable {
                 runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
                     self->sessions.erase(id);
                     if (self->activeSessionTasks > 0) {
                         --self->activeSessionTasks;
                     }
                     ++self->statistics.completedSessions;
-                    self->sessionsDone.cancel();
+                    self->sessionsDone.notify();
                     if (self->sessions.empty()) {
                         (void)SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
                     }
@@ -845,7 +845,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         ++statistics.rejectedSessions;
 #endif
     }
-    asio::awaitable<void> joinSessions() {
+    ruvia::task<void> joinSessions() {
         while (
 #ifdef _WIN32
             !sessions.empty() ||
@@ -853,9 +853,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             !terminalSessions.empty() || activeSessionTasks > 0 ||
             (stopping && (activeExecCommands > 0 || activeFileOps > 0 || activeSystemOps > 0 ||
                           activeFileTransfers > 0 || activeDesktopTools > 0 || activeDesktopToolRejections > 0))) {
-            sessionsDone.expires_at(std::chrono::steady_clock::time_point::max());
-            std::error_code error;
-            co_await sessionsDone.async_wait(asio::redirect_error(asio::use_awaitable, error));
+            co_await sessionsDone.wait();
         }
     }
     asio::awaitable<void> connect() {
@@ -872,8 +870,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         if (!welcome || !welcome->has_welcome() || !welcome->session_id().empty() || !welcome->channel_id().empty()) {
             throw std::runtime_error("Gateway did not accept the control handshake");
         }
-        ++deadlineGeneration;
-        deadline.cancel();
+        deadline.disarm();
         if (stopping || ended) {
             throw std::runtime_error("Control connection was cancelled");
         }
@@ -909,7 +906,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             try {
                 co_await self->connect();
                 using namespace asio::experimental::awaitable_operators;
-                co_await (self->writeLoop() && self->readLoop() && self->heartbeatLoop() && self->logLoop());
+                self->connectionStop.emplace();
+                co_await (self->writeLoop() && self->readLoop() && ruvia::as_awaitable(self->heartbeatLoop()) && ruvia::as_awaitable(self->logLoop()));
             } catch (const std::bad_alloc&) {
                 fatal = std::current_exception();
                 self->disconnect();
@@ -920,8 +918,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 self->disconnect();
             }
             self->disconnect();
-            co_await self->joinSessions();
+            co_await ruvia::as_awaitable(self->joinSessions());
             // All child tasks have joined before resetting transport and queued storage.
+            self->connectionStop.reset();
             self->transport.reset();
             self->sendQueue.clear();
             self->credential.clear();
@@ -944,11 +943,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             retry = std::min(retry * 2, std::chrono::milliseconds(30000));
         }
     }
-    asio::awaitable<void> watchStop() {
-        auto worker = loop.worker();
-        while (!stopSource.stop_requested()) {
-            (void)co_await ruvia::as_awaitable(waitForStop(worker));
-        }
+    ruvia::task<void> watchStop() {
+        (void)co_await ruvia::sleep_until(loop.worker(), std::chrono::steady_clock::time_point::max(), stopSource.token());
         stop();
     }
     static asio::awaitable<void> runAndStop(std::shared_ptr<State> self) {
@@ -962,7 +958,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
     }
     static asio::awaitable<void> runOwned(std::shared_ptr<State> self) {
         using namespace asio::experimental::awaitable_operators;
-        co_await (runAndStop(self) && self->watchStop());
+        co_await (runAndStop(self) && ruvia::as_awaitable(self->watchStop()));
     }
 };
 ControlRuntime::ControlRuntime(ruvia::event_loop loop, ConnectionConfig config, std::filesystem::path desktopExecutable, ConsoleSessionEvents* consoleEvents, ruvia::event_loop_pool* loopPool)

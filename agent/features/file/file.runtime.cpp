@@ -1,10 +1,11 @@
 #include "features/file/file.runtime.h"
 
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
 #include <memory>
 #include <string>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
@@ -34,7 +35,7 @@ struct OpenUploadResult {
 
 asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig config, wire::FileTransferStart request, ruvia::stop_token cancelToken) {
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumFileTransferFrameBytes, wire::NativeConnect::FILE_TRANSFER);
-    auto cancelRegistration = cancelToken.register_callback([transport, loop] {
+    auto cancelRegistration = cancelToken.register_callback([transport, loop]() noexcept {
         if (loop.worker().is_current()) {
             transport->cancel();
         } else {
@@ -45,7 +46,7 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
         transport->cancel();
         co_return;
     }
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(std::chrono::hours(2), [transport] {
         transport->cancel();
     });
@@ -133,7 +134,7 @@ asio::awaitable<void> runFileTransfer(ruvia::event_loop loop, ConnectionConfig c
             ready.mutable_meta()->set_filename(sink->filename());
             co_await transport->send(serializeFrame(ready));
 
-            ScopedDeadline idleDeadline(loop.executor());
+            ScopedDeadline idleDeadline;
 
             while (true) {
                 idleDeadline.arm(std::chrono::seconds(60), [transport] {

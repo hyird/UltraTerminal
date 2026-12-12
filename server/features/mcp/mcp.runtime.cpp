@@ -3,14 +3,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <json_codec.h>
 #include <memory>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <ruvia/decimal_text.h>
+#include <ruvia/json_codec.h>
+#include <ruvia/model_json.h>
 
 #include "common/http.h"
 #include "config/server.runtime.h"
@@ -137,19 +139,19 @@ ruvia::task<std::string> formatOpenSessionFailure(ruvia::context& context,
     case FileSessionOpenStatus::kTooManyTransfers:
         co_return formatMcpToolTextResult("Too many concurrent file transfers", true);
     case FileSessionOpenStatus::kDeviceUnavailable:
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, std::string(toolName), false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, std::string(toolName), false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or does not support file transfer", true);
     case FileSessionOpenStatus::kTimeout:
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, std::string(toolName), false, "transfer_timeout");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, std::string(toolName), false, "transfer_timeout");
         co_return formatMcpToolTextResult("Timed out establishing file transfer connection", true);
     case FileSessionOpenStatus::kAborted:
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, std::string(toolName), false, "transfer_aborted");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, std::string(toolName), false, "transfer_aborted");
         co_return formatMcpToolTextResult(std::string(actionLabel) + " aborted before metadata", true);
     case FileSessionOpenStatus::kProtocolError:
         co_return formatMcpToolTextResult("File transfer protocol error", true);
     case FileSessionOpenStatus::kAgentError: {
         const auto err = std::string(protocol::fileErrorCodeName(opened.agentError));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, std::string(toolName), false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, std::string(toolName), false, err);
         co_return formatMcpToolTextResult(std::string(actionLabel) + " failed: " + err, true);
     }
     case FileSessionOpenStatus::kOk:
@@ -161,11 +163,11 @@ ruvia::task<std::string> formatOpenSessionFailure(ruvia::context& context,
 
 ruvia::task<std::string> runToolDevicesList(ruvia::context& context, const AuthenticatedToken& token) {
     if (!token.hasScope(kTokenScopeDevicesRead)) {
-        co_await context.worker_state<ServerRuntime>().tokens.auditToolCall(context.db(), token, {}, "devices_list", false, "scope_denied");
+        co_await context.worker_state<ServerRuntime>().tokens.auditToolCall(ruvia::db(context), token, {}, "devices_list", false, "scope_denied");
         co_return formatMcpToolTextResult("Missing scope devices:read", true);
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto devices = co_await runtime.devices.list(context.db(), token.user.id);
+    const auto devices = co_await runtime.devices.list(ruvia::db(context), token.user.id);
     std::vector<std::string> allowedIds;
     std::vector<DeviceInfo> visibleDevices;
     for (const auto& d : devices) {
@@ -186,11 +188,11 @@ ruvia::task<std::string> runToolDevicesList(ruvia::context& context, const Authe
         const auto st = it != onlineStates.end() ? it->second : DeviceOnlineState{};
         const std::string& platform = st.online && !st.platform.empty() ? st.platform : dev.platform;
         out.append("{\"id\":");
-        out.append(jsonEscape(dev.id));
+        ruvia::append_json_string(out, dev.id);
         out.append(",\"name\":");
-        out.append(jsonEscape(dev.name));
+        ruvia::append_json_string(out, dev.name);
         out.append(",\"platform\":");
-        out.append(jsonEscape(platform));
+        ruvia::append_json_string(out, platform);
         out.append(",\"online\":");
         out.append(st.online ? "true" : "false");
         out.append(",\"write_control\":");
@@ -206,7 +208,7 @@ ruvia::task<std::string> runToolDevicesList(ruvia::context& context, const Authe
         out.append("}}");
     }
     out.append("]}");
-    co_await runtime.tokens.auditToolCall(context.db(), token, {}, "devices_list", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, {}, "devices_list", true);
     co_return formatMcpToolTextResult(out, false);
 }
 
@@ -215,7 +217,7 @@ ruvia::task<std::string> runToolExecCommand(ruvia::context& context, const Authe
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for exec_command", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
 
     wire::ExecCommandRequest req;
@@ -241,27 +243,27 @@ ruvia::task<std::string> runToolExecCommand(ruvia::context& context, const Authe
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeTerminalExec, true))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "exec_command", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeTerminalExec, true))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "exec_command", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing terminal:exec scope", true);
     }
 
     const auto result = co_await requestDeviceExecCommand(context.worker(), runtime, deviceId, std::move(req));
     if (!result) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "exec_command", false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "exec_command", false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or Agent version does not support exec_command", true);
     }
 
     const bool ok = result->success() && result->error() == wire::EXEC_ERROR_NONE;
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "exec_command", ok, std::string(protocol::execErrorCodeName(result->error())));
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "exec_command", ok, std::string(protocol::execErrorCodeName(result->error())));
 
     std::string out = "{";
-    out.append("\"exit_code\":").append(std::to_string(result->exit_code()));
+    ruvia::append_decimal(out.append("\"exit_code\":"), result->exit_code());
     out.append(",\"timed_out\":").append(result->timed_out() ? "true" : "false");
     out.append(",\"truncated\":").append(result->truncated() ? "true" : "false");
-    out.append(",\"error\":").append(jsonEscape(protocol::execErrorCodeName(result->error())));
-    out.append(",\"stdout\":").append(jsonEscape(result->stdout_data()));
-    out.append(",\"stderr\":").append(jsonEscape(result->stderr_data()));
+    ruvia::append_json_string(out.append(",\"error\":"), protocol::execErrorCodeName(result->error()));
+    ruvia::append_json_string(out.append(",\"stdout\":"), result->stdout_data());
+    ruvia::append_json_string(out.append(",\"stderr\":"), result->stderr_data());
     out.push_back('}');
     co_return formatMcpToolTextResult(out, !ok && !result->timed_out());
 }
@@ -271,7 +273,7 @@ ruvia::task<std::string> runToolFileList(ruvia::context& context, const Authenti
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for file_list", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
     const auto path = optionalTextValue(args.get<"path">());
     if (!protocol::validFilePathText(path, true)) {
@@ -279,8 +281,8 @@ ruvia::task<std::string> runToolFileList(ruvia::context& context, const Authenti
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeFilesRead, false))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_list", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeFilesRead, false))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_list", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing files:read scope", true);
     }
 
@@ -288,20 +290,20 @@ ruvia::task<std::string> runToolFileList(ruvia::context& context, const Authenti
     req.set_path(path);
     const auto result = co_await requestDeviceFileList(context.worker(), runtime, deviceId, std::move(req));
     if (!result) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_list", false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_list", false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or does not support file listing", true);
     }
     if (!result->success()) {
         const auto err = std::string(protocol::fileErrorCodeName(result->error()));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_list", false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_list", false, err);
         co_return formatMcpToolTextResult("File list failed: " + err, true);
     }
 
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_list", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_list", true);
     std::string out = "{\"normalized_path\":";
-    out.append(jsonEscape(result->normalized_path()));
+    ruvia::append_json_string(out, result->normalized_path());
     out.append(",\"parent_path\":");
-    out.append(jsonEscape(result->parent_path()));
+    ruvia::append_json_string(out, result->parent_path());
     out.append(",\"truncated\":");
     out.append(result->truncated() ? "true" : "false");
     out.append(",\"entries\":[");
@@ -310,10 +312,11 @@ ruvia::task<std::string> runToolFileList(ruvia::context& context, const Authenti
             out.push_back(',');
         }
         const auto& e = result->entries(i);
-        out.append("{\"name\":").append(jsonEscape(e.name()));
+        ruvia::append_json_string(out.append("{\"name\":"), e.name());
         out.append(",\"directory\":").append(e.directory() ? "true" : "false");
-        out.append(",\"size\":").append(std::to_string(e.size()));
-        out.append(",\"modified_unix_seconds\":").append(std::to_string(e.modified_unix_seconds())).push_back('}');
+        ruvia::append_decimal(out.append(",\"size\":"), e.size());
+        ruvia::append_decimal(out.append(",\"modified_unix_seconds\":"), e.modified_unix_seconds());
+        out.push_back('}');
     }
     out.append("]}");
     co_return formatMcpToolTextResult(out, false);
@@ -324,7 +327,7 @@ ruvia::task<std::string> runToolFileStat(ruvia::context& context, const Authenti
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for file_stat", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
     const auto path = textValue(args.get<"path">());
     if (!protocol::validFilePathText(path, false)) {
@@ -332,8 +335,8 @@ ruvia::task<std::string> runToolFileStat(ruvia::context& context, const Authenti
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeFilesRead, false))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_stat", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeFilesRead, false))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_stat", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing files:read scope", true);
     }
 
@@ -341,21 +344,22 @@ ruvia::task<std::string> runToolFileStat(ruvia::context& context, const Authenti
     req.set_path(path);
     const auto result = co_await requestDeviceFileStat(context.worker(), runtime, deviceId, std::move(req));
     if (!result) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_stat", false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_stat", false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or does not support file stat", true);
     }
     if (!result->success()) {
         const auto err = std::string(protocol::fileErrorCodeName(result->error()));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_stat", false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_stat", false, err);
         co_return formatMcpToolTextResult("File stat failed: " + err, true);
     }
 
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_stat", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_stat", true);
     std::string out = "{\"exists\":";
     out.append(result->exists() ? "true" : "false");
     out.append(",\"directory\":").append(result->directory() ? "true" : "false");
-    out.append(",\"size\":").append(std::to_string(result->size()));
-    out.append(",\"name\":").append(jsonEscape(result->name())).push_back('}');
+    ruvia::append_decimal(out.append(",\"size\":"), result->size());
+    ruvia::append_json_string(out.append(",\"name\":"), result->name());
+    out.push_back('}');
     co_return formatMcpToolTextResult(out, false);
 }
 
@@ -364,7 +368,7 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for file_read", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
     const auto path = textValue(args.get<"path">());
     if (!protocol::validFilePathText(path, false)) {
@@ -380,8 +384,8 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
     const std::uint64_t limitLines = args.get<"limit_lines">() ? static_cast<std::uint64_t>(*args.get<"limit_lines">()) : 0;
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeFilesRead, false))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_read", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeFilesRead, false))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_read", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing files:read scope", true);
     }
 
@@ -390,7 +394,7 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
         co_return co_await formatOpenSessionFailure(context, runtime, token, deviceId, "file_read", "File read", opened);
     }
     if (opened.meta.archive_zip()) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_read", false, "is_directory");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_read", false, "is_directory");
         co_return formatMcpToolTextResult("Target path is a directory; use file_list instead", true);
     }
 
@@ -402,7 +406,7 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
     while (true) {
         auto nextRaw = co_await bridge->toHttp.second.receive({.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()});
         if (!nextRaw.has_value()) {
-            co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_read", false, "transfer_aborted");
+            co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_read", false, "transfer_aborted");
             co_return formatMcpToolTextResult("File read interrupted", true);
         }
         const auto frame = protocol::decodeFileTransferFrame(nextRaw.value());
@@ -425,7 +429,7 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
         } else if (frame->has_finish()) {
             if (!frame->finish().success()) {
                 const auto err = std::string(protocol::fileErrorCodeName(frame->finish().error()));
-                co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_read", false, err);
+                co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_read", false, err);
                 co_return formatMcpToolTextResult("File read failed: " + err, true);
             }
             break;
@@ -435,14 +439,15 @@ ruvia::task<std::string> runToolFileRead(ruvia::context& context, const Authenti
     }
 
     const auto sliced = sliceTextLines(content, offsetLine, limitLines, sizeTruncated);
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_read", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_read", true);
     std::string out = "{\"path\":";
-    out.append(jsonEscape(path));
-    out.append(",\"total_lines\":").append(std::to_string(sliced.totalLines));
-    out.append(",\"start_line\":").append(std::to_string(sliced.startLine));
-    out.append(",\"end_line\":").append(std::to_string(sliced.endLine));
+    ruvia::append_json_string(out, path);
+    ruvia::append_decimal(out.append(",\"total_lines\":"), sliced.totalLines);
+    ruvia::append_decimal(out.append(",\"start_line\":"), sliced.startLine);
+    ruvia::append_decimal(out.append(",\"end_line\":"), sliced.endLine);
     out.append(",\"truncated\":").append(sliced.truncated ? "true" : "false");
-    out.append(",\"content\":").append(jsonEscape(sliced.content)).push_back('}');
+    ruvia::append_json_string(out.append(",\"content\":"), sliced.content);
+    out.push_back('}');
     co_return formatMcpToolTextResult(out, false);
 }
 
@@ -451,7 +456,7 @@ ruvia::task<std::string> runToolFileWrite(ruvia::context& context, const Authent
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for file_write", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
     const auto path = textValue(args.get<"path">());
     const auto content = textValue(args.get<"content">());
@@ -461,8 +466,8 @@ ruvia::task<std::string> runToolFileWrite(ruvia::context& context, const Authent
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeFilesWrite, true))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_write", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeFilesWrite, true))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_write", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing files:write scope", true);
     }
 
@@ -482,7 +487,7 @@ ruvia::task<std::string> runToolFileWrite(ruvia::context& context, const Authent
         chunk.mutable_chunk()->set_data(content.data() + offset, take);
         const auto sent = co_await bridge->toAgent->first.send_wait(chunk.SerializeAsString(), {.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()});
         if (!sent.accepted()) {
-            co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_write", false, "transfer_aborted");
+            co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_write", false, "transfer_aborted");
             co_return formatMcpToolTextResult("File write interrupted", true);
         }
         offset += take;
@@ -505,15 +510,16 @@ ruvia::task<std::string> runToolFileWrite(ruvia::context& context, const Authent
     }
     if (!finalFrame->finish().success()) {
         const auto err = std::string(protocol::fileErrorCodeName(finalFrame->finish().error()));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_write", false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_write", false, err);
         co_return formatMcpToolTextResult("File write failed: " + err, true);
     }
 
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "file_write", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "file_write", true);
     std::string out = "{\"path\":";
-    out.append(jsonEscape(path));
-    out.append(",\"filename\":").append(jsonEscape(filename));
-    out.append(",\"bytes_transferred\":").append(std::to_string(finalFrame->finish().bytes_transferred())).push_back('}');
+    ruvia::append_json_string(out, path);
+    ruvia::append_json_string(out.append(",\"filename\":"), filename);
+    ruvia::append_decimal(out.append(",\"bytes_transferred\":"), finalFrame->finish().bytes_transferred());
+    out.push_back('}');
     co_return formatMcpToolTextResult(out, false);
 }
 
@@ -522,7 +528,7 @@ ruvia::task<std::string> runToolDesktopScreenshot(ruvia::context& context, const
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for desktop_screenshot", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
 
     wire::DesktopSnapshotStart start;
@@ -550,8 +556,8 @@ ruvia::task<std::string> runToolDesktopScreenshot(ruvia::context& context, const
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeDesktopRead, false))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_screenshot", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeDesktopRead, false))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_screenshot", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing desktop:read scope", true);
     }
 
@@ -570,35 +576,35 @@ ruvia::task<std::string> runToolDesktopScreenshot(ruvia::context& context, const
 
     start.set_snapshot_id(waiter->snapshotId);
     if (!(co_await dispatchDeviceDesktopSnapshot(context.worker(), runtime, deviceId, std::move(start)))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_screenshot", false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_screenshot", false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or does not support desktop_automation (Windows Agent >= 1.0.65 required)", true);
     }
 
     auto arrived = co_await waiter->receiver->wait({.timeout_ = std::chrono::seconds(18), .stop_token_ = context.stop_token()});
     if (!arrived.has_value()) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_screenshot", false, "timeout");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_screenshot", false, "timeout");
         co_return formatMcpToolTextResult("Timed out waiting for desktop screenshot", true);
     }
     auto res = std::move(arrived).take_value();
     if (!res.success()) {
         const auto err = std::string(protocol::desktopToolErrorCodeName(res.error()));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_screenshot", false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_screenshot", false, err);
         co_return formatMcpToolTextResult("Desktop screenshot failed: " + err, true);
     }
 
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_screenshot", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_screenshot", true);
     std::string meta = "{";
-    meta.append("\"width\":").append(std::to_string(res.width()));
-    meta.append(",\"height\":").append(std::to_string(res.height()));
-    meta.append(",\"display_width\":").append(std::to_string(res.display_width()));
-    meta.append(",\"display_height\":").append(std::to_string(res.display_height()));
-    meta.append(",\"cursor_x\":").append(std::to_string(res.cursor_x()));
-    meta.append(",\"cursor_y\":").append(std::to_string(res.cursor_y()));
+    ruvia::append_decimal(meta.append("\"width\":"), res.width());
+    ruvia::append_decimal(meta.append(",\"height\":"), res.height());
+    ruvia::append_decimal(meta.append(",\"display_width\":"), res.display_width());
+    ruvia::append_decimal(meta.append(",\"display_height\":"), res.display_height());
+    ruvia::append_decimal(meta.append(",\"cursor_x\":"), res.cursor_x());
+    ruvia::append_decimal(meta.append(",\"cursor_y\":"), res.cursor_y());
     meta.append(",\"cursor_visible\":").append(res.cursor_visible() ? "true" : "false");
     meta.append(",\"coordinate_space\":\"normalized_0_to_1000_default\"}");
 
     auto encoded = co_await context.run_blocking([png = std::move(*res.mutable_png_data()), meta = std::move(meta)]() {
-        return formatMcpToolImageAndTextResult(base64Encode(png), meta);
+        return formatMcpToolImageAndTextResult(png, meta);
     });
     if (!encoded.completed()) {
         co_return formatMcpToolTextResult("Server busy encoding desktop screenshot", true);
@@ -611,7 +617,7 @@ ruvia::task<std::string> runToolDesktopAction(ruvia::context& context, const Aut
     if (!parsed.has_value()) {
         co_return formatMcpToolTextResult("Invalid arguments for desktop_action", true);
     }
-    const auto args = std::move(parsed).take_value();
+    const auto& args = *parsed;
     const auto deviceId = textValue(args.get<"device_id">());
     const auto actionKind = parseDesktopActionKind(args.get<"action">().view());
     if (!actionKind) {
@@ -686,26 +692,27 @@ ruvia::task<std::string> runToolDesktopAction(ruvia::context& context, const Aut
     }
 
     auto& runtime = context.worker_state<ServerRuntime>();
-    if (!(co_await runtime.tokens.authorizeDevice(context.db(), token, deviceId, kTokenScopeDesktopInput, true))) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_action", false, "forbidden");
+    if (!(co_await runtime.tokens.authorizeDevice(ruvia::db(context), token, deviceId, kTokenScopeDesktopInput, true))) {
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_action", false, "forbidden");
         co_return formatMcpToolTextResult("Access denied for device or missing desktop:input scope", true);
     }
 
     const auto res = co_await requestDeviceDesktopAction(context.worker(), runtime, deviceId, std::move(req));
     if (!res) {
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_action", false, "device_unavailable");
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_action", false, "device_unavailable");
         co_return formatMcpToolTextResult("Device is offline or does not support desktop_automation", true);
     }
     if (!res->success()) {
         const auto err = std::string(protocol::desktopToolErrorCodeName(res->error()));
-        co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_action", false, err);
+        co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_action", false, err);
         co_return formatMcpToolTextResult("Desktop action failed: " + err, true);
     }
 
-    co_await runtime.tokens.auditToolCall(context.db(), token, deviceId, "desktop_action", true);
+    co_await runtime.tokens.auditToolCall(ruvia::db(context), token, deviceId, "desktop_action", true);
     std::string out = "{\"ok\":true,\"display_width\":";
-    out.append(std::to_string(res->display_width()));
-    out.append(",\"display_height\":").append(std::to_string(res->display_height())).push_back('}');
+    ruvia::append_decimal(out, res->display_width());
+    ruvia::append_decimal(out.append(",\"display_height\":"), res->display_height());
+    out.push_back('}');
     co_return formatMcpToolTextResult(out, false);
 }
 } // namespace ultraterimal::server

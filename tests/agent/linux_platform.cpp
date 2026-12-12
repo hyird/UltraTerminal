@@ -15,6 +15,8 @@
 #include <unistd.h>
 #include <unordered_set>
 
+#include <ruvia/asio_bridge.h>
+
 #include "platform/platform.transport.h"
 
 namespace {
@@ -159,8 +161,7 @@ int main() {
 
         // 4. Interactive PTY terminal spawn/write/read/resize/exit.
         {
-            ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 4});
-            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &pool});
+            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
             auto loop = loopPool.next_loop();
             loopPool.start();
             auto term = agent::PlatformTerminal::spawn(loop);
@@ -169,7 +170,7 @@ int main() {
             std::promise<void> done;
             auto doneFuture = done.get_future();
             asio::co_spawn(
-                loop.executor(),
+                ruvia::asio_executor(loop),
                 [&]() -> asio::awaitable<void> {
                     co_await term->write("echo LINUX_PTY_INTERACTIVE_OK; exit 0\n");
                     for (;;) {
@@ -184,9 +185,7 @@ int main() {
             require(doneFuture.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "PTY session timed out");
             require(term->waitExit() == 0, "PTY exit code was non-zero");
             term->close();
-            loopPool.request_stop();
             loopPool.join();
-            pool.join();
             require(ptyOut.find("LINUX_PTY_INTERACTIVE_OK") != std::string::npos, "PTY interactive marker missing");
         }
 
@@ -203,8 +202,7 @@ int main() {
                 ~MaskGuard() { (void)::pthread_sigmask(SIG_SETMASK, &oldMask, nullptr); }
             } guard{previous};
 
-            ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 4});
-            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &pool});
+            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
             auto loop = loopPool.next_loop();
             loopPool.start();
             auto term = agent::PlatformTerminal::spawn(loop);
@@ -212,10 +210,10 @@ int main() {
             std::promise<void> done;
             auto doneFuture = done.get_future();
             asio::co_spawn(
-                loop.executor(),
+                ruvia::asio_executor(loop),
                 [&]() -> asio::awaitable<void> {
                     co_await term->write("sleep 10 && printf 'AFTER_%s\\n' SLEEP\n");
-                    asio::steady_timer timer(loop.executor());
+                    asio::steady_timer timer(ruvia::asio_executor(loop));
                     timer.expires_after(std::chrono::milliseconds(200));
                     co_await timer.async_wait(asio::use_awaitable);
                     co_await term->write("\x03");
@@ -234,9 +232,7 @@ int main() {
             require(doneFuture.wait_for(std::chrono::seconds(8)) == std::future_status::ready, "PTY Ctrl+C test timed out");
             require(term->waitExit() == 0, "PTY Ctrl+C exit code was non-zero");
             term->close();
-            loopPool.request_stop();
             loopPool.join();
-            pool.join();
             require(ptyOut.find("CTRL_C_WORKED") != std::string::npos, "Ctrl+C did not interrupt foreground command");
             require(ptyOut.find("AFTER_SLEEP") == std::string::npos, "sleep command was not interrupted by Ctrl+C");
         }

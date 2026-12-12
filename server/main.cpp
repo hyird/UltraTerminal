@@ -1,18 +1,20 @@
 #include <algorithm>
-#include <app.h>
 #include <chrono>
-#include <controller.h>
-#include <db_executor.h>
-#include <event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <security_middleware.h>
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/model_json.h>
+#include <ruvia/security_middleware.h>
 
 #include "common/http.h"
 #include "common/log.h"
@@ -21,6 +23,7 @@
 #include "config/server.runtime.h"
 #include "config/storage.h"
 #include "features/native/native.runtime.h"
+#include "middleware/csrf.h"
 
 namespace {
 RUVIA_MODEL(BootstrapRequest,
@@ -56,7 +59,7 @@ int main(int argc, char** argv) {
             if (!parsed.has_value()) {
                 throw std::invalid_argument("Invalid bootstrap input");
             }
-            const auto request = std::move(parsed).take_value();
+            const auto& request = *parsed;
             ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1}});
             pool.start();
             const auto loop = pool.loop(0);
@@ -65,7 +68,7 @@ int main(int argc, char** argv) {
                 co_await client->connect();
                 std::exception_ptr failure;
                 try {
-                    co_await IdentityService().bootstrap(client->db(), username, password);
+                    co_await IdentityService().bootstrap(client->executor(), username, password);
                 } catch (...) {
                     failure = std::current_exception();
                 }
@@ -123,13 +126,14 @@ int main(int argc, char** argv) {
         app.listen({.address_ = config.address, .http_ = config.port})
             .workers({.worker_count_ = workers, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .server({.idle_timeout_ = std::chrono::seconds(45), .request_header_timeout_ = std::chrono::seconds(10), .request_body_timeout_ = std::chrono::minutes(30), .write_timeout_ = std::chrono::seconds(60), .max_connections_per_worker_ = 256, .max_buffered_body_bytes_ = 262144, .max_websocket_message_bytes_ = ultraterimal::protocol::kMaximumMessageBytes})
-            .db({.config_ = toRuviaDbConfig(config.database, 4)})
+            .install(ruvia::use_db(toRuviaDbConfig(config.database, 4)))
             .http_client(std::move(telegramClient))
             .blocking_pool({.thread_count_ = blockingThreads, .queue_capacity_ = std::max<std::size_t>(32u, blockingThreads * 16u)})
             .rate_limit({.rule_ = {.max_requests_ = 300, .window_ = std::chrono::minutes(1)}})
             .use<ruvia::security_headers_middleware>(securityHeaders)
+            .use_worker_state<ruvia::csrf_middleware>([csrf = makeBrowserCsrf(config.origin)] { return csrf; })
             .use_worker_state<ServerRuntime>([config, shared] { return ServerRuntime(config, shared); })
-            .on_error([](ruvia::context& context, ruvia::http_error_info error) -> ruvia::task<ruvia::http_response> {
+            .on_error([](ruvia::context& context, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
                 log::warn("http_request_failed status={} code={}", error.status().value(), error.code());
                 co_return context.error({.status_ = error.status(), .code_ = "request_failed", .message_ = "Request failed"});
             })

@@ -59,10 +59,12 @@ bool StatusSubscription::hasVisibleDevice(std::string_view deviceId) const {
     return visibleDevices_.contains(deviceId);
 }
 void StatusSubscription::close() {
-    const bool wasClosed = std::exchange(closed_, true);
-    queue_.first.close();
+    if (std::exchange(closed_, true)) {
+        return;
+    }
+    queue_.second.close();
     pending_.clear();
-    if (!wasClosed && onClose_) {
+    if (onClose_) {
         auto release = std::move(onClose_);
         release();
     }

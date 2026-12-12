@@ -1,12 +1,16 @@
 #include <asio/co_spawn.hpp>
-#include <blocking_pool.h>
-#include <event_loop.h>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool_options.h>
+#include <ruvia/event_loop.h>
 
 #include "features/desktop/tool.runtime.h"
 
@@ -31,18 +35,10 @@ void requireLogicError(const std::exception_ptr& failure, const char* message) {
 int main() {
     using namespace ultraterimal;
     try {
-        ruvia::blocking_pool blockingPool{{.thread_count_ = 2, .queue_capacity_ = 16}};
-        ruvia::event_loop_pool loopPool{{.loop_count_ = 2, .queue_capacity_ = 64, .blocking_pool_ = &blockingPool}};
-        auto controlLoop = loopPool.loop_for("control");
-        ruvia::event_loop otherLoop;
-        for (int i = 0; i < 8; ++i) {
-            auto candidate = loopPool.next_loop();
-            if (&candidate.io_context() != &controlLoop.io_context()) {
-                otherLoop = candidate;
-                break;
-            }
-        }
-        require(otherLoop.valid(), "Failed to locate a secondary event loop");
+        // Launch creates independent native I/O objects on the blocking pool.
+        ruvia::event_loop_pool loopPool{{.loop_count_ = 2, .queue_capacity_ = 64, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 2, .queue_capacity_ = 16}}};
+        const auto controlLoop = loopPool.loop(0);
+        const auto otherLoop = loopPool.loop(1);
 
         loopPool.start();
         const auto nonexistentExe = std::filesystem::temp_directory_path() / L"ultraterimal-nonexistent-desktop-tool.exe";
@@ -58,7 +54,7 @@ int main() {
             std::promise<std::exception_ptr> done;
             auto future = done.get_future();
             asio::co_spawn(
-                controlLoop.executor(),
+                ruvia::asio_executor(controlLoop),
                 agent::runDesktopAction(otherLoop, nonexistentExe, req),
                 [&done](std::exception_ptr failure, wire::DesktopActionResult) {
                     done.set_value(std::move(failure));
@@ -75,7 +71,7 @@ int main() {
             std::promise<std::exception_ptr> done;
             auto future = done.get_future();
             asio::co_spawn(
-                controlLoop.executor(),
+                ruvia::asio_executor(controlLoop),
                 agent::runDesktopSnapshot(otherLoop, agent::ConnectionConfig{}, nonexistentExe, snapReq),
                 [&done](std::exception_ptr failure) {
                     done.set_value(std::move(failure));
@@ -99,7 +95,7 @@ int main() {
             wire::DesktopActionResult actionResult;
 
             asio::co_spawn(
-                toolLoop.executor(),
+                ruvia::asio_executor(toolLoop),
                 agent::runDesktopAction(toolLoop, nonexistentExe, req),
                 [controlLoop, &done, &deliveredOnOwner, &unexpectedFailure, &actionResult](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
                     auto deliver = [controlLoop, &done, &deliveredOnOwner, &unexpectedFailure, &actionResult, failure = std::move(failure), result = std::move(result)]() mutable {
@@ -110,8 +106,8 @@ int main() {
                     };
                     if (controlLoop.worker().is_current()) {
                         deliver();
-                    } else {
-                        (void)controlLoop.defer_cleanup(std::move(deliver));
+                    } else if (!controlLoop.worker().defer_completion(std::move(deliver))) {
+                        done.set_exception(std::make_exception_ptr(std::runtime_error("Control loop retired before completion")));
                     }
                 });
 
@@ -122,9 +118,7 @@ int main() {
             require(!actionResult.success() && actionResult.error() == wire::DESKTOP_TOOL_ERROR_UNAVAILABLE, "Unexpected desktop action error for missing executable");
         }
 
-        loopPool.request_stop();
         loopPool.join();
-        blockingPool.join();
         std::cout << "Desktop tool worker affinity and round-robin dispatch passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -27,7 +27,7 @@ add_library(ultraterimal-server-core STATIC
 target_include_directories(ultraterimal-server-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 ultraterimal_configure_server_target(ultraterimal-server-core)
 target_compile_options(ultraterimal-server-core PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/bigobj>")
-target_link_libraries(ultraterimal-server-core PUBLIC ruvia::web ultraterimal::protocol PRIVATE OpenSSL::Crypto)
+target_link_libraries(ultraterimal-server-core PUBLIC ruvia::db ultraterimal::protocol PRIVATE OpenSSL::Crypto)
 
 add_library(ultraterimal-control-runtime STATIC features/control/control.runtime.cpp)
 target_include_directories(ultraterimal-control-runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

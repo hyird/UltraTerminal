@@ -1,11 +1,12 @@
 #pragma once
-#include <context.h>
-#include <http_client.h>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <task.h>
+
+#include <ruvia/context.h>
+#include <ruvia/http_client.h>
+#include <ruvia/model_json.h>
+#include <ruvia/task.h>
 
 namespace ultraterimal::server {
 RUVIA_MODEL(TelegramApiResponse,
@@ -23,20 +24,20 @@ inline ruvia::task<std::optional<std::string>> telegramCall(ruvia::context& cont
     const auto target = "/bot" + token + "/" + method;
     try {
         auto response = co_await context.http_client("telegram").post(target).json(body).send();
-        if (response.status() != ruvia::http_status::ok) {
+        if (!response || response->status() != ruvia::http_status::ok) {
             co_return std::nullopt;
         }
-        auto parsedResult = co_await response.template json<TelegramApiResponse>(65536);
-        if (!parsedResult.has_value()) {
+        const auto parsedResult = co_await response->template json<TelegramApiResponse>(65536);
+        if (!parsedResult) {
             co_return std::nullopt;
         }
-        const TelegramApiResponse parsed = std::move(parsedResult).take_value();
+        const TelegramApiResponse& parsed = parsedResult->value();
         const auto& resultField = parsed.get<"result">();
         if (!parsed.get<"ok">() || !resultField.has_value()) {
             co_return std::nullopt;
         }
         co_return std::string(resultField->view());
-    } catch (const std::exception&) {
+    } catch (const ruvia::http_client_error&) {
         // Upstream errors can contain a URL with the token; never expose them.
         co_return std::nullopt;
     }

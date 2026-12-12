@@ -3,13 +3,16 @@
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/windows/object_handle.hpp>
-#include <blocking_pool.h>
 #include <chrono>
-#include <event_loop.h>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/event_loop.h>
 
 #include "platform/windows/desktop_launch.transport.h"
 #include "platform/windows/pipe.transport.h"
@@ -40,24 +43,24 @@ asio::awaitable<void> exercise(ruvia::event_loop loop, std::filesystem::path exe
     agent::DesktopIdentity user(session);
     require(user.session() == session && user.pipeSid() == agent::currentLogonSid(), "Incorrect desktop user");
     for (const auto sid : {L"S-1-5-18", L"S-1-5-20", L"S-1-1-0", L"S-1-5-5-1-2)(A;;GA;;;WD)"}) {
-        reject([&] { agent::NamedPipeTransport invalid(loop.executor(), sid); });
+        reject([&] { agent::NamedPipeTransport invalid(ruvia::asio_executor(loop), sid); });
     }
-    agent::NamedPipeTransport pipe(loop.executor(), user.pipeSid());
-    reject([&] { agent::DesktopProcess invalid(loop.executor(), user, L"agent.exe", pipe.name()); });
-    reject([&] { agent::DesktopProcess invalid(loop.executor(), user, executable, pipe.name() + L" --service"); });
-    reject([&] { agent::DesktopProcess invalid(loop.executor(), user, executable.parent_path() / L"nonexistent-launch-test.exe", pipe.name()); });
-    auto child = std::make_unique<agent::DesktopProcess>(loop.executor(), user, executable, pipe.name());
+    agent::NamedPipeTransport pipe(ruvia::asio_executor(loop), user.pipeSid());
+    reject([&] { agent::DesktopProcess invalid(ruvia::asio_executor(loop), user, L"agent.exe", pipe.name()); });
+    reject([&] { agent::DesktopProcess invalid(ruvia::asio_executor(loop), user, executable, pipe.name() + L" --service"); });
+    reject([&] { agent::DesktopProcess invalid(ruvia::asio_executor(loop), user, executable.parent_path() / L"nonexistent-launch-test.exe", pipe.name()); });
+    auto child = std::make_unique<agent::DesktopProcess>(ruvia::asio_executor(loop), user, executable, pipe.name());
     require(child->id() && child->id() != GetCurrentProcessId(), "Invalid child identity");
     child->terminate();
     require(co_await child->wait() == 1, "Explicit termination failed");
     child.reset();
-    child = std::make_unique<agent::DesktopProcess>(loop.executor(), user, executable, pipe.name());
-    auto observed = std::make_shared<asio::windows::object_handle>(loop.executor());
+    child = std::make_unique<agent::DesktopProcess>(ruvia::asio_executor(loop), user, executable, pipe.name());
+    auto observed = std::make_shared<asio::windows::object_handle>(ruvia::asio_executor(loop));
     HANDLE handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child->id());
     require(handle != nullptr, "Cannot observe contained process");
     observed->assign(handle);
     child.reset(); // Job close must terminate the child even without a wait owner.
-    asio::steady_timer deadline(loop.executor(), std::chrono::seconds(3));
+    asio::steady_timer deadline(ruvia::asio_executor(loop), std::chrono::seconds(3));
     deadline.async_wait([observed](std::error_code error) { if (!error) { observed->cancel(); } });
     co_await observed->async_wait(asio::use_awaitable);
     deadline.cancel();
@@ -71,10 +74,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     try {
         asio::io_context io;
-        ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
-        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
+        ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = nullptr});
         std::exception_ptr failure;
-        asio::co_spawn(attachment.loop().executor(), exercise(attachment.loop(), argv[1]), [&](std::exception_ptr error) {
+        asio::co_spawn(ruvia::asio_executor(attachment.loop()), exercise(attachment.loop(), argv[1]), [&](std::exception_ptr error) {
             failure = error;
             attachment.request_stop();
         });

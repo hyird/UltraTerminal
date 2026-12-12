@@ -5,8 +5,6 @@
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
-#include <asio_bridge.h>
-#include <channel.h>
 #include <chrono>
 #include <deque>
 #include <exception>
@@ -14,8 +12,12 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
-#include <task.h>
 #include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/channel.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
 
 #include "audio.runtime.h"
 #include "features/connection/deadline.runtime.h"
@@ -34,19 +36,19 @@
 
 namespace ultraterimal::agent {
 namespace {
-ruvia::task<ruvia::wait_result<bool>> awaitSignal(ruvia::channel_receiver<bool>& receiver) {
-    co_return co_await receiver.receive();
+ruvia::task<bool> awaitSignal(auto operation) {
+    co_return (co_await std::move(operation)).has_value();
 }
 
 class DesktopWorker {
   public:
     DesktopWorker(ruvia::event_loop loop, ruvia::blocking_pool& pool, NamedPipeTransport& pipe, std::uint32_t windowsSession, const wire::Envelope& start)
         : pipe_(pipe),
-          probeTimer_(loop.executor()),
+          probeTimer_(ruvia::asio_executor(loop)),
           video_(loop, pool, start.desktop_start().display_index(), start.desktop_start().desktop_optimization_contract(), start.desktop_start().continuous_frames(), start.desktop_start().desktop_audio()),
           audio_(loop),
           pipeWriteFree_(ruvia::make_channel<bool>(loop.worker(), {.capacity_ = 1})),
-          audioReady_(ruvia::make_channel<bool>(loop.worker(), {.capacity_ = 1})),
+          audioReady_(ruvia::make_one_shot<void>(loop.worker())),
           incoming_({start.session_id(), windowsSession, start.desktop_start().write_control(), protocol::DesktopPipeSource::kService}),
           outgoing_({start.session_id(), windowsSession, start.desktop_start().write_control(), protocol::DesktopPipeSource::kDesktop}),
           session_(start.session_id()), writeControl_(start.desktop_start().write_control()),
@@ -70,7 +72,7 @@ class DesktopWorker {
         video_.stop();
         audio_.stop();
         pipeWriteFree_.first.close();
-        audioReady_.first.close();
+        audioReady_.second.close();
         pipe_.cancel();
         if (input_) {
             try {
@@ -83,7 +85,7 @@ class DesktopWorker {
     }
     asio::awaitable<void> send(wire::Envelope message, std::optional<wire::DesktopFlowSample> flow = std::nullopt) {
         while (pipeWriting_) {
-            if (stopped_ || !(co_await ruvia::as_awaitable(awaitSignal(pipeWriteFree_.second))).has_value()) {
+            if (stopped_ || !(co_await ruvia::as_awaitable(awaitSignal(pipeWriteFree_.second.receive())))) {
                 co_return;
             }
         }
@@ -249,7 +251,7 @@ class DesktopWorker {
                     if (serverDesktopAudio_ && initialAudioEnabled_) {
                         audio_.setEnabled(true);
                     }
-                    (void)audioReady_.first.send(true);
+                    (void)audioReady_.first.complete();
                 }
                 if (update->configuration) {
                     // Preserve the capability declaration, including the first
@@ -429,7 +431,7 @@ class DesktopWorker {
     asio::awaitable<void> audioWrite() {
         const char* stage = "control_ipc_write";
         try {
-            if (!(co_await ruvia::as_awaitable(awaitSignal(audioReady_.second))).has_value() || stopped_) {
+            if (!(co_await ruvia::as_awaitable(awaitSignal(audioReady_.second.wait()))) || stopped_) {
                 co_return;
             }
             while (!stopped_) {
@@ -479,17 +481,20 @@ class DesktopWorker {
     }
     asio::awaitable<std::uint32_t> run() {
         using namespace asio::experimental::awaitable_operators;
+        std::exception_ptr runFailure;
         try {
             co_await (write() && audioWrite() && read() && watch());
         } catch (...) {
-            if (failure_ || !requestedClose_) {
-                // Parallel coroutine cancellation can mask the original error
-                // with operation_aborted or multiple_exceptions. Preserve and
-                // report the first fault, never a teardown side effect.
-                reportFailure();
-                const auto stage = desktopFailureStage(failureStage_);
-                co_return protocol::desktopFailureExitCode(stage, desktopFailureCode(failure_ ? failure_ : std::current_exception(), stage));
-            }
+            runFailure = std::current_exception();
+        }
+        co_await video_.shutdown();
+        if (runFailure && (failure_ || !requestedClose_)) {
+            // Parallel coroutine cancellation can mask the original error
+            // with operation_aborted or multiple_exceptions. Preserve and
+            // report the first fault, never a teardown side effect.
+            reportFailure();
+            const auto stage = desktopFailureStage(failureStage_);
+            co_return protocol::desktopFailureExitCode(stage, desktopFailureCode(failure_ ? failure_ : runFailure, stage));
         }
         if (releaseFailure_) {
             try {
@@ -544,7 +549,7 @@ class DesktopWorker {
     DesktopVideoRuntime video_;
     DesktopAudioRuntime audio_;
     std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> pipeWriteFree_;
-    std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> audioReady_;
+    std::pair<ruvia::one_shot_completion<void>, ruvia::one_shot_receiver<void>> audioReady_;
     protocol::DesktopPipeValidator incoming_, outgoing_;
     std::string session_;
     std::unique_ptr<DesktopInput> input_;
@@ -574,7 +579,7 @@ class DesktopWorker {
 };
 } // namespace
 asio::awaitable<std::uint32_t> runDesktopWorker(ruvia::event_loop loop, ruvia::blocking_pool& pool, NamedPipeTransport& pipe, std::uint32_t windowsSession) {
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(10), [&pipe] { pipe.cancel(); });
     bool running = false;
     try {

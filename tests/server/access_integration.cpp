@@ -1,11 +1,15 @@
 // Manual integration check against a disposable, migrated MariaDB database.
 // Deliberately not registered with CTest/CI. Connection settings arrive on stdin.
+#include <algorithm>
 #include <chrono>
-#include <db_executor.h>
-#include <event_loop.h>
+#include <exception>
 #include <iostream>
-#include <memory>
 #include <stdexcept>
+#include <utility>
+
+#include <ruvia/byte_view.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/event_loop.h>
 
 #include "common/database.h"
 #include "config/storage.h"
@@ -26,17 +30,27 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     phase = "MariaDB transactions, binary values and gateway lease";
     {
         const std::string text = "Unicode 中文 ' ? ; \\", binary("a\0b\xff", 4);
-        const auto values = co_await db.query("SELECT ? AS text_value,? AS binary_value,? AS null_value,? AS number_value", text, ruvia::as_bytes(std::string_view(binary)), nullptr, std::int64_t{-123});
-        const auto rawBytes = values[0]["binary_value"].bytes();
-        const std::string decodedBinary(reinterpret_cast<const char*>(rawBytes->data()), rawBytes->size());
-        check(dbField<std::string>(values[0]["text_value"]) == text && decodedBinary == binary && values[0]["null_value"].is_null() && dbField<int>(values[0]["number_value"]) == -123, "Prepared values preserve bytes and types");
-        {
-            auto tx = co_await db.begin_transaction(kReadCommitted);
-            co_await tx.execute("INSERT INTO operation_locks(name) VALUES('rollback_test')");
+        const auto values = co_await db.query("SELECT ? AS text_value,? AS binary_value,? AS null_value,? AS number_value", text, ruvia::as_bytes(binary), nullptr, std::int64_t{-123});
+        const auto row = values.front();
+        const auto rawBytes = row.at("binary_value").raw_bytes();
+        check(dbField<std::string_view>(row.at("text_value")) == text && rawBytes && ruvia::as_chars(*rawBytes) == binary && row.at("null_value").is_null() && dbField<int>(row.at("number_value")) == -123, "Prepared values preserve bytes and types");
+        co_await db.in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            (void)co_await tx.execute("INSERT INTO operation_locks(name) VALUES('rollback_test')");
             co_await tx.rollback();
+        },
+                                   kReadCommitted);
+        struct AbortTransaction {};
+        try {
+            co_await db.in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
+                (void)co_await tx.execute("INSERT INTO operation_locks(name) VALUES('exception_test')");
+                throw AbortTransaction{};
+            },
+                                       kReadCommitted);
+            throw std::runtime_error("Transaction swallowed callback exception");
+        } catch (const AbortTransaction&) {
         }
-        const auto rolledBack = co_await db.query("SELECT name FROM operation_locks WHERE name='rollback_test'");
-        check(rolledBack.empty(), "Transaction rollback");
+        const auto rolledBack = co_await db.query("SELECT name FROM operation_locks WHERE name IN ('rollback_test','exception_test')");
+        check(rolledBack.empty(), "Explicit and exceptional transaction rollback");
         const auto leaseOwner = randomToken();
         const auto otherOwner = randomToken();
         check(co_await acquireGatewayLease(db, leaseOwner), "Acquire gateway lease");
@@ -78,7 +92,13 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check(!(co_await devices.registerDevice(db, enrollment, "replay")), "Enrollment single use");
     check((co_await devices.heartbeat(db, agent)) && (co_await devices.capabilities(db, agent, std::string("a\0b", 3))), "Agent heartbeat and binary capabilities");
     check(co_await devices.rename(db, owner.user.id, device.id, "中文设备"), "Owner rename");
-    check((co_await devices.list(db, owner.user.id)).front().lastSeen.value().ends_with("Z"), "Device timestamps use UTC");
+    {
+        const auto listed = co_await devices.list(db, owner.user.id);
+        const auto registered = std::ranges::find(listed, device.id, &DeviceInfo::id);
+        const auto transferred = std::ranges::find(listed, transferredDevice.id, &DeviceInfo::id);
+        check(registered != listed.end() && registered->lastSeen && registered->lastSeen->ends_with('Z'), "Device heartbeat timestamp uses UTC");
+        check(transferred != listed.end() && !transferred->lastSeen, "Never-connected device has no last-seen timestamp");
+    }
     const auto restartKey = randomToken();
     const auto restart = (co_await devices.createRestart(db, owner.user.id, device.id, restartKey, 123)).value();
     check((co_await devices.createRestart(db, owner.user.id, device.id, restartKey, 123))->id == restart.id, "Restart idempotency");
@@ -219,25 +239,25 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     reconnectRequest.verificationCode.clear();
     reconnectRequest.reconnectSessionId = otpSession.id;
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "User close cannot skip verification");
-    co_await db.execute("UPDATE remote_sessions SET end_reason='session_failed',ended_at=UTC_TIMESTAMP(6)-INTERVAL 301 SECOND WHERE id=?", otpSession.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET end_reason='session_failed',ended_at=UTC_TIMESTAMP(6)-INTERVAL 301 SECOND WHERE id=?", otpSession.id);
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Reconnect after five minutes requires verification");
-    co_await db.execute("UPDATE remote_sessions SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 299 SECOND WHERE id=?", otpSession.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 299 SECOND WHERE id=?", otpSession.id);
     const auto otherOtpLogin = (co_await identities.login(db, "otpuser", password, totpCode(otpSetup.secret, now / 30 + 1))).value();
     reconnectRequest.loginHash = otherOtpLogin.user.loginHash;
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Reconnect is bound to original login");
     reconnectRequest.loginHash = otpUser.user.loginHash;
-    co_await db.execute("UPDATE remote_sessions SET grant_revision=grant_revision-1 WHERE id=?", otpSession.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET grant_revision=grant_revision-1 WHERE id=?", otpSession.id);
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Changed grant cannot skip verification");
-    co_await db.execute("UPDATE remote_sessions SET grant_revision=grant_revision+1,ended_at=UTC_TIMESTAMP(6) WHERE id=?", otpSession.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET grant_revision=grant_revision+1,ended_at=UTC_TIMESTAMP(6) WHERE id=?", otpSession.id);
     const auto resumedOtp = (co_await sessions.create(db, reconnectRequest)).value();
     const auto resumedRows = co_await db.query("SELECT reconnect_until IS NOT NULL FROM remote_sessions WHERE id=?", resumedOtp.id);
     check(dbField<bool>(resumedRows[0][0]), "Pending retry inherits fixed reconnect deadline");
     (void)co_await sessions.close(db, otpUser.user.id, resumedOtp.id, SessionEnd::kFailure);
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Reconnect source is single use");
     reconnectRequest.reconnectSessionId = resumedOtp.id;
-    co_await db.execute("UPDATE remote_sessions SET reconnect_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?", resumedOtp.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET reconnect_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?", resumedOtp.id);
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Failed retry cannot extend original deadline");
-    co_await db.execute("UPDATE remote_sessions SET reconnect_until=UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE,end_reason='preempted' WHERE id=?", resumedOtp.id);
+    (void)co_await db.execute("UPDATE remote_sessions SET reconnect_until=UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE,end_reason='preempted' WHERE id=?", resumedOtp.id);
     check((co_await sessions.create(db, reconnectRequest)).error() == SessionFailure::kVerificationRequired, "Preempted session cannot skip verification");
     DeviceGrant ownPolicy{{}, "owner", true, true, false, false, "telegram"};
     check(co_await devices.setGrant(db, owner.user.id, device.id, ownPolicy, false), "Owner can configure own policy without granular permission flags");
@@ -287,6 +307,20 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check(co_await identities.updateAccount(db, owner.user, operatorLogin.user.id, "user", false, {}), "Demote administrator");
     check(!(co_await devices.setGrant(db, operatorLogin.user.id, device.id, allocation, false)) && !(co_await devices.grants(db, operatorLogin.user.id, device.id)), "Database role revocation is authoritative");
 }
+ruvia::task<void> runWithClient(ruvia::event_loop loop, const DatabaseConfig& database, const char*& phase) {
+    ruvia::db_client client(loop, toRuviaDbConfig(database, 2));
+    std::exception_ptr failure;
+    try {
+        co_await client.connect();
+        co_await runIntegration(client.executor(), phase);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await client.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
 } // namespace
 int main() {
     const char* phase = "initialization";
@@ -300,20 +334,7 @@ int main() {
         ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1}});
         pool.start();
         const auto loop = pool.loop(0);
-        auto client = std::make_shared<ruvia::db_client>(loop, toRuviaDbConfig(database, 2));
-        auto submitted = loop.submit([](std::shared_ptr<ruvia::db_client> client, const char*& phaseRef) -> ruvia::task<void> {
-            co_await client->connect();
-            std::exception_ptr failure;
-            try {
-                co_await runIntegration(client->db(), phaseRef);
-            } catch (...) {
-                failure = std::current_exception();
-            }
-            co_await client->shutdown();
-            if (failure) {
-                std::rethrow_exception(failure);
-            }
-        }(client, phase));
+        auto submitted = loop.submit(runWithClient(loop, database, phase));
         check(submitted.accepted(), "Cannot submit integration task");
         try {
             std::move(submitted).take_value().take_value();

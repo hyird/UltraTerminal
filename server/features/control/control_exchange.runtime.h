@@ -3,11 +3,13 @@
 #include <chrono>
 #include <exception>
 #include <string_view>
-#include <task.h>
+
+#include <ruvia/task.h>
 
 #include "common/log.h"
 #include "common/task_scope.h"
 #include "config/server.runtime.h"
+#include "features/native/native.transport.h"
 #include "modules/identity/identity.service.h"
 #include "ultraterimal/protocol/message.protocol.h"
 #include "ultraterimal/protocol/platform.protocol.h"
@@ -81,19 +83,19 @@ ruvia::task<void> watchControl(Context& context, Connection& socket, ruvia::task
 template <typename Context, typename Connection>
 ruvia::task<void> exchangeControl(Context& context, Connection& socket, const DeviceIdentity& device, ControlConnection& connection, std::chrono::steady_clock::time_point& deadline, std::string_view& closeReason) {
     auto message = co_await socket.read();
-    if (!message || !message->binary() || message->payload().size() > protocol::kMaximumControlBytes) {
+    if (!message || !message->is_binary() || message->text().size() > protocol::kMaximumControlBytes) {
         co_return;
     }
-    const auto hello = protocol::decodeMessage(message->payload());
+    const auto hello = protocol::decodeMessage(message->text());
     if (!hello || !hello->has_hello() || hello->hello().device_id() != device.id || !hello->session_id().empty() || !hello->channel_id().empty()) {
         co_return;
     }
     auto& runtime = context.template worker_state<ServerRuntime>();
     const auto platform = std::string(protocol::normalizePlatform(hello->hello().capabilities().platform()));
-    if (!(co_await runtime.devices.capabilities(context.db(), device, hello->hello().capabilities().SerializeAsString(), hello->hello().agent_version(), platform))) {
+    if (!(co_await runtime.devices.capabilities(ruvia::db(context), device, hello->hello().capabilities().SerializeAsString(), hello->hello().agent_version(), platform))) {
         co_return;
     }
-    co_await runtime.sessions.disconnectDevice(context.db(), device);
+    co_await runtime.sessions.disconnectDevice(ruvia::db(context), device);
     std::uint64_t received = hello->sequence();
     wire::Envelope welcome;
     welcome.set_protocol_version(protocol::kVersion);
@@ -115,11 +117,11 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
     auto logWindow = std::chrono::steady_clock::now();
     unsigned logBatches = 0;
     while ((message = co_await socket.read())) {
-        if (!message->binary() || message->payload().size() > protocol::kMaximumControlBytes) {
+        if (!message->is_binary() || message->text().size() > protocol::kMaximumControlBytes) {
             closeReason = "invalid_control_message";
             break;
         }
-        const auto incoming = protocol::decodeMessage(message->payload());
+        const auto incoming = protocol::decodeMessage(message->text());
         if (!incoming || incoming->sequence() <= received || !incoming->channel_id().empty()) {
             closeReason = "invalid_control_message";
             break;
@@ -193,13 +195,13 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             if (!connection.windowsRestartReply(result)) {
                 break;
             }
-            (void)co_await runtime.devices.applyRestartResult(context.db(), device, result);
+            (void)co_await runtime.devices.applyRestartResult(ruvia::db(context), device, result);
             continue;
         }
         if (incoming->has_session_error() || incoming->has_session_close()) {
             const bool failed = incoming->has_session_error();
             const auto code = failed ? agentErrorName(incoming->session_error().code()) : std::string_view("agent_closed");
-            if (!(co_await runtime.sessions.closeForDevice(context.db(), device, incoming->session_id(), failed ? SessionEnd::kFailure : SessionEnd::kAgentClosed))) {
+            if (!(co_await runtime.sessions.closeForDevice(ruvia::db(context), device, incoming->session_id(), failed ? SessionEnd::kFailure : SessionEnd::kAgentClosed))) {
                 closeReason = "invalid_session_event";
                 break;
             }
@@ -210,7 +212,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             closeReason = "invalid_control_message";
             break;
         }
-        if (!(co_await runtime.devices.heartbeat(context.db(), device))) {
+        if (!(co_await runtime.devices.heartbeat(ruvia::db(context), device))) {
             closeReason = "heartbeat_rejected";
             break;
         }
@@ -225,8 +227,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
 }
 } // namespace
 template <typename Context, typename Connection>
-ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
-    const auto device = context.template request_state<DeviceIdentity>();
+ruvia::task<void> runControlConnection(Context& context, Connection& socket, const DeviceIdentity& device) {
     auto& runtime = context.template worker_state<ServerRuntime>();
     auto& connections = runtime.controlConnections;
     const auto connection = std::make_shared<ControlConnection>(context.worker());
@@ -257,7 +258,7 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
             connection->close();
             socket.abort();
         });
-    log::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, context.transport_close_cause(),
+    log::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, nativeCloseCauseName(socket.closeCause.load()),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
     // Complete DB cleanup while retaining the closed controlConnections slot so a
     // fast reconnect cannot open new sessions before disconnectDevice() runs.
@@ -266,12 +267,12 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket) {
         unknown.set_operation_id(operationId);
         unknown.set_status(wire::WindowsRestartResult::UNKNOWN);
         try {
-            (void)co_await runtime.devices.applyRestartResult(context.db(), device, unknown);
+            (void)co_await runtime.devices.applyRestartResult(ruvia::db(context), device, unknown);
         } catch (const std::exception&) { /* Pending operations expire conservatively if storage is unavailable. */
         }
     }
     try {
-        co_await runtime.sessions.disconnectDevice(context.db(), device);
+        co_await runtime.sessions.disconnectDevice(ruvia::db(context), device);
     } catch (const std::exception&) { /* Recovery on the next HELLO or gateway restart closes stale database sessions. */
     }
     lease.detach();

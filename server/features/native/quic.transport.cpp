@@ -16,6 +16,7 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <ruvia/asio_bridge.h>
 
 #include "ultraterimal/protocol/stream.protocol.h"
 
@@ -37,7 +38,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     bool stopped = false;
 
     State(ruvia::event_loop owner, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept)
-        : loop(owner), socket(owner.executor()), timer(owner.executor()), accepted(std::move(accept)) {
+        : loop(owner), socket(ruvia::asio_executor(owner)), timer(ruvia::asio_executor(owner)), accepted(std::move(accept)) {
         context.reset(SSL_CTX_new(OSSL_QUIC_server_method()));
         if (!context || SSL_CTX_use_certificate_chain_file(context.get(), config.nativeCertificateFile.string().c_str()) != 1 || SSL_CTX_use_PrivateKey_file(context.get(), config.nativeKeyFile.string().c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(context.get()) != 1) {
             throw std::runtime_error("Native QUIC server identity unavailable");
@@ -135,7 +136,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     class Stream final : public NativeStream {
       public:
         Stream(std::shared_ptr<State> owner, std::unique_ptr<SSL, decltype(&SSL_free)> connection)
-            : owner_(std::move(owner)), connection_(std::move(connection)), readWake_(owner_->loop.executor()), writeWake_(owner_->loop.executor()) {
+            : owner_(std::move(owner)), connection_(std::move(connection)), readWake_(ruvia::asio_executor(owner_->loop)), writeWake_(ruvia::asio_executor(owner_->loop)) {
             // Only the listener pump advances network state and then wakes all
             // pending operations. An implicit tick inside one stream's I/O can
             // consume events belonging to another sleeping operation.

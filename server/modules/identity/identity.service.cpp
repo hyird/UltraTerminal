@@ -1,13 +1,13 @@
 #include "identity.service.h"
 
 #include <array>
-#include <binary_text_encoding.h>
-#include <controller.h>
-#include <crypto.h>
 #include <span>
 #include <stdexcept>
 
 #include <openssl/evp.h>
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/context.h>
+#include <ruvia/crypto.h>
 
 #include "common/database.h"
 #include "identity.entity.h"
@@ -45,7 +45,7 @@ bool validUsername(std::string_view username) {
     return username.size() >= 3 && username.size() <= 64 && username.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string_view::npos;
 }
 bool derivedPasswordMatches(const ruvia::db_row& row, const std::optional<DerivedPassword>& derived) {
-    return derived && derived->salt == dbField<std::string>(row["password_salt"]) && derived->iterations == dbField<int>(row["password_iterations"]) && constantEqual(dbField<std::string>(row["password_hash"]), derived->hash);
+    return derived && derived->salt == dbField<std::string>(row.at("password_salt")) && derived->iterations == dbField<int>(row.at("password_iterations")) && constantEqual(dbField<std::string>(row.at("password_hash")), derived->hash);
 }
 ruvia::task<std::optional<DerivedPassword>> precomputeUserPassword(ruvia::db_executor db, ruvia::context* context, std::string userId, std::string password) {
     if (password.empty() || password.size() > 1024) {
@@ -61,18 +61,18 @@ ruvia::task<std::optional<DerivedPassword>> precomputeUserPassword(ruvia::db_exe
     co_return DerivedPassword{salt, iterations, std::move(hash)};
 }
 ruvia::task<void> failedAttempt(ruvia::db_transaction& tx, std::string id) {
-    co_await tx.execute("UPDATE users SET login_blocked_until=CASE WHEN failed_logins>=4 THEN UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE ELSE login_blocked_until END,failed_logins=CASE WHEN failed_logins>=4 THEN 0 ELSE failed_logins+1 END WHERE id=?", id);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.verify',false)", id);
+    (void)co_await tx.execute("UPDATE users SET login_blocked_until=CASE WHEN failed_logins>=4 THEN UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE ELSE login_blocked_until END,failed_logins=CASE WHEN failed_logins>=4 THEN 0 ELSE failed_logins+1 END WHERE id=?", id);
+    (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.verify',false)", id);
 }
 ruvia::task<bool> factorMatches(ruvia::db_transaction& tx, const ruvia::db_row& row, std::string key, std::string code) {
-    const auto encrypted = dbField<std::string>(row["totp_secret"]);
+    const auto encrypted = dbField<std::string>(row.at("totp_secret"));
     if (encrypted.empty()) {
         co_return code.empty();
     }
-    const auto id = dbField<std::string>(row["id"]);
-    const auto step = verifyTotp(openSecret(key, "totp:" + id, encrypted), code, dbField<std::int64_t>(row["unix_time"]), dbField<std::int64_t>(row["totp_last_step"]));
+    const auto id = dbField<std::string>(row.at("id"));
+    const auto step = verifyTotp(openSecret(key, "totp:" + id, encrypted), code, dbField<std::int64_t>(row.at("unix_time")), dbField<std::int64_t>(row.at("totp_last_step")));
     if (step) {
-        co_await tx.execute("UPDATE users SET totp_last_step=? WHERE id=?", *step, id);
+        (void)co_await tx.execute("UPDATE users SET totp_last_step=? WHERE id=?", *step, id);
         co_return true;
     }
     if (code.size() != 32 || code.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
@@ -92,23 +92,23 @@ ruvia::task<bool> operationProofMatches(ruvia::db_transaction& tx, const ruvia::
         }
         IdentityTelegramVerificationEntity consumed;
         consumed.set<"state">("consumed");
-        co_await tx.repository<IdentityTelegramVerificationEntity>().update(IdentityTelegramVerificationEntity::column<"id">() == telegramProof, consumed);
+        (void)co_await tx.repository<IdentityTelegramVerificationEntity>().update(IdentityTelegramVerificationEntity::column<"id">() == telegramProof, consumed);
         co_return true;
     }
     // Exactly one proof: an empty or ambiguous request must never authenticate.
     if (!password.empty()) {
         co_return code.empty() && derivedPasswordMatches(row, derivedPassword);
     }
-    const auto encrypted = dbField<std::string>(row["totp_secret"]);
+    const auto encrypted = dbField<std::string>(row.at("totp_secret"));
     if (encrypted.empty() || code.size() != 6 || code.find_first_not_of("0123456789") != std::string_view::npos) {
         co_return false;
     }
-    const auto id = dbField<std::string>(row["id"]);
-    const auto step = verifyTotp(openSecret(key, "totp:" + id, encrypted), code, dbField<std::int64_t>(row["unix_time"]), dbField<std::int64_t>(row["totp_last_step"]));
+    const auto id = dbField<std::string>(row.at("id"));
+    const auto step = verifyTotp(openSecret(key, "totp:" + id, encrypted), code, dbField<std::int64_t>(row.at("unix_time")), dbField<std::int64_t>(row.at("totp_last_step")));
     if (!step) {
         co_return false;
     }
-    co_await tx.execute("UPDATE users SET totp_last_step=? WHERE id=?", *step, id);
+    (void)co_await tx.execute("UPDATE users SET totp_last_step=? WHERE id=?", *step, id);
     co_return true;
 }
 ruvia::task<ruvia::db_rows> actorRows(ruvia::db_transaction& tx, UserIdentity user) {
@@ -117,11 +117,11 @@ ruvia::task<ruvia::db_rows> actorRows(ruvia::db_transaction& tx, UserIdentity us
 ruvia::task<bool> adminAllowed(ruvia::db_transaction& tx, UserIdentity actor) {
     (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='accounts' FOR UPDATE");
     const auto rows = co_await actorRows(tx, std::move(actor));
-    co_return !rows.empty() && dbField<std::string>(rows[0]["role"]) == "admin";
+    co_return !rows.empty() && dbField<std::string>(rows[0].at("role")) == "admin";
 }
 ruvia::task<void> invalidateLogins(ruvia::db_transaction& tx, std::string id, std::string keep) {
-    co_await tx.repository<LoginSessionEntity>().delete_by(LoginSessionEntity::column<"user_id">() == id && LoginSessionEntity::column<"token_hash">() != keep);
-    co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE user_id=? AND state IN ('pending','approved')", id);
+    (void)co_await tx.repository<LoginSessionEntity>().delete_by(LoginSessionEntity::column<"user_id">() == id && LoginSessionEntity::column<"token_hash">() != keep);
+    (void)co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE user_id=? AND state IN ('pending','approved')", id);
 }
 } // namespace
 std::string randomToken() {
@@ -140,15 +140,15 @@ ruvia::task<void> IdentityService::bootstrap(ruvia::db_executor db, std::string 
         throw std::invalid_argument("Invalid bootstrap identity");
     }
     const auto salt = randomToken(), digest = passwordHash(password, salt, 600000), id = "u-" + randomToken();
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='bootstrap' FOR UPDATE");
-    if (co_await tx.repository<UserEntity>().exists({})) {
-        co_await tx.rollback();
-        throw std::runtime_error("Bootstrap already completed");
-    }
-    co_await tx.execute("INSERT INTO users(id,username,password_salt,password_hash,password_iterations,role) VALUES(?,?,?,?,600000,'admin')", id, username, salt, digest);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.bootstrap',true)", id);
-    co_await tx.commit();
+    co_await db.in_transaction([&id, &username, &salt, &digest](ruvia::db_transaction& tx) -> ruvia::task<void> {
+        (void)co_await tx.query("SELECT name FROM operation_locks WHERE name='bootstrap' FOR UPDATE");
+        if (co_await tx.repository<UserEntity>().exists({})) {
+            throw std::runtime_error("Bootstrap already completed");
+        }
+        (void)co_await tx.execute("INSERT INTO users(id,username,password_salt,password_hash,password_iterations,role) VALUES(?,?,?,?,600000,'admin')", id, username, salt, digest);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.bootstrap',true)", id);
+    },
+                               kReadCommitted);
 }
 ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvia::db_executor db, std::string username, std::string password, std::string code, ruvia::context* context) const {
     if (!validUsername(username) || password.empty() || password.size() > 1024 || code.size() > 32) {
@@ -160,47 +160,46 @@ ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvi
     const auto preview = co_await db.query("SELECT password_salt,password_iterations,disabled,coalesce(login_blocked_until>UTC_TIMESTAMP(6),false) AS blocked FROM users WHERE username=?", username);
     if (preview.empty()) {
         (void)co_await derivePasswordHash(context, password, std::string(64, '0'), 600000);
-        co_await db.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
+        (void)co_await db.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
         co_return std::unexpected(LoginError::kInvalidCredentials);
     }
-    if (!dbField<bool>(preview[0]["disabled"]) && !dbField<bool>(preview[0]["blocked"])) {
-        const auto salt = dbField<std::string>(preview[0]["password_salt"]);
-        const auto iterations = dbField<int>(preview[0]["password_iterations"]);
+    if (!dbField<bool>(preview[0].at("disabled")) && !dbField<bool>(preview[0].at("blocked"))) {
+        const auto salt = dbField<std::string>(preview[0].at("password_salt"));
+        const auto iterations = dbField<int>(preview[0].at("password_iterations"));
         auto hash = co_await derivePasswordHash(context, password, salt, iterations);
         derived = DerivedPassword{salt, iterations, std::move(hash)};
     } else {
         (void)co_await derivePasswordHash(context, password, std::string(64, '0'), 600000);
     }
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto rows = co_await tx.query("SELECT *,FLOOR(UNIX_TIMESTAMP()) AS unix_time,coalesce(login_blocked_until>UTC_TIMESTAMP(6),false) AS blocked FROM users WHERE username=? FOR UPDATE", username);
-    if (rows.empty()) {
-        co_await tx.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
-        co_await tx.commit();
-        co_return std::unexpected(LoginError::kInvalidCredentials);
-    }
-    const auto id = dbField<std::string>(rows[0]["id"]);
-    if (dbField<bool>(rows[0]["disabled"]) || dbField<bool>(rows[0]["blocked"])) {
-        co_await tx.rollback();
-        co_return std::unexpected(LoginError::kInvalidCredentials);
-    }
-    const bool passwordValid = derivedPasswordMatches(rows[0], derived);
-    if (passwordValid && code.empty() && !dbField<std::string>(rows[0]["totp_secret"]).empty()) {
-        co_await tx.rollback();
-        co_return std::unexpected(LoginError::kFactorRequired);
-    }
-    if (!passwordValid || !(co_await factorMatches(tx, rows[0], key_, code))) {
-        co_await failedAttempt(tx, id);
-        co_await tx.commit();
-        co_return std::unexpected(LoginError::kInvalidCredentials);
-    }
-    LoginSession result{{id, dbField<std::string>(rows[0]["username"]), dbField<std::string>(rows[0]["role"]), {}}, randomToken()};
-    result.user.loginHash = tokenHash(result.token);
-    co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", id);
-    co_await tx.execute("DELETE FROM login_sessions WHERE (user_id=? AND expires_at<=UTC_TIMESTAMP(6)) OR token_hash IN (SELECT token_hash FROM (SELECT token_hash FROM login_sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 18446744073709551615 OFFSET 9) AS older)", id, id);
-    co_await tx.execute("INSERT INTO login_sessions(token_hash,user_id,expires_at) VALUES(?,?,UTC_TIMESTAMP(6)+INTERVAL 8 HOUR)", result.user.loginHash, id);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.login',true)", id);
-    co_await tx.commit();
-    co_return result;
+    co_return co_await db.in_transaction([this, &username, &derived, &code](ruvia::db_transaction& tx) -> ruvia::task<std::expected<LoginSession, LoginError>> {
+        const auto rows = co_await tx.query("SELECT *,FLOOR(UNIX_TIMESTAMP()) AS unix_time,coalesce(login_blocked_until>UTC_TIMESTAMP(6),false) AS blocked FROM users WHERE username=? FOR UPDATE", username);
+        if (rows.empty()) {
+            (void)co_await tx.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
+            co_return std::unexpected(LoginError::kInvalidCredentials);
+        }
+        const auto id = dbField<std::string>(rows[0].at("id"));
+        if (dbField<bool>(rows[0].at("disabled")) || dbField<bool>(rows[0].at("blocked"))) {
+            co_await tx.rollback();
+            co_return std::unexpected(LoginError::kInvalidCredentials);
+        }
+        const bool passwordValid = derivedPasswordMatches(rows[0], derived);
+        if (passwordValid && code.empty() && !dbField<std::string>(rows[0].at("totp_secret")).empty()) {
+            co_await tx.rollback();
+            co_return std::unexpected(LoginError::kFactorRequired);
+        }
+        if (!passwordValid || !(co_await factorMatches(tx, rows[0], key_, code))) {
+            co_await failedAttempt(tx, id);
+            co_return std::unexpected(LoginError::kInvalidCredentials);
+        }
+        LoginSession result{{id, dbField<std::string>(rows[0].at("username")), dbField<std::string>(rows[0].at("role")), {}}, randomToken()};
+        result.user.loginHash = tokenHash(result.token);
+        (void)co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", id);
+        (void)co_await tx.execute("DELETE FROM login_sessions WHERE (user_id=? AND expires_at<=UTC_TIMESTAMP(6)) OR token_hash IN (SELECT token_hash FROM (SELECT token_hash FROM login_sessions WHERE user_id=? ORDER BY created_at DESC LIMIT 18446744073709551615 OFFSET 9) AS older)", id, id);
+        (void)co_await tx.execute("INSERT INTO login_sessions(token_hash,user_id,expires_at) VALUES(?,?,UTC_TIMESTAMP(6)+INTERVAL 8 HOUR)", result.user.loginHash, id);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.login',true)", id);
+        co_return result;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::optional<UserIdentity>> IdentityService::authenticate(ruvia::db_executor db, std::string token) const {
     if (!validToken(token)) {
@@ -218,10 +217,11 @@ ruvia::task<void> IdentityService::logout(ruvia::db_executor db, std::string tok
         co_return;
     }
     const auto hash = tokenHash(token);
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    co_await tx.repository<LoginSessionEntity>().delete_by(LoginSessionEntity::column<"token_hash">() == hash);
-    co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE login_token_hash=? AND state IN ('pending','approved')", hash);
-    co_await tx.commit();
+    co_await db.in_transaction([&hash](ruvia::db_transaction& tx) -> ruvia::task<void> {
+        (void)co_await tx.repository<LoginSessionEntity>().delete_by(LoginSessionEntity::column<"token_hash">() == hash);
+        (void)co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE login_token_hash=? AND state IN ('pending','approved')", hash);
+    },
+                               kReadCommitted);
 }
 ruvia::task<SecurityInfo> IdentityService::security(ruvia::db_executor db, std::string userId) const {
     const auto rows = co_await db.query("SELECT totp_secret<>'',(SELECT count(*) FROM recovery_codes WHERE user_id=u.id) FROM users u WHERE id=? AND NOT disabled", userId);
@@ -231,58 +231,60 @@ ruvia::task<SecurityInfo> IdentityService::security(ruvia::db_executor db, std::
     co_return SecurityInfo{dbField<bool>(rows[0][0]), dbField<int>(rows[0][1])};
 }
 ruvia::task<std::optional<TelegramVerification>> IdentityService::requestTelegramVerification(ruvia::db_executor db, UserIdentity user, std::string generation) const {
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto actor = co_await actorRows(tx, user);
-    if (actor.empty() || dbField<bool>(actor[0]["blocked"])) {
-        co_await tx.rollback();
-        co_return std::nullopt;
-    }
-    const auto binding = co_await tx.query("SELECT a.telegram_id FROM telegram_accounts a JOIN telegram_settings b ON b.generation=? WHERE a.user_id=?", generation, user.id);
-    if (binding.empty()) {
-        co_await tx.rollback();
-        co_return std::nullopt;
-    }
-    const auto recent = co_await tx.query("SELECT id FROM identity_telegram_verifications WHERE user_id=? AND created_at>UTC_TIMESTAMP(6)-INTERVAL 60 SECOND", user.id);
-    if (!recent.empty()) {
-        co_await tx.rollback();
-        co_return std::nullopt;
-    }
-    co_await tx.execute("DELETE FROM identity_telegram_verifications WHERE user_id=? AND expires_at<=UTC_TIMESTAMP(6)", user.id);
-    co_await tx.execute("UPDATE identity_telegram_verifications SET state='failed' WHERE user_id=? AND state IN ('pending','approved')", user.id);
-    TelegramVerification result{randomToken().substr(0, 32), dbField<std::int64_t>(binding[0][0])};
-    co_await tx.execute("INSERT INTO identity_telegram_verifications(id,user_id,login_token_hash,telegram_id,bot_generation,expires_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE)", result.id, user.id, user.loginHash, result.telegramId, generation);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.telegram.request',true)", user.id);
-    co_await tx.commit();
-    co_return result;
+    co_return co_await db.in_transaction([&user, &generation](ruvia::db_transaction& tx) -> ruvia::task<std::optional<TelegramVerification>> {
+        const auto actor = co_await actorRows(tx, user);
+        if (actor.empty() || dbField<bool>(actor[0].at("blocked"))) {
+            co_await tx.rollback();
+            co_return std::nullopt;
+        }
+        const auto binding = co_await tx.query("SELECT a.telegram_id FROM telegram_accounts a JOIN telegram_settings b ON b.generation=? WHERE a.user_id=?", generation, user.id);
+        if (binding.empty()) {
+            co_await tx.rollback();
+            co_return std::nullopt;
+        }
+        const auto recent = co_await tx.query("SELECT id FROM identity_telegram_verifications WHERE user_id=? AND created_at>UTC_TIMESTAMP(6)-INTERVAL 60 SECOND", user.id);
+        if (!recent.empty()) {
+            co_await tx.rollback();
+            co_return std::nullopt;
+        }
+        (void)co_await tx.execute("DELETE FROM identity_telegram_verifications WHERE user_id=? AND expires_at<=UTC_TIMESTAMP(6)", user.id);
+        (void)co_await tx.execute("UPDATE identity_telegram_verifications SET state='failed' WHERE user_id=? AND state IN ('pending','approved')", user.id);
+        TelegramVerification result{randomToken().substr(0, 32), dbField<std::int64_t>(binding[0][0])};
+        (void)co_await tx.execute("INSERT INTO identity_telegram_verifications(id,user_id,login_token_hash,telegram_id,bot_generation,expires_at) VALUES(?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE)", result.id, user.id, user.loginHash, result.telegramId, generation);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.telegram.request',true)", user.id);
+        co_return result;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::optional<std::string>> IdentityService::decideTelegramVerification(ruvia::db_executor db, std::string generation, std::string id, std::int64_t telegramId, bool accept) const {
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto rows = co_await tx.query("SELECT v.user_id FROM identity_telegram_verifications v JOIN users u ON u.id=v.user_id AND NOT u.disabled JOIN login_sessions s ON s.token_hash=v.login_token_hash AND s.user_id=v.user_id AND s.expires_at>UTC_TIMESTAMP(6) JOIN telegram_accounts a ON a.user_id=v.user_id AND a.telegram_id=v.telegram_id JOIN telegram_settings b ON b.generation=v.bot_generation WHERE v.id=? AND v.bot_generation=? AND v.telegram_id=? AND v.state='pending' AND v.expires_at>UTC_TIMESTAMP(6) FOR UPDATE", id, generation, telegramId);
-    if (rows.empty()) {
-        co_await tx.rollback();
-        co_return std::nullopt;
-    }
-    const auto user = dbField<std::string>(rows[0][0]);
-    IdentityTelegramVerificationEntity decided;
-    decided.set<"state">(accept ? "approved" : "denied");
-    co_await tx.repository<IdentityTelegramVerificationEntity>().update(IdentityTelegramVerificationEntity::column<"id">() == id, decided);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.telegram.decide',?)", user, accept);
-    co_await tx.commit();
-    co_return user;
+    co_return co_await db.in_transaction([&id, &generation, telegramId, accept](ruvia::db_transaction& tx) -> ruvia::task<std::optional<std::string>> {
+        const auto rows = co_await tx.query("SELECT v.user_id FROM identity_telegram_verifications v JOIN users u ON u.id=v.user_id AND NOT u.disabled JOIN login_sessions s ON s.token_hash=v.login_token_hash AND s.user_id=v.user_id AND s.expires_at>UTC_TIMESTAMP(6) JOIN telegram_accounts a ON a.user_id=v.user_id AND a.telegram_id=v.telegram_id JOIN telegram_settings b ON b.generation=v.bot_generation WHERE v.id=? AND v.bot_generation=? AND v.telegram_id=? AND v.state='pending' AND v.expires_at>UTC_TIMESTAMP(6) FOR UPDATE", id, generation, telegramId);
+        if (rows.empty()) {
+            co_await tx.rollback();
+            co_return std::nullopt;
+        }
+        const auto user = dbField<std::string>(rows[0][0]);
+        IdentityTelegramVerificationEntity decided;
+        decided.set<"state">(accept ? "approved" : "denied");
+        (void)co_await tx.repository<IdentityTelegramVerificationEntity>().update(IdentityTelegramVerificationEntity::column<"id">() == id, decided);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.telegram.decide',?)", user, accept);
+        co_return user;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<void> IdentityService::failTelegramVerification(ruvia::db_executor db, std::string id) const {
-    co_await db.execute("UPDATE identity_telegram_verifications SET state='failed' WHERE id=? AND state IN ('pending','approved')", id);
+    (void)co_await db.execute("UPDATE identity_telegram_verifications SET state='failed' WHERE id=? AND state IN ('pending','approved')", id);
 }
 ruvia::task<bool> IdentityService::verifyConnectionFactor(ruvia::db_transaction& tx, UserIdentity user, std::string code) const {
     const auto rows = co_await actorRows(tx, user);
-    if (rows.empty() || dbField<bool>(rows[0]["blocked"])) {
+    if (rows.empty() || dbField<bool>(rows[0].at("blocked"))) {
         co_return false;
     }
     const bool ok = co_await operationProofMatches(tx, rows[0], key_, {}, std::nullopt, code, user, {});
     if (!ok) {
         co_await failedAttempt(tx, user.id);
     } else {
-        co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
+        (void)co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
     }
     co_return ok;
 }
@@ -291,20 +293,21 @@ ruvia::task<bool> IdentityService::reauthenticate(ruvia::db_executor db, UserIde
     if (!password.empty() && code.empty() && telegramProof.empty()) {
         derived = co_await precomputeUserPassword(db, context, user.id, password);
     }
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto rows = co_await actorRows(tx, user);
-    if (rows.empty() || dbField<bool>(rows[0]["blocked"])) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    const bool ok = co_await operationProofMatches(tx, rows[0], key_, password, derived, code, user, telegramProof);
-    if (!ok) {
-        co_await failedAttempt(tx, user.id);
-    } else {
-        co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
-    }
-    co_await tx.commit();
-    co_return ok;
+    co_return co_await db.in_transaction([this, &user, &password, &derived, &code, &telegramProof](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        const auto rows = co_await actorRows(tx, user);
+        if (rows.empty() || dbField<bool>(rows[0].at("blocked"))) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        const bool ok = co_await operationProofMatches(tx, rows[0], key_, password, derived, code, user, telegramProof);
+        if (!ok) {
+            co_await failedAttempt(tx, user.id);
+        } else {
+            (void)co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
+        }
+        co_return ok;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::optional<SecurityChange>> IdentityService::changeSecurity(ruvia::db_executor db, UserIdentity user, std::string action, std::string password, std::string code, std::string newPassword, std::string telegramProof, ruvia::context* context) const {
     std::optional<DerivedPassword> derived;
@@ -316,71 +319,70 @@ ruvia::task<std::optional<SecurityChange>> IdentityService::changeSecurity(ruvia
     if (action == "password" && newPassword.size() >= 12 && newPassword.size() <= 1024) {
         // Avoid spending 600k PBKDF2 iterations on locked accounts or obviously mismatched password proofs.
         const auto check = co_await db.query("SELECT password_salt,password_hash,password_iterations,login_blocked_until IS NOT NULL AND login_blocked_until>UTC_TIMESTAMP(6) AS blocked FROM users WHERE id=? AND NOT disabled", user.id);
-        const bool likelyAllowed = !check.empty() && !dbField<bool>(check[0]["blocked"]) &&
+        const bool likelyAllowed = !check.empty() && !dbField<bool>(check[0].at("blocked")) &&
                                    (!derived || derivedPasswordMatches(check[0], derived));
         if (likelyAllowed) {
             newSalt = randomToken();
             newDigest = co_await derivePasswordHash(context, newPassword, newSalt, 600000);
         }
     }
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto rows = co_await actorRows(tx, user);
-    if (rows.empty() || dbField<bool>(rows[0]["blocked"])) {
-        co_await tx.rollback();
-        co_return std::nullopt;
-    }
-    const bool enabled = !dbField<std::string>(rows[0]["totp_secret"]).empty();
-    const bool validAction = (action == "begin" || action == "confirm") ? !enabled : action == "disable" || action == "recovery" ? enabled
-                                                                                                                                 : action == "password" && newPassword.size() >= 12 && newPassword.size() <= 1024;
-    const bool proofOk = validAction && (action == "confirm" ? (password.empty() && telegramProof.empty()) : co_await operationProofMatches(tx, rows[0], key_, password, derived, code, user, telegramProof));
-    if (!proofOk) {
-        co_await failedAttempt(tx, user.id);
-        co_await tx.commit();
-        co_return std::nullopt;
-    }
-    SecurityChange result;
-    if (action == "begin") {
-        result.secret = newTotpSecret();
-        co_await tx.execute("UPDATE users SET totp_pending=?,totp_pending_expires_at=UTC_TIMESTAMP(6)+INTERVAL 10 MINUTE WHERE id=?", sealSecret(key_, "pending:" + user.id, result.secret), user.id);
-    } else if (action == "confirm") {
-        const auto pending = dbField<std::string>(rows[0]["totp_pending"]);
-        const auto alive = co_await tx.query("SELECT 1 FROM users WHERE id=? AND totp_pending_expires_at>UTC_TIMESTAMP(6)", user.id);
-        if (pending.empty() || alive.empty()) {
+    co_return co_await db.in_transaction([this, &user, &action, &password, &newPassword, &telegramProof, &derived, &code, &newSalt, &newDigest](ruvia::db_transaction& tx) -> ruvia::task<std::optional<SecurityChange>> {
+        const auto rows = co_await actorRows(tx, user);
+        if (rows.empty() || dbField<bool>(rows[0].at("blocked"))) {
             co_await tx.rollback();
             co_return std::nullopt;
         }
-        const auto secret = openSecret(key_, "pending:" + user.id, pending);
-        const auto step = verifyTotp(secret, code, dbField<std::int64_t>(rows[0]["unix_time"]), -1);
-        if (!step) {
+        const bool enabled = !dbField<std::string>(rows[0].at("totp_secret")).empty();
+        const bool validAction = (action == "begin" || action == "confirm") ? !enabled : action == "disable" || action == "recovery" ? enabled
+                                                                                                                                     : action == "password" && newPassword.size() >= 12 && newPassword.size() <= 1024;
+        const bool proofOk = validAction && (action == "confirm" ? (password.empty() && telegramProof.empty()) : co_await operationProofMatches(tx, rows[0], key_, password, derived, code, user, telegramProof));
+        if (!proofOk) {
             co_await failedAttempt(tx, user.id);
-            co_await tx.commit();
             co_return std::nullopt;
         }
-        co_await tx.execute("UPDATE users SET totp_secret=?,totp_last_step=?,totp_pending='',totp_pending_expires_at=NULL WHERE id=?", sealSecret(key_, "totp:" + user.id, secret), *step, user.id);
-    } else if (action == "disable") {
-        co_await tx.execute("UPDATE users SET totp_secret='',totp_last_step=-1,totp_pending='',totp_pending_expires_at=NULL WHERE id=?", user.id);
-        co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
-    } else if (action == "password") {
-        co_await tx.execute("UPDATE users SET password_salt=?,password_hash=?,password_iterations=600000 WHERE id=?", newSalt, newDigest, user.id);
-        co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", user.id);
-    }
-    if (action == "confirm" || action == "recovery") {
-        co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
-        for (int i = 0; i < 10; ++i) {
-            const auto recovery = randomToken().substr(0, 32);
-            RecoveryCodeEntity entry;
-            entry.set<"user_id">(user.id).set<"code_hash">(tokenHash(recovery));
-            co_await tx.repository<RecoveryCodeEntity>().insert(entry);
-            result.recoveryCodes.push_back(recovery);
+        SecurityChange result;
+        if (action == "begin") {
+            result.secret = newTotpSecret();
+            (void)co_await tx.execute("UPDATE users SET totp_pending=?,totp_pending_expires_at=UTC_TIMESTAMP(6)+INTERVAL 10 MINUTE WHERE id=?", sealSecret(key_, "pending:" + user.id, result.secret), user.id);
+        } else if (action == "confirm") {
+            const auto pending = dbField<std::string>(rows[0].at("totp_pending"));
+            const auto alive = co_await tx.query("SELECT 1 FROM users WHERE id=? AND totp_pending_expires_at>UTC_TIMESTAMP(6)", user.id);
+            if (pending.empty() || alive.empty()) {
+                co_await tx.rollback();
+                co_return std::nullopt;
+            }
+            const auto secret = openSecret(key_, "pending:" + user.id, pending);
+            const auto step = verifyTotp(secret, code, dbField<std::int64_t>(rows[0].at("unix_time")), -1);
+            if (!step) {
+                co_await failedAttempt(tx, user.id);
+                co_return std::nullopt;
+            }
+            (void)co_await tx.execute("UPDATE users SET totp_secret=?,totp_last_step=?,totp_pending='',totp_pending_expires_at=NULL WHERE id=?", sealSecret(key_, "totp:" + user.id, secret), *step, user.id);
+        } else if (action == "disable") {
+            (void)co_await tx.execute("UPDATE users SET totp_secret='',totp_last_step=-1,totp_pending='',totp_pending_expires_at=NULL WHERE id=?", user.id);
+            (void)co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
+        } else if (action == "password") {
+            (void)co_await tx.execute("UPDATE users SET password_salt=?,password_hash=?,password_iterations=600000 WHERE id=?", newSalt, newDigest, user.id);
+            (void)co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", user.id);
         }
-    }
-    if (action != "begin") {
-        co_await invalidateLogins(tx, user.id, user.loginHash);
-    }
-    co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.security',true,?)", user.id, action);
-    co_await tx.commit();
-    co_return result;
+        if (action == "confirm" || action == "recovery") {
+            (void)co_await tx.repository<RecoveryCodeEntity>().delete_by(RecoveryCodeEntity::column<"user_id">() == user.id);
+            for (int i = 0; i < 10; ++i) {
+                const auto recovery = randomToken().substr(0, 32);
+                RecoveryCodeEntity entry;
+                entry.set<"user_id">(user.id).set<"code_hash">(tokenHash(recovery));
+                (void)co_await tx.repository<RecoveryCodeEntity>().insert(entry);
+                result.recoveryCodes.push_back(recovery);
+            }
+        }
+        if (action != "begin") {
+            co_await invalidateLogins(tx, user.id, user.loginHash);
+        }
+        (void)co_await tx.execute("UPDATE users SET failed_logins=0,login_blocked_until=NULL WHERE id=?", user.id);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.security',true,?)", user.id, action);
+        co_return result;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::optional<std::vector<AccountInfo>>> IdentityService::accounts(ruvia::db_executor db, UserIdentity actor) const {
     if (actor.role != "admin") {
@@ -407,23 +409,24 @@ ruvia::task<bool> IdentityService::createAccount(ruvia::db_executor db, UserIden
     const auto salt = randomToken();
     const auto digest = co_await derivePasswordHash(context, password, salt, 600000);
     const auto id = "u-" + randomToken();
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    if (!(co_await adminAllowed(tx, actor))) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    if (co_await tx.repository<UserEntity>().count({}) >= 1000) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    if (co_await tx.repository<UserEntity>().exists({.where_ = UserEntity::column<"username">() == username})) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    co_await tx.execute("INSERT INTO users(id,username,password_salt,password_hash,password_iterations,role) VALUES(?,?,?,?,600000,?)", id, username, salt, digest, role);
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.create',true,?)", actor.id, id);
-    co_await tx.commit();
-    co_return true;
+    co_return co_await db.in_transaction([&actor, &id, &username, &salt, &digest, &role](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        if (!(co_await adminAllowed(tx, actor))) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        if (co_await tx.repository<UserEntity>().count({}) >= 1000) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        if (co_await tx.repository<UserEntity>().exists({.where_ = UserEntity::column<"username">() == username})) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        (void)co_await tx.execute("INSERT INTO users(id,username,password_salt,password_hash,password_iterations,role) VALUES(?,?,?,?,600000,?)", id, username, salt, digest, role);
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.create',true,?)", actor.id, id);
+        co_return true;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<bool> IdentityService::updateAccount(ruvia::db_executor db, UserIdentity actor, std::string id, std::string role, bool disabled, std::string password, ruvia::context* context) const {
     if (actor.role != "admin" || (role != "admin" && role != "user") || (!password.empty() && (password.size() < 12 || password.size() > 1024))) {
@@ -435,33 +438,34 @@ ruvia::task<bool> IdentityService::updateAccount(ruvia::db_executor db, UserIden
         salt = randomToken();
         digest = co_await derivePasswordHash(context, password, salt, 600000);
     }
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    if (!(co_await adminAllowed(tx, actor))) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    const auto rows = co_await tx.query("SELECT role,disabled FROM users WHERE id=? FOR UPDATE", id);
-    if (rows.empty()) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    if (dbField<std::string>(rows[0][0]) == "admin" && !dbField<bool>(rows[0][1]) && (role != "admin" || disabled)) {
-        if (co_await tx.repository<UserEntity>().count({.where_ = UserEntity::column<"role">() == "admin" && UserEntity::column<"disabled">() == false}) <= 1) {
+    co_return co_await db.in_transaction([&actor, &id, &role, disabled, &password, &salt, &digest](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        if (!(co_await adminAllowed(tx, actor))) {
             co_await tx.rollback();
             co_return false;
         }
-    }
-    if (!password.empty()) {
-        co_await tx.execute("UPDATE users SET role=?,disabled=?,password_salt=?,password_hash=?,password_iterations=600000,failed_logins=0,login_blocked_until=NULL WHERE id=?", role, disabled, salt, digest, id);
-    } else {
-        co_await tx.execute("UPDATE users SET role=?,disabled=? WHERE id=?", role, disabled, id);
-    }
-    if (disabled || !password.empty()) {
-        co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", id);
-    }
-    co_await invalidateLogins(tx, id, {});
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.update',true,?)", actor.id, id);
-    co_await tx.commit();
-    co_return true;
+        const auto rows = co_await tx.query("SELECT role,disabled FROM users WHERE id=? FOR UPDATE", id);
+        if (rows.empty()) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        if (dbField<std::string>(rows[0][0]) == "admin" && !dbField<bool>(rows[0][1]) && (role != "admin" || disabled)) {
+            if (co_await tx.repository<UserEntity>().count({.where_ = UserEntity::column<"role">() == "admin" && UserEntity::column<"disabled">() == false}) <= 1) {
+                co_await tx.rollback();
+                co_return false;
+            }
+        }
+        if (!password.empty()) {
+            (void)co_await tx.execute("UPDATE users SET role=?,disabled=?,password_salt=?,password_hash=?,password_iterations=600000,failed_logins=0,login_blocked_until=NULL WHERE id=?", role, disabled, salt, digest, id);
+        } else {
+            (void)co_await tx.execute("UPDATE users SET role=?,disabled=? WHERE id=?", role, disabled, id);
+        }
+        if (disabled || !password.empty()) {
+            (void)co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", id);
+        }
+        co_await invalidateLogins(tx, id, {});
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'identity.update',true,?)", actor.id, id);
+        co_return true;
+    },
+                                         kReadCommitted);
 }
 } // namespace ultraterimal::server

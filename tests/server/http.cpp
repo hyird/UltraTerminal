@@ -1,13 +1,17 @@
 #include "common/http.h"
 
-#include <app.h>
 #include <array>
-#include <controller.h>
 #include <iostream>
-#include <model_binding.h>
-#include <security_middleware.h>
 #include <stdexcept>
-#include <test_app.h>
+
+#include <ruvia/app.h>
+#include <ruvia/controller.h>
+#include <ruvia/http_cookie.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/security_middleware.h>
+#include <ruvia/test_app.h>
+
+#include "middleware/csrf.h"
 
 namespace {
 RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, bool));
@@ -19,7 +23,7 @@ RUVIA_MODEL(LookupQuery,
             RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_NOT_EMPTY("id required"), RUVIA_MAX_BYTES(16, "id too long"), RUVIA_CUSTOM(ultraterimal::server::noNul, "invalid character")));
 class ResponseController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/response-contract", ruvia::csrf_middleware)
+    RUVIA_CONTROLLER_GROUP("/response-contract", ultraterimal::server::BrowserCsrf)
     RUVIA_ROUTES_BEGIN(ResponseController)
     RUVIA_GET("/created", created);
     RUVIA_GET("/replaced", replaced);
@@ -57,21 +61,24 @@ void require(bool condition, const char* message) {
         throw std::runtime_error(message);
     }
 }
-std::string extractXsrfCookie(const ruvia::http_response_headers& headers) {
+std::optional<ruvia::http_set_cookie_view> findCookie(const ruvia::http_response_headers& headers, std::string_view name) {
     for (const auto& header : headers) {
-        if (header.name() == "Set-Cookie" && header.value().starts_with("XSRF-TOKEN=")) {
-            const auto rest = header.value().substr(11);
-            const auto end = rest.find(';');
-            return std::string(end == std::string_view::npos ? rest : rest.substr(0, end));
+        if (ruvia::http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
+            const auto cookie = ruvia::parse_set_cookie(header.value());
+            if (cookie && cookie->name() == name) {
+                return cookie;
+            }
         }
     }
-    return {};
+    return std::nullopt;
 }
 } // namespace
 
 int main() {
     try {
+        const auto csrfFactory = [csrf = ultraterimal::server::makeBrowserCsrf("https://terminal.example")] { return csrf; };
         ruvia::test_app app;
+        app.use_worker_state<ruvia::csrf_middleware>(csrfFactory);
         ruvia::security_headers_config securityHeaders{};
         securityHeaders.strict_transport_security_header_ = ruvia::default_security_header_policy::omit;
         securityHeaders.content_security_policy_ = "default-src 'self'; style-src 'self' 'unsafe-inline'";
@@ -83,16 +90,35 @@ int main() {
         require(created.header("Cache-Control") == "no-store", "JSON response became cacheable");
         require(created.header("X-Content-Type-Options") == "nosniff", "Security headers middleware missing nosniff");
         require(created.body() == "{\"created\":true}", "JSON body changed");
-        const auto xsrf = extractXsrfCookie(created.headers());
-        require(!xsrf.empty(), "CSRF middleware did not issue XSRF-TOKEN cookie");
+        const auto contract = findCookie(created.headers(), "contract");
+        require(contract && contract->value() == "value" && contract->path() == "/" && contract->http_only() && contract->has(ruvia::http_set_cookie_attribute::secure) && contract->same_site() == ruvia::cookie_same_site::strict, "JSON response lost the secure application cookie");
+        const auto csrf = findCookie(created.headers(), "XSRF-TOKEN");
+        require(csrf && !csrf->value().empty() && !csrf->http_only(), "CSRF middleware did not issue a readable XSRF-TOKEN cookie");
+        const auto xsrf = csrf->value();
         const auto replaced = app.dispatch(ruvia::test_request::get("/response-contract/replaced"));
         require(replaced.status() == ruvia::http_status::forbidden, "Replacement error inherited the previous status");
         require(replaced.header("Cache-Control") == "no-store", "Replacement error lost the cache policy");
-        const auto missingCsrf = app.dispatch(ruvia::test_request::post("/response-contract/echo").header("Content-Type", "application/json").body("{\"name\":\"ok\"}"));
+        const auto missingCsrf = app.dispatch(ruvia::test_request::post("/response-contract/echo").json(R"({"name":"ok"})"));
         require(missingCsrf.status() == ruvia::http_status::forbidden, "CSRF middleware did not block POST without token");
-        const auto validPost = app.dispatch(ruvia::test_request::post("/response-contract/echo").header("Content-Type", "application/json").header("Cookie", "XSRF-TOKEN=" + xsrf).header("X-XSRF-TOKEN", xsrf).body("{\"name\":\"ok\"}"));
+        const auto post = [xsrf](ruvia::test_app& worker, std::string_view json, std::string_view origin = "https://terminal.example") {
+            return worker.dispatch(ruvia::test_request::post("/response-contract/echo")
+                                       .set_header("Host", "terminal.example")
+                                       .set_header("Origin", origin)
+                                       .cookie("XSRF-TOKEN", xsrf)
+                                       .set_header("X-XSRF-TOKEN", xsrf)
+                                       .json(json));
+        };
+        const auto wrongOrigin = post(app, R"({"name":"ok"})", "https://other.example");
+        require(wrongOrigin.status() == ruvia::http_status::forbidden, "CSRF token accepted from an untrusted origin");
+        const auto validPost = post(app, R"({"name":"ok"})");
         require(validPost.status() == ruvia::http_status::ok && validPost.body() == "{\"name\":\"ok\"}", "Valid strict_json_body + CSRF POST failed");
-        const auto unknownField = app.dispatch(ruvia::test_request::post("/response-contract/echo").header("Content-Type", "application/json").header("Cookie", "XSRF-TOKEN=" + xsrf).header("X-XSRF-TOKEN", xsrf).body("{\"name\":\"ok\",\"extra\":1}"));
+        ruvia::test_app otherWorker;
+        otherWorker.use_worker_state<ruvia::csrf_middleware>(csrfFactory).controllers<ResponseController>();
+        const auto crossWorker = post(otherWorker, R"({"name":"other"})");
+        require(crossWorker.status() == ruvia::http_status::ok && crossWorker.body() == R"({"name":"other"})", "CSRF token was not reusable across routes on different workers");
+        const auto invalidName = post(app, R"({"name":"a\u0000b"})");
+        require(invalidName.status() == ruvia::http_status::bad_request, "strict_json_body did not reject an embedded NUL");
+        const auto unknownField = post(app, R"({"name":"ok","extra":1})");
         require(unknownField.status() == ruvia::http_status::bad_request, "strict_json_body did not reject unknown field");
         const auto validQuery = app.dispatch(ruvia::test_request::get("/response-contract/lookup?id=abc"));
         require(validQuery.status() == ruvia::http_status::ok && validQuery.body() == "{\"name\":\"abc\"}", "query_model failed");

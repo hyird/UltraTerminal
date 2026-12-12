@@ -1,10 +1,13 @@
 #include <chrono>
-#include <event_loop.h>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
-#include <task_scope.h>
+#include <string>
 #include <utility>
+
+#include <ruvia/event_loop.h>
+#include <ruvia/task_scope.h>
+#include <ruvia/worker_timer.h>
 
 #include "features/desktop/optimization.runtime.h"
 #include "features/desktop/pipeline.runtime.h"
@@ -46,8 +49,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     frame.set_sequence(2);
     bool completed = false, accepted = false;
     {
-        const auto writesWorker = worker;
-        ruvia::task_scope writes(writesWorker);
+        ruvia::task_scope writes(worker);
         bool writesJoined = false;
         std::exception_ptr writesFailure;
         try {
@@ -81,8 +83,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             require(second->enqueuedAt - second->receivedAt >= std::chrono::milliseconds(5), "Admission backpressure disappeared from queue timing sidecar");
             completed = accepted = false;
             {
-                const auto closingWorker = worker;
-                ruvia::task_scope closing(closingWorker);
+                ruvia::task_scope closing(worker);
                 bool closingJoined = false;
                 std::exception_ptr closingFailure;
                 try {
@@ -103,7 +104,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
                     closingFailure = std::current_exception();
                 }
                 if (!closingJoined) {
-                    closing.request_stop();
+                    video.close();
                     try {
                         co_await closing.join();
                     } catch (...) {
@@ -121,7 +122,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             writesFailure = std::current_exception();
         }
         if (!writesJoined) {
-            writes.request_stop();
+            video.close();
             try {
                 co_await writes.join();
             } catch (...) {
@@ -165,7 +166,7 @@ void diagnostics() {
 int main() {
     try {
         diagnostics();
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker())).take_value();

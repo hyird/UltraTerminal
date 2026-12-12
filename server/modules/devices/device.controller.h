@@ -1,13 +1,14 @@
 #pragma once
-#include <controller.h>
-#include <middleware.h>
-#include <model_binding.h>
-#include <security_middleware.h>
-#include <task.h>
+#include <ruvia/controller.h>
+#include <ruvia/middleware.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/rate_limiting.h>
+#include <ruvia/task.h>
 
 #include "common/http.h"
 #include "device.types.h"
 #include "middleware/authentication.h"
+#include "middleware/csrf.h"
 
 namespace ultraterimal::server {
 class DeviceInstallerController final {
@@ -29,19 +30,19 @@ class DeviceController final {
     RUVIA_GET("/install.sh", installSh, ruvia::rate_limit<30, 60000>);
     RUVIA_POST("/install/manifest", installManifest, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<InstallManifestRequest>);
     RUVIA_POST("/install/package", installPackage, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<InstallPackageRequest>);
-    RUVIA_POST("/enrollments", enrollment, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceEnrollmentRequest>);
+    RUVIA_POST("/enrollments", enrollment, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceEnrollmentRequest>);
     RUVIA_GET("/devices", devices, UserAuthentication);
-    RUVIA_POST("/devices/create", create, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceCreateRequest>);
-    RUVIA_POST("/devices/rename", rename, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceRenameRequest>);
-    RUVIA_POST("/devices/transfer-owner", transferOwner, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<DeviceTransferOwnerRequest>);
-    RUVIA_POST("/devices/delete", remove, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceIdRequest>);
-    RUVIA_POST("/devices/update", update, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<5, 60000>, ruvia::strict_json_body<DeviceIdRequest>);
-    RUVIA_POST("/devices/windows-login", windowsLogin, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<WindowsLoginApiRequest>);
+    RUVIA_POST("/devices/create", create, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceCreateRequest>);
+    RUVIA_POST("/devices/rename", rename, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceRenameRequest>);
+    RUVIA_POST("/devices/transfer-owner", transferOwner, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<DeviceTransferOwnerRequest>);
+    RUVIA_POST("/devices/delete", remove, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceIdRequest>);
+    RUVIA_POST("/devices/update", update, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<5, 60000>, ruvia::strict_json_body<DeviceIdRequest>);
+    RUVIA_POST("/devices/windows-login", windowsLogin, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<WindowsLoginApiRequest>);
     RUVIA_GET("/devices/restart-permission", restartPermissionStatus, UserAuthentication, ruvia::query_model<RestartPermissionQuery>);
-    RUVIA_POST("/devices/restart", restart, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<DeviceRestartRequest>);
+    RUVIA_POST("/devices/restart", restart, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<DeviceRestartRequest>);
     RUVIA_GET("/devices/restart/:id", restartStatus, UserAuthentication);
     RUVIA_GET("/devices/:id/grants", grants, UserAuthentication);
-    RUVIA_POST("/devices/:id/grants", saveGrant, ruvia::csrf_middleware, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceGrantRequest>);
+    RUVIA_POST("/devices/:id/grants", saveGrant, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceGrantRequest>);
     RUVIA_ROUTES_END
   private:
     ruvia::task<ruvia::http_response> grants(ruvia::context& context);

@@ -5,13 +5,16 @@
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
+#include <asio/use_awaitable.hpp>
 #include <chrono>
-#include <event_loop.h>
 #include <exception>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 
 #include "bridge.runtime.h"
 #include "desktop.transport.h"
@@ -56,7 +59,7 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
           std::filesystem::path path, std::uint32_t selected, ConsoleSessionEvents* events, ruvia::event_loop_pool* loopPool)
         : loop(owner),
           remote(owner, config, grant, loopPool ? loopPool->next_loop() : owner, loopPool ? loopPool->next_loop() : owner),
-          relay(owner, remote), grace(owner.executor()), transition(owner.executor()),
+          relay(owner, remote), transition(ruvia::asio_executor(owner)),
           executable(std::move(path)), loginCredential(config.credentialFile.parent_path() / "windows_login.credential"), session(grant.session_id()), binding(selected),
           writeControl(grant.session_open().write_control()), desktopInputContract(grant.session_open().desktop_input_contract()) {
         if ((writeControl && desktopInputContract != 2) || (!writeControl && desktopInputContract != 0)) {
@@ -66,7 +69,7 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
             throw std::invalid_argument("Invalid Windows desktop session");
         }
         if (events) {
-            console = std::make_unique<ConsoleSessionSubscription>(owner.executor(), *events);
+            console = std::make_unique<ConsoleSessionSubscription>(ruvia::asio_executor(owner), *events);
         }
     }
 
@@ -237,15 +240,15 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
                 bridgeFailure = {};
                 const char* stage = "worker_launch";
                 try {
-                    auto launch = ruvia::run_blocking(loop.worker(),
-                                                      [executor = loop.executor(), selected = binding.session(), path = executable] {
-                                                          DesktopIdentity user(selected);
-                                                          Resources resources;
-                                                          resources.pipe = std::make_unique<NamedPipeTransport>(executor, user.pipeSid());
-                                                          resources.child = std::make_unique<DesktopProcess>(executor, user, path, resources.pipe->name());
-                                                          return resources;
-                                                      });
-                    resources = ((co_await ruvia::as_awaitable(std::move(launch))).take_value());
+                    auto launch = ruvia::run_blocking_joined(loop.worker(),
+                                                             [executor = ruvia::asio_executor(loop), selected = binding.session(), path = executable] {
+                                                                 DesktopIdentity user(selected);
+                                                                 Resources resources;
+                                                                 resources.pipe = std::make_unique<NamedPipeTransport>(executor, user.pipeSid());
+                                                                 resources.child = std::make_unique<DesktopProcess>(executor, user, path, resources.pipe->name());
+                                                                 return resources;
+                                                             });
+                    resources = (co_await ruvia::as_awaitable(std::move(launch))).take_value();
                     result.processId = resources.child->id();
                     if (ended || binding.changed(currentDesktopSession())) {
                         throw std::runtime_error("Console changed during worker launch");

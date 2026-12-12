@@ -1,17 +1,18 @@
 #pragma once
 
 #include <atomic>
-#include <channel.h>
 #include <chrono>
 #include <functional>
 #include <memory>
-#include <one_shot.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <task.h>
 #include <utility>
+
+#include <ruvia/channel.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
 
 #include "ultraterimal/protocol/native.protocol.h"
 
@@ -73,8 +74,8 @@ struct NativePayload {
 class NativeMessage {
   public:
     explicit NativeMessage(std::shared_ptr<NativePayload> payload) : payload_(std::move(payload)) {}
-    bool binary() const { return true; }
-    std::string_view payload() const { return payload_->bytes; }
+    bool is_binary() const { return true; }
+    std::string_view text() const { return payload_->bytes; }
     std::string takeBytes() { return std::move(payload_->bytes); }
 
   private:

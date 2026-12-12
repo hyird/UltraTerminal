@@ -1,10 +1,12 @@
 #pragma once
 #include <filesystem>
 #include <fstream>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+
+#include <ruvia/model_json.h>
 
 #include "ultraterimal/protocol/update.protocol.h"
 
@@ -33,14 +35,13 @@ inline std::optional<AgentRelease> agentRelease(const std::filesystem::path& rel
         if (bytes.empty() || bytes.size() > 4096) {
             return {};
         }
-        auto parsed = ruvia::parse_json<AgentReleaseManifest>(bytes);
-        if (!parsed.has_value()) {
+        auto manifest = ruvia::parse_json<AgentReleaseManifest>(bytes);
+        if (!manifest) {
             return {};
         }
-        const auto manifest = std::move(parsed).take_value();
-        std::string name(manifest.get<"file">().view());
+        auto name = manifest->get<"file">().view();
         if (name.starts_with("/assets/")) {
-            name = name.substr(8);
+            name.remove_prefix(8);
         }
         const bool validName = isLinux ? (name.starts_with("ultraterimal-agent-linux-x64-") && !name.ends_with(".msi")) : name.ends_with(".msi");
         if (!validName || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string::npos) {
@@ -61,8 +62,8 @@ inline std::optional<AgentRelease> agentRelease(const std::filesystem::path& rel
                 return {};
             }
         }
-        release.update.set_version(std::string(manifest.get<"version">().view()));
-        release.update.set_sha256(std::string(manifest.get<"sha256">().view()));
+        release.update.set_version(std::move(*manifest).take<"version">().take_string());
+        release.update.set_sha256(std::move(*manifest).take<"sha256">().take_string());
         release.update.set_size(std::filesystem::file_size(release.file));
         if (!protocol::validUpdate(release.update)) {
             return {};

@@ -1,9 +1,10 @@
 #pragma once
 
 #include <asio/awaitable.hpp>
-#include <blocking_pool.h>
 #include <cstdint>
-#include <event_loop.h>
+
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 
 namespace ultraterimal::agent {
 class NamedPipeTransport;

@@ -1,12 +1,13 @@
 #pragma once
 #include <asio/awaitable.hpp>
 #include <cstdint>
-#include <event_loop.h>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+
+#include <ruvia/event_loop.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/desktop_failure.protocol.h"

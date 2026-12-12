@@ -1,14 +1,15 @@
 #pragma once
 #include <atomic>
-#include <channel.h>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
-#include <task.h>
 #include <vector>
+
+#include <ruvia/channel.h>
+#include <ruvia/task.h>
 
 namespace ultraterimal::server {
 // Worker-owned invalidations. Only identifiers are queued; the writer rereads

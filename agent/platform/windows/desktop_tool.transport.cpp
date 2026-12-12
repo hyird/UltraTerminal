@@ -1,22 +1,22 @@
 #include "platform/windows/desktop_tool.transport.h"
 
 #include <algorithm>
-#include <asio/redirect_error.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/use_awaitable.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
 
 #include <dxgi1_2.h>
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
 #include <wrl/client.h>
 
 #include "features/connection/deadline.runtime.h"
@@ -386,7 +386,7 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
 }
 
 asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop loop, NamedPipeTransport& pipe) {
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(10), [&pipe] { pipe.cancel(); });
     try {
         auto raw = co_await pipe.receive();
@@ -397,15 +397,15 @@ asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop loop, Name
         }
         wire::DesktopToolMessage reply;
         if (decoded->has_snapshot_request()) {
-            auto snapshot = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [req = decoded->snapshot_request()] {
-                                 return executeDesktopSnapshot(req);
-                             }))).take_value());
-            *reply.mutable_snapshot_result() = std::move(snapshot);
+            auto snapshot = ruvia::run_blocking(loop.worker(), [req = std::move(*decoded->mutable_snapshot_request())] {
+                return executeDesktopSnapshot(req);
+            });
+            *reply.mutable_snapshot_result() = (co_await ruvia::as_awaitable(std::move(snapshot))).take_value();
         } else if (decoded->has_action_request()) {
-            auto action = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [req = decoded->action_request()] {
-                               return executeDesktopAction(req);
-                           }))).take_value());
-            *reply.mutable_action_result() = std::move(action);
+            auto action = ruvia::run_blocking(loop.worker(), [req = std::move(*decoded->mutable_action_request())] {
+                return executeDesktopAction(req);
+            });
+            *reply.mutable_action_result() = (co_await ruvia::as_awaitable(std::move(action))).take_value();
         } else {
             co_return 1;
         }

@@ -20,7 +20,7 @@ asio::awaitable<EnrollmentIdentity> exchangeEnrollment(ruvia::event_loop loop, C
         throw std::runtime_error("Invalid native enrollment input");
     }
     auto transport = std::make_shared<NativeTransport>(loop, config, protocol::kMaximumNativeHandshakeBytes);
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(config.connectTimeout, [transport] {
         transport->cancel();
     });

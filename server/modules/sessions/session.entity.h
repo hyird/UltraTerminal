@@ -1,7 +1,8 @@
 #pragma once
 #include <cstdint>
-#include <db_entity.h>
 #include <string>
+
+#include <ruvia/db_entity.h>
 
 namespace ultraterimal::server {
 RUVIA_DB_ENTITY(
@@ -20,5 +21,5 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(login_token_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 64}),
     RUVIA_DB_COLUMN(grant_revision, std::int64_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::big_int, .nullable_ = true}),
     RUVIA_DB_COLUMN(reconnect_until, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
-    RUVIA_DB_COLUMN(reconnected_as, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 128}))
+    RUVIA_DB_COLUMN(reconnected_as, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 128}));
 } // namespace ultraterimal::server

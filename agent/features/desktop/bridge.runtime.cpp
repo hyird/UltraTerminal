@@ -1,19 +1,19 @@
 #include "bridge.runtime.h"
 
 #include <asio/experimental/awaitable_operators.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
-#include <event_loop.h>
 #include <exception>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
+
+#include "features/connection/deadline.runtime.h"
 #include "optimization.runtime.h"
 #include "platform/windows/desktop_failure.error.h"
 #include "platform/windows/desktop_launch.transport.h"
@@ -28,17 +28,14 @@ class Bridge {
   public:
     Bridge(ruvia::event_loop loop, DesktopWorkerChannel& remote, NamedPipeTransport& pipe,
            std::string session, std::uint32_t windowsSession, bool writeControl)
-        : loop_(loop), windowsSession_(windowsSession), remote_(remote), pipe_(pipe), deadline_(loop.executor()), session_(std::move(session)),
+        : loop_(std::move(loop)), windowsSession_(windowsSession), remote_(remote), pipe_(pipe), session_(std::move(session)),
           incoming_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kDesktop}),
           outgoing_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kService}),
           optimization_(remote_.serverOptimizationContract()) {}
-    ~Bridge() {
-        *alive_ = false;
-        stop();
-    }
+    ~Bridge() { stop(); }
     void stop() {
         stopped_ = true;
-        deadline_.cancel();
+        deadline_.disarm();
         pipe_.cancel();
         remote_.cancel();
     }
@@ -77,8 +74,10 @@ class Bridge {
         co_return std::move(*message);
     }
     asio::awaitable<wire::Envelope> run(std::uint32_t windowsSession, std::uint32_t displayIndex, bool writeControl, std::uint32_t desktopInputContract) {
-        deadline_.expires_after(std::chrono::seconds(10));
-        deadline_.async_wait([this, alive = alive_](std::error_code error) { if (!error && *alive && waitingForReady_) { startupTimedOut_ = true; stop(); } });
+        deadline_.arm(std::chrono::seconds(10), [this] {
+            startupTimedOut_ = true;
+            stop();
+        });
         wire::Envelope start;
         start.mutable_desktop_start()->set_windows_session_id(windowsSession);
         start.mutable_desktop_start()->set_display_index(displayIndex);
@@ -92,11 +91,9 @@ class Bridge {
         try {
             co_await sendLocal(std::move(start));
             first = co_await receiveLocal();
-            waitingForReady_ = false;
-            deadline_.cancel();
+            deadline_.disarm();
         } catch (...) {
-            waitingForReady_ = false;
-            deadline_.cancel();
+            deadline_.disarm();
             if (startupTimedOut_) {
                 throw DesktopFailure(wire::DesktopFault::STARTUP_TIMEOUT, "Desktop worker did not produce its first encoded frame before the startup deadline", wire::DesktopFault::WORKER_READY_WAIT);
             }
@@ -132,15 +129,16 @@ class Bridge {
                     std::uint32_t error = 1237; // ERROR_RETRY
                     if (now >= nextSecureAttention_) {
                         nextSecureAttention_ = now + std::chrono::seconds(2);
-                        error = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop_.worker(), [session = windowsSession_] {
-                                     try {
-                                         return DesktopIdentity(session).sendSecureAttention();
-                                     } catch (const std::system_error& failure) {
-                                         return static_cast<std::uint32_t>(failure.code().value());
-                                     } catch (...) {
-                                         return std::uint32_t{5}; // ERROR_ACCESS_DENIED
-                                     }
-                                 }))).take_value());
+                        auto dispatch = ruvia::run_blocking(loop_.worker(), [session = windowsSession_] {
+                            try {
+                                return DesktopIdentity(session).sendSecureAttention();
+                            } catch (const std::system_error& failure) {
+                                return static_cast<std::uint32_t>(failure.code().value());
+                            } catch (...) {
+                                return std::uint32_t{5}; // ERROR_ACCESS_DENIED
+                            }
+                        });
+                        error = (co_await ruvia::as_awaitable(std::move(dispatch))).take_value();
                     }
                     wire::Envelope result;
                     result.mutable_desktop_secure_attention_result()->set_win32_error(error);
@@ -198,20 +196,19 @@ class Bridge {
             reportDesktopFailure(stage, "Unknown desktop bridge exception", session_);
         }
     }
-    bool stopped_ = false, startupTimedOut_ = false, waitingForReady_ = true;
+    bool stopped_ = false, startupTimedOut_ = false;
     std::optional<std::pair<wire::DesktopFault::Stage, wire::DesktopFault::Code>> failure_;
     ruvia::event_loop loop_;
     std::uint32_t windowsSession_;
     std::chrono::steady_clock::time_point nextSecureAttention_{};
     DesktopWorkerChannel& remote_;
     NamedPipeTransport& pipe_;
-    asio::steady_timer deadline_;
+    ScopedDeadline deadline_;
     std::string session_;
     protocol::DesktopPipeValidator incoming_, outgoing_;
     DesktopOptimizationGate optimization_;
     std::uint64_t sequence_ = 0;
     std::optional<wire::Envelope> terminal_;
-    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 } // namespace
 asio::awaitable<wire::Envelope> bridgeDesktop(ruvia::event_loop loop, DesktopWorkerChannel& remote,

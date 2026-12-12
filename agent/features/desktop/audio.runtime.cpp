@@ -1,20 +1,21 @@
 #include "audio.runtime.h"
 
 #include <algorithm>
-#include <asio_bridge.h>
 #include <atomic>
-#include <channel.h>
 #include <chrono>
 #include <deque>
 #include <mutex>
 #include <objbase.h>
 #include <optional>
-#include <task.h>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <windows.h>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/channel.h>
+#include <ruvia/task.h>
 
 #include "audio.protocol.h"
 #include "audio_codec.transport.h"
@@ -22,10 +23,6 @@
 
 namespace ultraterimal::agent {
 namespace {
-
-ruvia::task<ruvia::wait_result<bool>> awaitWake(ruvia::channel_receiver<bool>& receiver) {
-    co_return co_await receiver.receive();
-}
 
 constexpr std::size_t kMaxBufferedAudioFrames = 6;
 constexpr std::size_t kMaxBufferedPcmFloats = kAudioFrameSamples * kAudioChannels * 10;
@@ -305,6 +302,31 @@ struct DesktopAudioRuntime::State {
         }
     }
 
+    static ruvia::task<std::optional<DesktopAudioUpdate>> next(std::shared_ptr<State> self) {
+        for (;;) {
+            {
+                std::lock_guard lock(self->mutex);
+                if (self->stopped) {
+                    co_return std::nullopt;
+                }
+                if (self->pendingConfig) {
+                    DesktopAudioUpdate update;
+                    update.config = std::exchange(self->pendingConfig, std::nullopt);
+                    co_return update;
+                }
+                if (!self->frames.empty()) {
+                    DesktopAudioUpdate update;
+                    update.frame = std::move(self->frames.front());
+                    self->frames.pop_front();
+                    co_return update;
+                }
+            }
+            if (!(co_await self->wake.second.receive()).has_value()) {
+                co_return std::nullopt;
+            }
+        }
+    }
+
     void stopAll() {
         {
             std::lock_guard lock(mutex);
@@ -370,29 +392,7 @@ void DesktopAudioRuntime::setEnabled(bool enabled) {
 void DesktopAudioRuntime::stop() { state_->stopAll(); }
 
 asio::awaitable<std::optional<DesktopAudioUpdate>> DesktopAudioRuntime::next() {
-    for (;;) {
-        {
-            std::lock_guard lock(state_->mutex);
-            if (state_->stopped) {
-                co_return std::nullopt;
-            }
-            if (state_->pendingConfig) {
-                DesktopAudioUpdate update;
-                update.config = std::exchange(state_->pendingConfig, std::nullopt);
-                co_return update;
-            }
-            if (!state_->frames.empty()) {
-                DesktopAudioUpdate update;
-                update.frame = std::move(state_->frames.front());
-                state_->frames.pop_front();
-                co_return update;
-            }
-        }
-        const auto woken = co_await ruvia::as_awaitable(awaitWake(state_->wake.second));
-        if (!woken.has_value()) {
-            co_return std::nullopt;
-        }
-    }
+    return ruvia::as_awaitable(State::next(state_));
 }
 
 } // namespace ultraterimal::agent

@@ -2,9 +2,7 @@
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
-#include <blocking_pool.h>
 #include <csignal>
-#include <event_loop.h>
 #include <exception>
 #include <filesystem>
 #include <future>
@@ -15,6 +13,10 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 
 #include "config/command_line.config.h"
 #include "config/version.config.h"
@@ -37,13 +39,12 @@ void runControlLoop(const ultraterimal::agent::ConnectionConfig& config, ultrate
     const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
     const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
     const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
-    ruvia::blocking_pool blockingPool{{.thread_count_ = blockingThreads, .queue_capacity_ = 64}};
-    ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
+    ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = blockingThreads, .queue_capacity_ = 64}}};
     auto controlLoop = loopPool.loop_for("control");
     ControlRuntime runtime(controlLoop, config, agentExecutablePath(), consoleEvents, &loopPool);
     std::optional<asio::signal_set> signals;
     if (watchSignals) {
-        signals.emplace(controlLoop.io_context(), SIGINT, SIGTERM);
+        signals.emplace(ruvia::asio_context(controlLoop), SIGINT, SIGTERM);
         signals->async_wait([&](std::error_code error, int) {
             if (!error) {
                 runtime.stop();
@@ -54,7 +55,7 @@ void runControlLoop(const ultraterimal::agent::ConnectionConfig& config, ultrate
     std::promise<std::exception_ptr> completed;
     auto doneFuture = completed.get_future();
     loopPool.start();
-    asio::co_spawn(controlLoop.executor(), runtime.run(), [&](std::exception_ptr error) {
+    asio::co_spawn(ruvia::asio_executor(controlLoop), runtime.run(), [&](std::exception_ptr error) {
         if (signals) {
             signals->cancel();
         }
@@ -63,7 +64,6 @@ void runControlLoop(const ultraterimal::agent::ConnectionConfig& config, ultrate
     });
     const auto failure = doneFuture.get();
     loopPool.join();
-    blockingPool.join();
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -168,16 +168,16 @@ int main(int argc, char** argv) {
             DesktopParent parent(options->windowsSession, options->parentProcess);
             const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
             ruvia::blocking_pool blockingPool{{.thread_count_ = coreCount, .queue_capacity_ = std::max<std::size_t>(64u, coreCount * 16u)}};
-            ruvia::event_loop_pool loopPool{{.loop_count_ = 1, .queue_capacity_ = 256, .blocking_pool_ = &blockingPool}};
+            ruvia::event_loop_pool loopPool{{.loop_count_ = 1, .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = &blockingPool}};
             auto workerLoop = loopPool.next_loop();
-            auto pipe = NamedPipeTransport::connect(workerLoop.io_context().get_executor(), options->pipeName, options->parentProcess);
+            auto pipe = NamedPipeTransport::connect(ruvia::asio_executor(workerLoop), options->pipeName, options->parentProcess);
             std::promise<std::pair<std::exception_ptr, std::uint32_t>> completed;
             auto resultFuture = completed.get_future();
             loopPool.start();
             auto workerTask = options->command == Command::kDesktopTool
                                   ? runDesktopToolWorker(workerLoop, *pipe)
                                   : runDesktopWorker(workerLoop, blockingPool, *pipe, options->windowsSession);
-            asio::co_spawn(workerLoop.executor(), std::move(workerTask), [&](std::exception_ptr error, std::uint32_t result) {
+            asio::co_spawn(ruvia::asio_executor(workerLoop), std::move(workerTask), [&](std::exception_ptr error, std::uint32_t result) {
                 pipe->cancel();
                 completed.set_value({std::move(error), result});
                 loopPool.request_stop();
@@ -199,11 +199,10 @@ int main(int argc, char** argv) {
             std::cin.read(input.data(), static_cast<std::streamsize>(input.size()));
             input.resize(static_cast<std::size_t>(std::cin.gcount()));
             asio::io_context io;
-            ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
-            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
+            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}});
             ConnectionConfig result;
             std::exception_ptr failure;
-            asio::co_spawn(attachment.loop().executor(), enrollDevice(attachment.loop(), config, std::move(input)), [&](std::exception_ptr error, ConnectionConfig value) {
+            asio::co_spawn(ruvia::asio_executor(attachment.loop()), enrollDevice(attachment.loop(), config, std::move(input)), [&](std::exception_ptr error, ConnectionConfig value) {
                 failure = error;
                 result = std::move(value);
                 attachment.request_stop();
@@ -218,11 +217,10 @@ int main(int argc, char** argv) {
         case Command::kConnectionCheck: {
             const auto config = loadConnectionConfig(options->configPath);
             asio::io_context io;
-            ruvia::blocking_pool blockingPool{{.thread_count_ = 1, .queue_capacity_ = 4}};
-            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
+            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}});
             ControlCheck result;
             std::exception_ptr failure;
-            asio::co_spawn(attachment.loop().executor(), checkControlConnection(attachment.loop(), config), [&](std::exception_ptr error, ControlCheck value) {
+            asio::co_spawn(ruvia::asio_executor(attachment.loop()), checkControlConnection(attachment.loop(), config), [&](std::exception_ptr error, ControlCheck value) {
                 failure = error;
                 result = value;
                 attachment.request_stop();

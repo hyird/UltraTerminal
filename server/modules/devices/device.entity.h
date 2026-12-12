@@ -1,7 +1,8 @@
 #pragma once
 #include <cstdint>
-#include <db_entity.h>
 #include <string>
+
+#include <ruvia/db_entity.h>
 
 namespace ultraterimal::server {
 RUVIA_DB_ENTITY(
@@ -16,7 +17,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(agent_version, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 64}),
     RUVIA_DB_COLUMN(revoked_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
     RUVIA_DB_COLUMN(last_seen_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}))
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}));
 
 RUVIA_DB_ENTITY(
     DeviceGrantEntity,
@@ -30,5 +31,5 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(system_restart, bool, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{"FALSE"}}),
     RUVIA_DB_COLUMN(manage_credentials, bool, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{"FALSE"}}),
     RUVIA_DB_COLUMN(verification_method, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 16, .default_expression_ = ruvia::fixed_string{"'direct'"}}),
-    RUVIA_DB_COLUMN(revision, std::int64_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::big_int}))
+    RUVIA_DB_COLUMN(revision, std::int64_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::big_int}));
 } // namespace ultraterimal::server

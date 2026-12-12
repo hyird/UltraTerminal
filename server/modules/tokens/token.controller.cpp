@@ -20,8 +20,8 @@ ruvia::array<ruvia::string> toRuviaArray(const std::vector<std::string>& items) 
 } // namespace
 
 ruvia::task<ruvia::http_response> TokenController::list(ruvia::context& context) {
-    const auto& user = context.request_state<UserIdentity>();
-    const auto items = co_await context.worker_state<ServerRuntime>().tokens.list(context.db(), user.id);
+    const auto& user = context.state().get<UserIdentity>();
+    const auto items = co_await context.worker_state<ServerRuntime>().tokens.list(ruvia::db(context), user.id);
     ruvia::array<TokenItem> response;
     response.reserve(items.size());
     for (const auto& token : items) {
@@ -48,7 +48,7 @@ ruvia::task<ruvia::http_response> TokenController::list(ruvia::context& context)
 }
 
 ruvia::task<ruvia::http_response> TokenController::create(ruvia::context& context, const CreateTokenRequest& body) {
-    const auto& user = context.request_state<UserIdentity>();
+    const auto& user = context.state().get<UserIdentity>();
     std::vector<std::string> scopes;
     for (const auto& s : body.get<"scopes">()) {
         scopes.emplace_back(s.view());
@@ -60,7 +60,7 @@ ruvia::task<ruvia::http_response> TokenController::create(ruvia::context& contex
         }
     }
     const auto created = co_await context.worker_state<ServerRuntime>().tokens.create(
-        context.db(), user.id, textValue(body.get<"name">()), std::move(scopes), std::move(deviceIds), body.get<"expires_in_days">());
+        ruvia::db(context), user.id, textValue(body.get<"name">()), std::move(scopes), std::move(deviceIds), body.get<"expires_in_days">());
     if (!created) {
         if (created.error() == TokenCreateError::kLimitReached) {
             co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "token_limit", .message_ = "API token limit reached"});
@@ -85,8 +85,8 @@ ruvia::task<ruvia::http_response> TokenController::create(ruvia::context& contex
 }
 
 ruvia::task<ruvia::http_response> TokenController::revoke(ruvia::context& context, const RevokeTokenRequest& body) {
-    const auto& user = context.request_state<UserIdentity>();
-    const bool ok = co_await context.worker_state<ServerRuntime>().tokens.revoke(context.db(), user.id, textValue(body.get<"id">()));
+    const auto& user = context.state().get<UserIdentity>();
+    const bool ok = co_await context.worker_state<ServerRuntime>().tokens.revoke(ruvia::db(context), user.id, textValue(body.get<"id">()));
     if (!ok) {
         co_return context.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Token not found"});
     }

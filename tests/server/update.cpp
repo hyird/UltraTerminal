@@ -1,18 +1,18 @@
 #include <array>
-#include <blocking_pool.h>
 #include <chrono>
 #include <deque>
-#include <event_loop.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <task.h>
 #include <vector>
 
 #include <openssl/evp.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/task.h>
 
 #include "features/native/update.runtime.h"
 
@@ -42,13 +42,13 @@ std::string sha256Hex(std::string_view data) {
 
 struct FakeFrame {
     std::string data;
-    std::string_view payload() const noexcept { return data; }
+    std::string_view text() const noexcept { return data; }
 };
 
 struct FakeConnection {
     std::deque<FakeFrame> incoming;
     std::vector<std::string> outgoing;
-    ruvia::task<std::optional<FakeFrame>> read(std::chrono::milliseconds = {}) {
+    ruvia::task<std::optional<FakeFrame>> read(std::chrono::seconds) {
         if (incoming.empty()) {
             co_return std::nullopt;
         }
@@ -65,14 +65,9 @@ struct FakeConnection {
 struct FakeContext {
     ruvia::worker_ref worker;
     ultraterimal::server::ServerRuntime runtime;
-    ultraterimal::server::DeviceIdentity identity;
     template <typename T>
     T& worker_state() {
         return runtime;
-    }
-    template <typename T>
-    const T& request_state() const {
-        return identity;
     }
     template <typename Fn>
     auto run_blocking(Fn&& fn) {
@@ -85,7 +80,8 @@ ruvia::task<void> exercise(ruvia::worker_ref worker, std::filesystem::path relea
     server::ServerConfig cfg;
     cfg.agentReleaseDir = releaseDir;
     cfg.securityKey = std::string(64, 'k');
-    FakeContext ctx{worker, server::ServerRuntime(cfg), {"d-1111111111111111111111111111111111111111111111111111111111111111", {}}};
+    FakeContext ctx{worker, server::ServerRuntime(std::move(cfg))};
+    const std::string deviceId = "d-1111111111111111111111111111111111111111111111111111111111111111";
 
     const std::string winPayload(protocol::kUpdateChunkBytes + 512, 'W');
     const std::string winSha = sha256Hex(winPayload);
@@ -99,7 +95,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker, std::filesystem::path relea
         FakeConnection conn;
         conn.incoming.push_back({winUpdate.SerializeAsString()});
         conn.incoming.push_back({"verified"});
-        co_await server::serveAgentUpdateWithPlatform(ctx, conn, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
+        co_await server::serveAgentUpdateWithPlatform(ctx, conn, deviceId, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
             co_return std::string("windows-x64");
         });
         require(conn.outgoing.size() == 2, "Expected 2 chunks for Windows package");
@@ -122,7 +118,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker, std::filesystem::path relea
         wire::AgentUpdate bad = winUpdate;
         bad.set_version("9.9.9");
         conn.incoming.push_back({bad.SerializeAsString()});
-        co_await server::serveAgentUpdateWithPlatform(ctx, conn, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
+        co_await server::serveAgentUpdateWithPlatform(ctx, conn, deviceId, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
             co_return std::string("windows-x64");
         });
         require(conn.outgoing.empty(), "Mismatched version sent chunks");
@@ -132,7 +128,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker, std::filesystem::path relea
     {
         FakeConnection conn;
         conn.incoming.push_back({winUpdate.SerializeAsString()});
-        co_await server::serveAgentUpdateWithPlatform(ctx, conn, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
+        co_await server::serveAgentUpdateWithPlatform(ctx, conn, deviceId, [](const std::string&) -> ruvia::task<std::optional<std::string>> {
             co_return std::nullopt;
         });
         require(conn.outgoing.empty(), "Missing platform sent chunks");
@@ -153,8 +149,7 @@ int main() {
             std::ofstream manifest(tempDir / "windows-agent.json", std::ios::binary);
             manifest << "{\"file\":\"/assets/ultraterimal-agent-1.0.70.msi\",\"version\":\"1.0.70\",\"sha256\":\"" << sha256Hex(winPayload) << "\"}";
         }
-        ruvia::blocking_pool bp{{.thread_count_ = 1, .queue_capacity_ = 8}};
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = &bp});
+        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 8}});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker(), tempDir)).take_value();

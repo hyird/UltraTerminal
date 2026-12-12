@@ -1,12 +1,16 @@
 #pragma once
 
 #include <chrono>
+#include <concepts>
 #include <exception>
-#include <one_shot.h>
 #include <optional>
-#include <task.h>
 #include <tuple>
 #include <utility>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
+#include <ruvia/worker_timer.h>
 
 #include "common/task_scope.h"
 #include "config/server.runtime.h"
@@ -168,9 +172,9 @@ ruvia::task<void> watchChannel(Context& context, Connection& socket, ChannelStat
             }
             if (state.owner && Clock::now() >= nextAuthorization) {
                 auto& localRuntime = context.template worker_state<ServerRuntime>();
-                const bool authorized = co_await localRuntime.sessions.authorized(context.db(), state.authorization->sessionId);
+                const bool authorized = co_await localRuntime.sessions.authorized(ruvia::db(context), state.authorization->sessionId);
                 if (!authorized) {
-                    (void)co_await localRuntime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kPermissionRevoked);
+                    (void)co_await localRuntime.sessions.close(ruvia::db(context), state.authorization->userId, state.authorization->sessionId, SessionEnd::kPermissionRevoked);
                     closeChannelSession(state, DesktopCloseReason::kPermissionRevoked);
                     socket.abort();
                     co_return;
@@ -185,30 +189,32 @@ ruvia::task<void> watchChannel(Context& context, Connection& socket, ChannelStat
         socket.abort();
     }
 }
-template <typename Context, typename Connection>
-ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol::ChannelSource source, ChannelState& state, ruvia::task_scope& scope, std::optional<wire::ChannelPurpose> expectedPurpose) {
-    auto incoming = co_await socket.read();
-    if (!incoming || !incoming->binary() || incoming->payload().size() > protocol::kMaximumControlBytes) {
+template <typename Context, typename Connection, typename Identity>
+ruvia::task<void> exchangeChannel(Context& context, Connection& socket, const Identity& identity, ChannelState& state, ruvia::task_scope& scope, std::optional<wire::ChannelPurpose> expectedPurpose) {
+    auto first = co_await socket.read();
+    if (!first || !first->is_binary() || first->text().size() > protocol::kMaximumControlBytes) {
         co_return;
     }
-    auto open = protocol::decodeMessage(incoming->payload());
-    incoming.reset();
+    auto open = protocol::decodeMessage(first->text());
+    first.reset();
     if (!open || !open->has_channel_open() || open->sequence() != 1 || open->generation() || open->frame_id() || open->base_frame_id() ||
         !protocol::purposeMatches(wire::DESKTOP, open->channel_open().purpose()) || (expectedPurpose && open->channel_open().purpose() != *expectedPurpose)) {
         co_return;
     }
     auto& runtime = context.template worker_state<ServerRuntime>();
-    if (source == protocol::ChannelSource::kBrowser) {
-        state.authorization = co_await runtime.sessions.consumeBrowser(context.db(), context.template request_state<UserIdentity>(), open->session_id(), open->channel_id(), open->channel_open().purpose(), open->channel_open().ticket());
+    if constexpr (std::same_as<Identity, UserIdentity>) {
+        state.source = protocol::ChannelSource::kBrowser;
+        state.authorization = co_await runtime.sessions.consumeBrowser(ruvia::db(context), identity, open->session_id(), open->channel_id(), open->channel_open().purpose(), open->channel_open().ticket());
     } else {
-        state.authorization = co_await runtime.sessions.consumeAgent(context.db(), context.template request_state<DeviceIdentity>(), open->session_id(), open->channel_id(), open->channel_open().purpose(), open->channel_open().ticket());
+        state.source = protocol::ChannelSource::kAgent;
+        state.authorization = co_await runtime.sessions.consumeAgent(ruvia::db(context), identity, open->session_id(), open->channel_id(), open->channel_open().purpose(), open->channel_open().ticket());
     }
     open->Clear(); // The live runtime does not retain bearer tickets.
     if (!state.authorization || scope.stop_requested()) {
         co_return;
     }
     state.sessionWorker = resolveWebWorker(state.authorization->sessionId);
-    const auto attachLocal = [auth = *state.authorization, source, ioWorker = context.worker()](ServerRuntime& targetRuntime, const ruvia::worker_ref& ownerWorker) {
+    const auto attachLocal = [auth = *state.authorization, source = state.source, ioWorker = context.worker()](ServerRuntime& targetRuntime, const ruvia::worker_ref& ownerWorker) {
         auto found = targetRuntime.desktopSessions.find(auth.sessionId);
         std::shared_ptr<DesktopSession> session;
         bool owner = false;
@@ -252,16 +258,16 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
     state.deadline = Clock::now() + std::chrono::seconds(60);
     scope.spawn(writeChannel(socket, state, scope));
     while (true) {
-        incoming = co_await socket.read();
+        auto incoming = co_await socket.read();
         if (!incoming) {
             closeChannelSession(state, DesktopCloseReason::kPeerClosed);
             break;
         }
-        if (!incoming->binary()) {
+        if (!incoming->is_binary()) {
             closeChannelSession(state, DesktopCloseReason::kPeerNonBinary);
             break;
         }
-        auto decoded = protocol::decodeMessageForRelay(incoming->payload());
+        auto decoded = protocol::decodeMessageForRelay(incoming->text());
         if (!decoded) {
             closeChannelSession(state, DesktopCloseReason::kMalformedMessage);
             break;
@@ -270,7 +276,8 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
         if constexpr (requires { incoming->takeBytes(); }) {
             rawBytes = incoming->takeBytes();
         } else {
-            rawBytes.assign(incoming->payload());
+            // A WebSocket read borrows the receive buffer; the relay queue needs ownership.
+            rawBytes.assign(incoming->text());
         }
         incoming.reset();
         if (!(co_await forwardToSession(context.worker(), state, std::move(decoded->message), std::move(rawBytes), decoded->omittedPayloadBytes, scope.token()))) {
@@ -278,29 +285,29 @@ ruvia::task<void> exchangeChannel(Context& context, Connection& socket, protocol
         }
     }
 }
-template <typename Context, typename Connection>
-ruvia::task<void> channel(Context& context, Connection& socket, protocol::ChannelSource source, std::optional<wire::ChannelPurpose> expectedPurpose = std::nullopt) {
-    ChannelState state;
-    state.source = source;
+} // namespace detail
+template <typename Context, typename Connection, typename Identity>
+ruvia::task<void> runDesktopChannel(Context& context, Connection& socket, const Identity& identity, std::optional<wire::ChannelPurpose> expectedPurpose = std::nullopt) {
+    detail::ChannelState state;
     co_await runTaskScope(
         context.worker(),
         [&](ruvia::task_scope& scope) -> ruvia::task<void> {
-            scope.spawn(watchChannel(context, socket, state, scope));
+            scope.spawn(detail::watchChannel(context, socket, state, scope));
             try {
-                co_await exchangeChannel(context, socket, source, state, scope, expectedPurpose);
+                co_await detail::exchangeChannel(context, socket, identity, state, scope, expectedPurpose);
             } catch (const std::exception&) {
                 if (state.session) {
-                    closeChannelSession(state, DesktopCloseReason::kReadFailed);
+                    detail::closeChannelSession(state, DesktopCloseReason::kReadFailed);
                 }
             }
             if (state.session) {
-                closeChannelSession(state, DesktopCloseReason::kPeerClosed);
+                detail::closeChannelSession(state, DesktopCloseReason::kPeerClosed);
             }
             socket.abort();
         },
         [&] {
             if (state.session) {
-                closeChannelSession(state, DesktopCloseReason::kReadFailed);
+                detail::closeChannelSession(state, DesktopCloseReason::kReadFailed);
             }
             socket.abort();
         });
@@ -308,7 +315,7 @@ ruvia::task<void> channel(Context& context, Connection& socket, protocol::Channe
         auto& runtime = context.template worker_state<ServerRuntime>();
         if (state.owner || !state.endpoint) {
             try {
-                (void)co_await runtime.sessions.close(context.db(), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
+                (void)co_await runtime.sessions.close(ruvia::db(context), state.authorization->userId, state.authorization->sessionId, SessionEnd::kFailure);
             } catch (const std::exception&) {
                 // A later permission check, reconnect or gateway recovery closes the persisted session.
             }
@@ -320,10 +327,5 @@ ruvia::task<void> channel(Context& context, Connection& socket, protocol::Channe
             sendDeviceSessionClose(runtime, state.authorization->deviceId, state.authorization->sessionId, "channel_closed");
         }
     }
-}
-} // namespace detail
-template <typename Context, typename Connection>
-ruvia::task<void> runDesktopChannel(Context& context, Connection& socket, protocol::ChannelSource source, std::optional<wire::ChannelPurpose> expectedPurpose = std::nullopt) {
-    co_await detail::channel(context, socket, source, expectedPurpose);
 }
 } // namespace ultraterimal::server

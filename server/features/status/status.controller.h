@@ -1,6 +1,6 @@
 #pragma once
-#include <controller.h>
-#include <task.h>
+#include <ruvia/controller.h>
+#include <ruvia/task.h>
 
 #include "middleware/authentication.h"
 namespace ultraterimal::server {
@@ -11,6 +11,6 @@ class StatusController final {
     RUVIA_GET_WS("/events", events, BrowserOrigin, UserAuthentication);
     RUVIA_ROUTES_END
   private:
-    ruvia::task<void> events(ruvia::context& context);
+    ruvia::task<void> events(ruvia::upgraded_context& context, ruvia::websocket& socket);
 };
 } // namespace ultraterimal::server

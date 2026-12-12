@@ -1,11 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
-#include <model.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/model_schema.h>
 
 #include "common/http.h"
 #include "modules/identity/identity.types.h"

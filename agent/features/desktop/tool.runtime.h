@@ -1,8 +1,9 @@
 #pragma once
 #include <asio/awaitable.hpp>
-#include <event_loop.h>
 #include <filesystem>
 #include <optional>
+
+#include <ruvia/event_loop.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/automation.protocol.h"

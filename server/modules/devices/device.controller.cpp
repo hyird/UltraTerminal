@@ -30,8 +30,8 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
     try {
         const auto device = textValue(body.get<"device_id">());
         auto& runtime = context.worker_state<ServerRuntime>();
-        const auto user = context.request_state<UserIdentity>().id;
-        const auto found = co_await runtime.devices.find(context.db(), user, device);
+        const auto& user = context.state().get<UserIdentity>().id;
+        const auto found = co_await runtime.devices.find(ruvia::db(context), user, device);
         if (!found || !found->canManage) {
             co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can update its Agent"});
         }
@@ -68,21 +68,21 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
     }
 }
 ruvia::task<ruvia::http_response> DeviceInstallerController::script(ruvia::context& context) {
-    context.policy().header("Cache-Control", "no-store");
-    co_return context.text(kWindowsInstallScript);
+    context.response_policy().header("Cache-Control", "no-store");
+    co_return context.text(ruvia::static_text(kWindowsInstallScript));
 }
 ruvia::task<ruvia::http_response> DeviceInstallerController::linuxScript(ruvia::context& context) {
-    context.policy().header("Cache-Control", "no-store");
-    co_return context.text(kLinuxInstallScript);
+    context.response_policy().header("Cache-Control", "no-store");
+    co_return context.text(ruvia::static_text(kLinuxInstallScript));
 }
 ruvia::task<ruvia::http_response> DeviceController::install(ruvia::context& context) {
-    context.policy().header("Cache-Control", "no-store");
-    context.policy().header("Referrer-Policy", "no-referrer");
+    context.response_policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Referrer-Policy", "no-referrer");
     const auto code = std::string(context.request().query("code").value_or(""));
     const auto repair = std::string(context.request().query("device").value_or(""));
     std::optional<std::string> device;
     if (!code.empty() && repair.empty()) {
-        device = co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(context.db(), code);
+        device = co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(ruvia::db(context), code);
     } else if (code.empty() && repair.starts_with("d-") && validToken(std::string_view(repair).substr(2))) {
         // Repair carries no enrollment capability; the installer requires this
         // exact identity and its existing DPAPI credential on the local machine.
@@ -96,13 +96,13 @@ ruvia::task<ruvia::http_response> DeviceController::install(ruvia::context& cont
     co_return context.text(std::move(script));
 }
 ruvia::task<ruvia::http_response> DeviceController::installSh(ruvia::context& context) {
-    context.policy().header("Cache-Control", "no-store");
-    context.policy().header("Referrer-Policy", "no-referrer");
+    context.response_policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Referrer-Policy", "no-referrer");
     const auto code = std::string(context.request().query("code").value_or(""));
     const auto repair = std::string(context.request().query("device").value_or(""));
     std::optional<std::string> device;
     if (!code.empty() && repair.empty()) {
-        device = co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(context.db(), code);
+        device = co_await context.worker_state<ServerRuntime>().devices.enrollmentDevice(ruvia::db(context), code);
     } else if (code.empty() && repair.starts_with("d-") && validToken(std::string_view(repair).substr(2))) {
         device = repair;
     }
@@ -123,7 +123,7 @@ ruvia::task<ruvia::http_response> DeviceController::installManifest(ruvia::conte
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const bool authorized = co_await authorizeInstallerRequest(runtime.devices, context.db(), device, code, credential);
+    const bool authorized = co_await authorizeInstallerRequest(runtime.devices, ruvia::db(context), device, code, credential);
     if (!authorized) {
         co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
@@ -157,7 +157,7 @@ ruvia::task<ruvia::http_response> DeviceController::installPackage(ruvia::contex
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const bool authorized = co_await authorizeInstallerRequest(runtime.devices, context.db(), device, code, credential);
+    const bool authorized = co_await authorizeInstallerRequest(runtime.devices, ruvia::db(context), device, code, credential);
     if (!authorized) {
         co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
@@ -172,14 +172,14 @@ ruvia::task<ruvia::http_response> DeviceController::installPackage(ruvia::contex
     if (release->update.size() == 0 || release->update.size() > 64ull * 1024 * 1024) {
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Agent package size exceeds limit"});
     }
-    context.policy().header("Cache-Control", "no-store");
+    context.response_policy().header("Cache-Control", "no-store");
     co_return co_await context.file({.path_ = release->file, .content_type_ = "application/octet-stream"});
 }
 ruvia::task<ruvia::http_response> DeviceController::rename(ruvia::context& context, const DeviceRenameRequest& body) {
     const auto device = textValue(body.get<"device_id">());
     const auto name = textValue(body.get<"name">());
     auto& runtime = context.worker_state<ServerRuntime>();
-    const bool updated = co_await runtime.devices.rename(context.db(), context.request_state<UserIdentity>().id, device, name);
+    const bool updated = co_await runtime.devices.rename(ruvia::db(context), context.state().get<UserIdentity>().id, device, name);
     if (!updated) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can rename an active device"});
     }
@@ -192,8 +192,8 @@ ruvia::task<ruvia::http_response> DeviceController::transferOwner(ruvia::context
     const auto device = textValue(body.get<"device_id">());
     const auto owner = textValue(body.get<"owner_id">());
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>();
-    const auto db = context.db();
+    const auto& user = context.state().get<UserIdentity>();
+    const auto db = ruvia::db(context);
     const bool transferred = user.role == "admin" && (co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"current_password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context)) && (co_await runtime.devices.transferOwner(db, user.id, device, owner));
     if (!transferred) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "owner_transfer_rejected", .message_ = "Owner transfer rejected"});
@@ -208,8 +208,8 @@ ruvia::task<ruvia::http_response> DeviceController::transferOwner(ruvia::context
 ruvia::task<ruvia::http_response> DeviceController::remove(ruvia::context& context, const DeviceIdRequest& body) {
     const auto device = textValue(body.get<"device_id">());
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
-    const bool removed = co_await runtime.devices.remove(db, context.request_state<UserIdentity>().id, device);
+    const auto db = ruvia::db(context);
+    const bool removed = co_await runtime.devices.remove(db, context.state().get<UserIdentity>().id, device);
     if (!removed) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can delete a device"});
     }
@@ -246,8 +246,8 @@ ruvia::task<ruvia::http_response> DeviceController::windowsLogin(ruvia::context&
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid Windows credential operation"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto db = context.db();
-    const bool allowed = co_await runtime.devices.canConfigureWindowsLogin(db, context.request_state<UserIdentity>().id, device);
+    const auto db = ruvia::db(context);
+    const bool allowed = co_await runtime.devices.canConfigureWindowsLogin(db, context.state().get<UserIdentity>().id, device);
     if (!allowed) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Windows credential configuration requires control permission"});
     }
@@ -256,7 +256,7 @@ ruvia::task<ruvia::http_response> DeviceController::windowsLogin(ruvia::context&
         co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or does not support Windows credentials"});
     }
     auto result = co_await requestDeviceWindowsLogin(context.worker(), runtime, device, std::move(request));
-    co_await runtime.devices.auditWindowsLogin(db, context.request_state<UserIdentity>().id, device, action, result && result->success());
+    co_await runtime.devices.auditWindowsLogin(db, context.state().get<UserIdentity>().id, device, action, result && result->success());
     if (!result || !result->success()) {
         co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "agent_settings_failed", .message_ = "Agent could not complete the credential operation; read the saved state before retrying"});
     }
@@ -266,7 +266,7 @@ ruvia::task<ruvia::http_response> DeviceController::windowsLogin(ruvia::context&
 }
 ruvia::task<ruvia::http_response> DeviceController::restartPermissionStatus(ruvia::context& context, const RestartPermissionQuery& query) {
     const auto device = textValue(query.get<"deviceId">());
-    const auto allowed = co_await context.worker_state<ServerRuntime>().devices.systemRestartPermission(context.db(), context.request_state<UserIdentity>().id, device);
+    const auto allowed = co_await context.worker_state<ServerRuntime>().devices.systemRestartPermission(ruvia::db(context), context.state().get<UserIdentity>().id, device);
     if (!allowed) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can read restart permission"});
     }
@@ -278,8 +278,8 @@ ruvia::task<ruvia::http_response> DeviceController::restart(ruvia::context& cont
     const auto device = textValue(body.get<"deviceId">());
     const auto key = textValue(body.get<"idempotencyKey">());
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto user = context.request_state<UserIdentity>().id;
-    const auto db = context.db();
+    const auto& user = context.state().get<UserIdentity>().id;
+    const auto db = ruvia::db(context);
     auto operation = co_await runtime.devices.restartByIdempotencyKey(db, user, device, key);
     bool dispatchNew = false;
     if (!operation) {
@@ -321,7 +321,7 @@ ruvia::task<ruvia::http_response> DeviceController::restart(ruvia::context& cont
 }
 ruvia::task<ruvia::http_response> DeviceController::restartStatus(ruvia::context& context) {
     const auto id = std::string(context.request().param("id").value_or(""));
-    const auto operation = co_await context.worker_state<ServerRuntime>().devices.restart(context.db(), context.request_state<UserIdentity>().id, id);
+    const auto operation = co_await context.worker_state<ServerRuntime>().devices.restart(ruvia::db(context), context.state().get<UserIdentity>().id, id);
     if (!operation) {
         co_return context.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Restart operation not found"});
     }
@@ -341,11 +341,11 @@ ruvia::task<ruvia::http_response> DeviceController::enrollment(ruvia::context& c
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto storedPlatform = co_await runtime.devices.platform(context.db(), id);
+    const auto storedPlatform = co_await runtime.devices.platform(ruvia::db(context), id);
     if (storedPlatform && *storedPlatform != requestedPlatform) {
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "platform_mismatch", .message_ = "Requested platform does not match device platform"});
     }
-    const auto code = co_await runtime.devices.createEnrollment(context.db(), context.request_state<UserIdentity>().id, id);
+    const auto code = co_await runtime.devices.createEnrollment(ruvia::db(context), context.state().get<UserIdentity>().id, id);
     if (!code) {
         if (code.error() == EnrollmentCreateError::kLimitReached) {
             co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "enrollment_limit", .message_ = "Active enrollment code limit reached"});
@@ -370,7 +370,7 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
         co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto created = co_await runtime.devices.createDevice(context.db(), context.request_state<UserIdentity>().id, name, platform);
+    const auto created = co_await runtime.devices.createDevice(ruvia::db(context), context.state().get<UserIdentity>().id, name, platform);
     if (!created) {
         if (created.error() == DeviceCreateError::kDeviceLimitReached) {
             co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_limit", .message_ = "Device limit reached"});
@@ -381,7 +381,7 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "User account unavailable"});
     }
     const auto& device = *created;
-    publishClusterStatus(runtime, "v:" + device.id + ":" + context.request_state<UserIdentity>().id);
+    publishClusterStatus(runtime, "v:" + device.id + ":" + context.state().get<UserIdentity>().id);
     DeviceCreateResponse response;
     response.set<"id">(device.id)
         .set<"name">(device.name)
@@ -401,7 +401,7 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
 }
 ruvia::task<ruvia::http_response> DeviceController::devices(ruvia::context& context) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto devices = co_await runtime.devices.list(context.db(), context.request_state<UserIdentity>().id);
+    const auto devices = co_await runtime.devices.list(ruvia::db(context), context.state().get<UserIdentity>().id);
     std::vector<std::string> deviceIds;
     deviceIds.reserve(devices.size());
     for (const auto& device : devices) {
@@ -443,7 +443,7 @@ ruvia::task<ruvia::http_response> DeviceController::devices(ruvia::context& cont
     co_return jsonResponse(context, response);
 }
 ruvia::task<ruvia::http_response> DeviceController::grants(ruvia::context& context) {
-    const auto result = co_await context.worker_state<ServerRuntime>().devices.grants(context.db(), context.request_state<UserIdentity>().id, std::string(context.request().param("id").value_or("")));
+    const auto result = co_await context.worker_state<ServerRuntime>().devices.grants(ruvia::db(context), context.state().get<UserIdentity>().id, std::string(context.request().param("id").value_or("")));
     if (!result) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Device owner or administrator required"});
     }
@@ -460,7 +460,7 @@ ruvia::task<ruvia::http_response> DeviceController::saveGrant(ruvia::context& co
     const bool connect = body.get<"connect">();
     const DeviceGrant grant{{}, textValue(body.get<"username">()), connect, connect, false, false, textValue(body.get<"verification_method">())};
     auto& runtime = context.worker_state<ServerRuntime>();
-    const bool ok = co_await runtime.devices.setGrant(context.db(), context.request_state<UserIdentity>().id, device, grant, body.get<"remove">());
+    const bool ok = co_await runtime.devices.setGrant(ruvia::db(context), context.state().get<UserIdentity>().id, device, grant, body.get<"remove">());
     if (!ok) {
         co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "grant_rejected", .message_ = "Grant rejected; check administrator or owner, target user and Telegram configuration"});
     }

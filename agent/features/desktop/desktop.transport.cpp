@@ -3,16 +3,16 @@
 #include <array>
 #include <asio/co_spawn.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
-#include <asio_bridge.h>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <limits>
-#include <one_shot.h>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/task.h>
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
@@ -21,78 +21,34 @@
 
 namespace ultraterimal::agent {
 namespace {
-template <typename T>
-struct CrossLoopOutcome {
-    using Value = std::conditional_t<std::is_void_v<T>, std::monostate, std::optional<T>>;
-    [[no_unique_address]] Value value{};
+// The submitted task owns the factory until its Asio operation completes.
+template <typename T, typename Fn>
+ruvia::task<T> runChannelOperation(ruvia::event_loop loop, Fn makeAwaitable) {
     std::exception_ptr failure;
-};
-template <typename T>
-struct CrossLoopGuard {
-    ruvia::one_shot_completion<CrossLoopOutcome<T>> completion;
-    explicit CrossLoopGuard(ruvia::one_shot_completion<CrossLoopOutcome<T>> target) noexcept : completion(std::move(target)) {}
-    CrossLoopGuard(const CrossLoopGuard&) = delete;
-    CrossLoopGuard& operator=(const CrossLoopGuard&) = delete;
-    CrossLoopGuard(CrossLoopGuard&&) noexcept = default;
-    CrossLoopGuard& operator=(CrossLoopGuard&&) = delete;
-    ~CrossLoopGuard() {
-        if (completion.valid()) {
-            CrossLoopOutcome<T> aborted;
-            aborted.failure = std::make_exception_ptr(std::runtime_error("Desktop transport loop stopped"));
-            (void)completion.complete(std::move(aborted));
-        }
+    auto result = co_await ruvia::async_asio<T>(loop.worker(), [&](auto done) {
+        asio::co_spawn(ruvia::asio_executor(loop), makeAwaitable(),
+                       [&failure, done = std::move(done)](std::exception_ptr error, auto... values) mutable {
+                           failure = std::move(error);
+                           done({}, std::move(values)...);
+                       });
+    });
+    if (failure) {
+        std::rethrow_exception(failure);
     }
-    void answer(CrossLoopOutcome<T> outcome) {
-        const auto target = std::move(completion);
-        (void)target.complete(std::move(outcome));
+    if constexpr (!std::is_void_v<T>) {
+        co_return std::move(result).take_value();
     }
-};
-template <typename T>
-ruvia::task<CrossLoopOutcome<T>> waitCrossLoop(ruvia::one_shot_receiver<CrossLoopOutcome<T>>& receiver) {
-    auto waited = co_await receiver.wait();
-    if (!waited.has_value()) {
-        CrossLoopOutcome<T> aborted;
-        aborted.failure = std::make_exception_ptr(std::runtime_error("Desktop caller loop stopped"));
-        co_return aborted;
-    }
-    co_return std::move(waited).take_value();
 }
 template <typename T, typename Fn>
 asio::awaitable<T> onLoop(ruvia::event_loop caller, ruvia::event_loop target, Fn makeAwaitable) {
     if (target.worker().is_current()) {
         co_return co_await makeAwaitable();
     }
-    auto [completion, receiver] = ruvia::make_one_shot<CrossLoopOutcome<T>>(caller.worker());
-    const auto executor = target.executor();
-    const auto posted = target.worker().post([executor, guard = CrossLoopGuard<T>(std::move(completion)), make = std::move(makeAwaitable)]() mutable {
-        if constexpr (std::is_void_v<T>) {
-            asio::co_spawn(executor, make(), [guard = std::move(guard)](std::exception_ptr error) mutable {
-                CrossLoopOutcome<void> outcome;
-                outcome.failure = std::move(error);
-                guard.answer(std::move(outcome));
-            });
-        } else {
-            asio::co_spawn(executor, make(), [guard = std::move(guard)](std::exception_ptr error, T result) mutable {
-                CrossLoopOutcome<T> outcome;
-                if (error) {
-                    outcome.failure = std::move(error);
-                } else {
-                    outcome.value.emplace(std::move(result));
-                }
-                guard.answer(std::move(outcome));
-            });
-        }
-    });
-    if (!posted.accepted()) {
+    auto submitted = target.submit(runChannelOperation<T>(target, std::move(makeAwaitable)));
+    if (!submitted.accepted()) {
         throw std::runtime_error("Desktop transport loop unavailable");
     }
-    auto outcome = co_await ruvia::as_awaitable(waitCrossLoop(receiver));
-    if (outcome.failure) {
-        std::rethrow_exception(outcome.failure);
-    }
-    if constexpr (!std::is_void_v<T>) {
-        co_return std::move(*outcome.value);
-    }
+    co_return co_await ruvia::as_awaitable(std::move(submitted).take_value().await(caller.worker()));
 }
 } // namespace
 struct DesktopTransport::State : std::enable_shared_from_this<State> {
@@ -100,7 +56,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     ruvia::event_loop inputLoop;
     ruvia::event_loop videoLoop;
     std::array<std::unique_ptr<DeviceTransport>, 2> sockets;
-    std::array<std::unique_ptr<ScopedDeadline>, 2> writeDeadlines;
+    std::array<ScopedDeadline, 2> writeDeadlines;
     std::array<std::string, 2> channelIds;
     std::array<std::string, 2> tickets;
     std::array<std::unique_ptr<protocol::DesktopChannelValidator>, 2> outgoing;
@@ -118,7 +74,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     std::atomic_bool browserRequestedContinuous{false};
 
     State(ruvia::event_loop owner, ConnectionConfig config, const wire::Envelope& open, ruvia::event_loop input, ruvia::event_loop video)
-        : ownerLoop(std::move(owner)), inputLoop(input.valid() ? std::move(input) : ownerLoop), videoLoop(video.valid() ? std::move(video) : ownerLoop), deadline(ownerLoop.executor()) {
+        : ownerLoop(std::move(owner)), inputLoop(input.valid() ? std::move(input) : ownerLoop), videoLoop(video.valid() ? std::move(video) : ownerLoop) {
         if (!protocol::validateMessage(open) || !open.has_session_open() || open.session_open().kind() != wire::DESKTOP || !open.channel_id().empty()) {
             throw std::invalid_argument("Invalid desktop session grant");
         }
@@ -129,7 +85,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             channelIds[slot] = grant.channel_id();
             tickets[slot] = grant.ticket();
             sockets[slot] = std::make_unique<DeviceTransport>(slotLoop, config, protocol::kMaximumMessageBytes, wire::NativeConnect::DESKTOP_CHANNEL);
-            writeDeadlines[slot] = std::make_unique<ScopedDeadline>(slotLoop.executor());
             outgoing[slot] = std::make_unique<protocol::DesktopChannelValidator>(protocol::DesktopChannelBinding{sessionId, grant.channel_id(), grant.purpose(), protocol::ChannelSource::kAgent, open.session_open().write_control()});
         }
         incoming = std::make_unique<protocol::DesktopChannelValidator>(protocol::DesktopChannelBinding{sessionId, channelIds[0], wire::DESKTOP_INPUT, protocol::ChannelSource::kBrowser, open.session_open().write_control()});
@@ -147,9 +102,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
         if (sockets[slot]) {
             sockets[slot]->cancel();
         }
-        if (writeDeadlines[slot]) {
-            writeDeadlines[slot]->disarm();
-        }
+        writeDeadlines[slot].disarm();
         tickets[slot].clear();
     }
     void cancel() {
@@ -269,7 +222,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (!encoded) {
                 throw std::runtime_error("Cannot encode desktop message");
             }
-            self->writeDeadlines[slot]->arm(std::chrono::seconds(60), [weak = self->weak_from_this()] {
+            self->writeDeadlines[slot].arm(std::chrono::seconds(60), [weak = self->weak_from_this()] {
                 if (auto state = weak.lock(); state && state->ready.load(std::memory_order_acquire)) {
                     state->cancel();
                 }
@@ -277,7 +230,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             const auto started = std::chrono::steady_clock::now();
             co_await self->sockets[slot]->sendFramed(std::move(*encoded));
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
-            self->writeDeadlines[slot]->disarm();
+            self->writeDeadlines[slot].disarm();
             co_return elapsed;
         } catch (...) {
             self->cancel();

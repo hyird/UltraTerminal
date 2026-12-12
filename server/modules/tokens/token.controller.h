@@ -1,17 +1,18 @@
 #pragma once
-#include <controller.h>
-#include <middleware.h>
-#include <model_binding.h>
-#include <security_middleware.h>
-#include <task.h>
+#include <ruvia/controller.h>
+#include <ruvia/middleware.h>
+#include <ruvia/model_binding.h>
+#include <ruvia/rate_limiting.h>
+#include <ruvia/task.h>
 
 #include "middleware/authentication.h"
+#include "middleware/csrf.h"
 #include "modules/tokens/token.types.h"
 
 namespace ultraterimal::server {
 class TokenController final {
   public:
-    RUVIA_CONTROLLER_GROUP("/api", ruvia::csrf_middleware)
+    RUVIA_CONTROLLER_GROUP("/api", BrowserCsrf)
     RUVIA_ROUTES_BEGIN(TokenController)
     RUVIA_GET("/tokens", list, UserAuthentication);
     RUVIA_POST("/tokens/create", create, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<CreateTokenRequest>);

@@ -1,17 +1,18 @@
 #pragma once
 #include <array>
 #include <atomic>
-#include <channel.h>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <one_shot.h>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <task.h>
 #include <utility>
+
+#include <ruvia/channel.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
 
 #include "desktop_diagnostics.types.h"
 #include "modules/sessions/session.types.h"

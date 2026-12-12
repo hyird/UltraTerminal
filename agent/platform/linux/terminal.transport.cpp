@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/asio_bridge.h>
+
 #include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -132,7 +134,7 @@ void scheduleBoundedReap(ruvia::event_loop loop, pid_t target) noexcept {
             forceReapChild(target);
             return;
         }
-        auto startReap = [executor = loop.executor(), target]() noexcept {
+        auto startReap = [executor = ruvia::asio_executor(loop), target]() noexcept {
             try {
                 auto state = std::make_shared<ReapState>(executor, target);
                 state->poll();
@@ -155,7 +157,7 @@ void scheduleBoundedReap(ruvia::event_loop loop, pid_t target) noexcept {
 class LinuxTerminal final : public PlatformTerminal {
   public:
     LinuxTerminal(ruvia::event_loop loop, std::string shellPath, std::vector<std::string> shellArgs, std::string homeDir)
-        : loop_(loop), pty_(loop.executor()) {
+        : loop_(loop), pty_(ruvia::asio_executor(loop)) {
         UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC));
         if (!master) {
             throw std::system_error(errno, std::system_category(), "posix_openpt");
@@ -383,8 +385,7 @@ std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop loop
 }
 
 TerminalDiagnostic checkLocalTerminal() {
-    ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 4});
-    ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = &pool});
+    ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
     auto loop = loopPool.next_loop();
     LinuxTerminal terminal(loop, "/bin/sh", {"-c", "echo ULTRATERIMAL_CONPTY_OK"}, {});
     terminal.resize(100, 30);
@@ -393,7 +394,7 @@ TerminalDiagnostic checkLocalTerminal() {
     std::promise<void> done;
     auto doneFuture = done.get_future();
     asio::co_spawn(
-        loop.executor(),
+        ruvia::asio_executor(loop),
         [&]() -> asio::awaitable<void> {
             for (;;) {
                 auto chunk = co_await terminal.read();
@@ -421,9 +422,7 @@ TerminalDiagnostic checkLocalTerminal() {
     } else {
         terminal.close();
     }
-    loopPool.request_stop();
     loopPool.join();
-    pool.join();
     return {exitCode, output.find("ULTRATERIMAL_CONPTY_OK") != std::string::npos};
 }
 } // namespace ultraterimal::agent

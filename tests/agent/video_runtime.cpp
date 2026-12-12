@@ -1,18 +1,24 @@
+#include <algorithm>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
-#include <blocking_pool.h>
 #include <chrono>
-#include <event_loop.h>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 
 #include <windows.h>
 
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
+#include <ruvia/event_loop.h>
 #include <wels/codec_api.h>
 
 #include "features/desktop/video.runtime.h"
@@ -349,6 +355,7 @@ asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_tim
     }
     require(std::chrono::steady_clock::now() < stopDeadline, "Capture cancellation exceeded its completion deadline");
     require(!(co_await video.next(true)), "Stopped video runtime restarted capture");
+    co_await video.shutdown();
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -373,9 +380,10 @@ int main(int argc, char** argv) {
         agent::DesktopVideoRuntime video(attachment.loop(), blockingPool, 0, optimization ? 2 : 0);
         asio::steady_timer pulse(io);
         unsigned ticks = 0;
+        bool finished = false;
         std::function<void(std::error_code)> tick;
         tick = [&](std::error_code error) {
-            if (!error) {
+            if (!error && !finished) {
                 ++ticks;
                 pulse.expires_after(std::chrono::milliseconds(1));
                 pulse.async_wait(tick);
@@ -384,8 +392,9 @@ int main(int argc, char** argv) {
         pulse.expires_after(std::chrono::milliseconds(1));
         pulse.async_wait(tick);
         std::exception_ptr failure;
-        asio::co_spawn(attachment.loop().executor(), verify(video, pulse, ticks, changeResolution, optimization), [&](std::exception_ptr error) {
+        asio::co_spawn(ruvia::asio_executor(attachment.loop()), verify(video, pulse, ticks, changeResolution, optimization), [&](std::exception_ptr error) {
             failure = error;
+            finished = true;
             pulse.cancel();
             video.stop();
             attachment.request_stop();

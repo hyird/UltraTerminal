@@ -3,7 +3,8 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <task.h>
+
+#include <ruvia/task.h>
 
 #include "common/database.h"
 #include "common/log.h"
@@ -12,21 +13,14 @@
 
 namespace ultraterimal::server {
 template <typename Context, typename Connection, typename PlatformLookup>
-ruvia::task<void> serveAgentUpdateWithPlatform(Context& context, Connection& socket, PlatformLookup&& lookupPlatform) {
-    const auto first = co_await [&]() {
-        if constexpr (requires { socket.read(std::chrono::seconds(15)); }) {
-            return socket.read(std::chrono::seconds(15));
-        } else {
-            return socket.read();
-        }
-    }();
-    const auto parsed = protocol::parseBoundedProto<wire::AgentUpdate>(first ? first->payload() : std::string_view{}, 1024, true);
+ruvia::task<void> serveAgentUpdateWithPlatform(Context& context, Connection& socket, const std::string& deviceId, PlatformLookup&& lookupPlatform) {
+    const auto first = co_await socket.read(std::chrono::seconds(15));
+    const auto parsed = protocol::parseBoundedProto<wire::AgentUpdate>(first ? first->text() : std::string_view{}, 1024, true);
     if (!first || !parsed || !protocol::validUpdate(*parsed)) {
-        log::warn("agent_update_rejected reason=invalid_request present={} bytes={}", static_cast<bool>(first), first ? first->payload().size() : 0);
+        log::warn("agent_update_rejected reason=invalid_request present={} bytes={}", static_cast<bool>(first), first ? first->text().size() : 0);
         co_return;
     }
     const auto& requested = *parsed;
-    const auto& deviceId = context.template request_state<DeviceIdentity>().id;
     auto& runtime = context.template worker_state<ServerRuntime>();
     const auto platform = co_await lookupPlatform(deviceId);
     if (!platform) {
@@ -82,19 +76,15 @@ ruvia::task<void> serveAgentUpdateWithPlatform(Context& context, Connection& soc
     }
     log::info("agent_update_sent device_id={} version={} size={}", deviceId, requested.version(), requested.size());
     // Client verifies the complete package before acknowledging; keep the last write alive.
-    if constexpr (requires { socket.read(std::chrono::seconds(30)); }) {
-        (void)co_await socket.read(std::chrono::seconds(30));
-    } else {
-        (void)co_await socket.read();
-    }
+    (void)co_await socket.read(std::chrono::seconds(30));
 }
 
 template <typename Context, typename Connection>
-ruvia::task<void> serveAgentUpdate(Context& context, Connection& socket) {
+ruvia::task<void> serveAgentUpdate(Context& context, Connection& socket, const std::string& deviceId) {
     auto& runtime = context.template worker_state<ServerRuntime>();
-    const auto db = context.db();
-    co_await serveAgentUpdateWithPlatform(context, socket, [&runtime, db](const std::string& deviceId) {
-        return runtime.devices.platform(db, deviceId);
+    const auto db = ruvia::db(context);
+    co_await serveAgentUpdateWithPlatform(context, socket, deviceId, [&runtime, db](const std::string& id) {
+        return runtime.devices.platform(db, id);
     });
 }
 } // namespace ultraterimal::server

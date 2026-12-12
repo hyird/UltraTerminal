@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+#include <ruvia/stop_token.h>
+
 #include "platform/platform.transport.h"
 #include "platform/windows/handle.types.h"
 #include "platform/windows/win32_platform.transport.h"
@@ -247,7 +249,7 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request,
     if (cancelToken.stoppable()) {
         cancelEvent.reset(CreateEventW(nullptr, TRUE, cancelToken.stop_requested() ? TRUE : FALSE, nullptr));
     }
-    auto cancelCallback = cancelToken.register_callback([event = cancelEvent.get()] {
+    auto cancelCallback = cancelToken.register_callback([event = cancelEvent.get()]() noexcept {
         if (event) {
             (void)SetEvent(event);
         }

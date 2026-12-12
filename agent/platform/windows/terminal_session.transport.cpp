@@ -16,6 +16,7 @@
 #include <windows.h>
 
 #include <bcrypt.h>
+#include <ruvia/asio_bridge.h>
 #include <sddl.h>
 
 #include "platform/platform.transport.h"
@@ -205,7 +206,7 @@ class ScopedPseudoConsole {
 class WindowsTerminal final : public PlatformTerminal {
   public:
     explicit WindowsTerminal(ruvia::event_loop loop)
-        : input_(loop.executor()), output_(loop.executor()) {
+        : input_(ruvia::asio_executor(loop)), output_(ruvia::asio_executor(loop)) {
         const auto kernel = GetModuleHandleW(L"kernel32.dll");
         create_ = reinterpret_cast<decltype(&CreatePseudoConsole)>(GetProcAddress(kernel, "CreatePseudoConsole"));
         resize_ = reinterpret_cast<decltype(&ResizePseudoConsole)>(GetProcAddress(kernel, "ResizePseudoConsole"));
@@ -337,7 +338,7 @@ class WindowsTerminal final : public PlatformTerminal {
 class WinptyTerminal final : public PlatformTerminal {
   public:
     explicit WinptyTerminal(ruvia::event_loop loop)
-        : input_(loop.executor()), output_(loop.executor()) {
+        : input_(ruvia::asio_executor(loop)), output_(ruvia::asio_executor(loop)) {
         WinptyError error;
         std::unique_ptr<winpty_config_t, WinptyConfigDeleter> config(winpty_config_new(0, error.put()));
         if (!config) {

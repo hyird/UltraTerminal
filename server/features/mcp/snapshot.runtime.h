@@ -2,11 +2,12 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <one_shot.h>
 #include <optional>
 #include <string>
-#include <task.h>
 #include <unordered_map>
+
+#include <ruvia/one_shot.h>
+#include <ruvia/task.h>
 
 #include "ultraterimal/protocol/automation.protocol.h"
 
@@ -61,19 +62,13 @@ class DesktopSnapshotHub {
     std::unordered_map<std::string, std::shared_ptr<DesktopSnapshotWaiter>> pending_;
 };
 
-template <typename Context, typename Connection>
-ruvia::task<void> serveDesktopSnapshot(Context&, Connection& socket, DesktopSnapshotHub& hub, const std::string& deviceId) {
-    const auto msg = co_await [&]() {
-        if constexpr (requires { socket.read(std::chrono::seconds(20)); }) {
-            return socket.read(std::chrono::seconds(20));
-        } else {
-            return socket.read();
-        }
-    }();
-    if (!msg || !msg->binary()) {
+template <typename Connection>
+ruvia::task<void> serveDesktopSnapshot(Connection& socket, DesktopSnapshotHub& hub, const std::string& deviceId) {
+    const auto msg = co_await socket.read(std::chrono::seconds(20));
+    if (!msg || !msg->is_binary()) {
         co_return;
     }
-    auto parsed = protocol::decodeDesktopSnapshotResult(msg->payload());
+    auto parsed = protocol::decodeDesktopSnapshotResult(msg->text());
     if (!parsed) {
         co_return;
     }

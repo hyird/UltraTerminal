@@ -1,13 +1,13 @@
 #include "features/desktop/tool.runtime.h"
 
-#include <asio/redirect_error.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <utility>
+
+#include <ruvia/asio_bridge.h>
+#include <ruvia/blocking_pool.h>
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
@@ -32,44 +32,36 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
     if (desktopExecutable.empty()) {
         throw std::runtime_error("Desktop tool executable unavailable");
     }
-    auto resources = std::make_shared<ToolResources>(((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [executor = loop.executor(), executable = desktopExecutable] {
-                                                          const auto selected = currentDesktopSession();
-                                                          if (!selected || selected == 0xffffffff) {
-                                                              throw std::runtime_error("No active desktop session");
-                                                          }
-                                                          DesktopIdentity identity(selected);
-                                                          ToolResources out;
-                                                          out.sessionId = identity.session();
-                                                          out.pipe = std::make_unique<NamedPipeTransport>(executor, identity.pipeSid());
-                                                          out.child = std::make_unique<DesktopProcess>(executor, identity, executable, out.pipe->name(), DesktopWorkerRole::kTool);
-                                                          return out;
-                                                      }))).take_value()));
-
-    auto alive = std::make_shared<bool>(true);
-    auto timedOut = std::make_shared<bool>(false);
-    asio::steady_timer deadline(loop.executor());
-    deadline.expires_after(std::chrono::seconds(15));
-    deadline.async_wait([resources, alive, timedOut](std::error_code error) {
-        if (!error && *alive) {
-            *timedOut = true;
-            if (resources->pipe) {
-                resources->pipe->cancel();
-            }
-            if (resources->child) {
-                try {
-                    resources->child->terminate();
-                } catch (...) {
-                }
-            }
+    auto launch = ruvia::run_blocking_joined(loop.worker(), [executor = ruvia::asio_executor(loop), executable = desktopExecutable] {
+        const auto selected = currentDesktopSession();
+        if (!selected || selected == 0xffffffff) {
+            throw std::runtime_error("No active desktop session");
+        }
+        DesktopIdentity identity(selected);
+        ToolResources out;
+        out.sessionId = identity.session();
+        out.pipe = std::make_unique<NamedPipeTransport>(executor, identity.pipeSid());
+        out.child = std::make_unique<DesktopProcess>(executor, identity, executable, out.pipe->name(), DesktopWorkerRole::kTool);
+        return out;
+    });
+    auto resources = (co_await ruvia::as_awaitable(std::move(launch))).take_value();
+    bool timedOut = false;
+    ScopedDeadline deadline;
+    deadline.arm(std::chrono::seconds(15), [&resources, &timedOut] {
+        timedOut = true;
+        resources.pipe->cancel();
+        try {
+            resources.child->terminate();
+        } catch (...) {
         }
     });
 
     wire::DesktopToolMessage reply;
     std::exception_ptr failure;
     try {
-        co_await resources->pipe->accept(resources->child->id(), resources->sessionId);
-        co_await resources->pipe->send(request.SerializeAsString());
-        const auto rawReply = co_await resources->pipe->receive();
+        co_await resources.pipe->accept(resources.child->id(), resources.sessionId);
+        co_await resources.pipe->send(request.SerializeAsString());
+        const auto rawReply = co_await resources.pipe->receive();
         auto decoded = protocol::decodeDesktopToolMessage(rawReply);
         if (!decoded) {
             throw std::runtime_error("Invalid desktop tool reply");
@@ -79,31 +71,22 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
         failure = std::current_exception();
     }
 
-    *alive = false;
-    deadline.cancel();
-    resources->pipe->cancel();
-    resources->pipe.reset();
-    if (resources->child) {
-        auto reapAlive = std::make_shared<bool>(true);
-        asio::steady_timer reapGrace(loop.executor());
-        reapGrace.expires_after(std::chrono::seconds(2));
-        reapGrace.async_wait([resources, reapAlive](std::error_code error) {
-            if (!error && *reapAlive && resources->child) {
-                try {
-                    resources->child->terminate();
-                } catch (...) {
-                }
-            }
-        });
+    deadline.disarm();
+    resources.pipe->cancel();
+    resources.pipe.reset();
+    deadline.arm(std::chrono::seconds(2), [&resources] {
         try {
-            (void)co_await resources->child->wait();
+            resources.child->terminate();
         } catch (...) {
         }
-        *reapAlive = false;
-        reapGrace.cancel();
-        resources->child.reset();
+    });
+    try {
+        (void)co_await resources.child->wait();
+    } catch (...) {
     }
-    if (*timedOut) {
+    deadline.disarm();
+    resources.child.reset();
+    if (timedOut) {
         throw DesktopToolTimeoutError{};
     }
     if (failure) {
@@ -143,15 +126,15 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
     }
 
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumSnapshotBytes + 4096, wire::NativeConnect::DESKTOP_SNAPSHOT);
-    ScopedDeadline deadline(loop.executor());
+    ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(20), [transport] {
         transport->cancel();
     });
     try {
-        const auto credential = ((co_await ruvia::as_awaitable(ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
-                                     return loadCredential(file);
-                                 }))).take_value());
-        co_await transport->connect(credential);
+        auto credential = ruvia::run_blocking(loop.worker(), [file = config.credentialFile] {
+            return loadCredential(file);
+        });
+        co_await transport->connect((co_await ruvia::as_awaitable(std::move(credential))).take_value());
         co_await transport->send(result.SerializeAsString());
         deadline.disarm();
         co_await transport->close();

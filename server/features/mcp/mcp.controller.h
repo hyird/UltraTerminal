@@ -1,7 +1,7 @@
 #pragma once
-#include <controller.h>
-#include <security_middleware.h>
-#include <task.h>
+#include <ruvia/controller.h>
+#include <ruvia/security_middleware.h>
+#include <ruvia/task.h>
 
 #include "middleware/authentication.h"
 

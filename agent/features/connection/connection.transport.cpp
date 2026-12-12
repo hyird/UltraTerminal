@@ -14,7 +14,7 @@ struct DeviceTransport::State : std::enable_shared_from_this<State> {
     ScopedDeadline deadline;
     bool started = false, connected = false, cancelled = false;
     State(ruvia::event_loop loop, const ConnectionConfig& settings, std::size_t maximum, wire::NativeConnect::Purpose use)
-        : config(settings), purpose(use), deadline(loop.executor()) {
+        : config(settings), purpose(use) {
         native = std::make_unique<NativeTransport>(loop, config, maximum);
     }
     void cancel() {

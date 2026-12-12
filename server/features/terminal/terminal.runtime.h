@@ -1,11 +1,12 @@
 #pragma once
 #include <array>
 #include <atomic>
-#include <channel.h>
 #include <cstddef>
 #include <memory>
 #include <string>
-#include <task.h>
+
+#include <ruvia/channel.h>
+#include <ruvia/task.h>
 
 #include "modules/sessions/session.types.h"
 #include "ultraterimal/protocol/desktop.protocol.h"

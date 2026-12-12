@@ -138,71 +138,73 @@ ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::crea
         co_return std::unexpected(TokenCreateError::kInvalidInput);
     }
 
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto userRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", userId);
-    if (userRows.empty()) {
-        co_await tx.rollback();
-        co_return std::unexpected(TokenCreateError::kUserUnavailable);
-    }
-    const auto countRows = co_await tx.query("SELECT count(*) FROM api_tokens WHERE user_id=? AND revoked_at IS NULL", userId);
-    if (dbField<int>(countRows[0][0]) >= 50) {
-        co_await tx.rollback();
-        co_return std::unexpected(TokenCreateError::kLimitReached);
-    }
+    co_return co_await db.in_transaction([&userId, &name, &normalizedScopes, &normalizedDevices, &expiresInDays](ruvia::db_transaction& tx) -> ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> {
+        const auto userRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", userId);
+        if (userRows.empty()) {
+            co_await tx.rollback();
+            co_return std::unexpected(TokenCreateError::kUserUnavailable);
+        }
+        const auto countRows = co_await tx.query("SELECT count(*) FROM api_tokens WHERE user_id=? AND revoked_at IS NULL", userId);
+        if (dbField<int>(countRows[0][0]) >= 50) {
+            co_await tx.rollback();
+            co_return std::unexpected(TokenCreateError::kLimitReached);
+        }
 
-    const std::string tokenId = "tok-" + randomToken();
-    const std::string rawSecret = "utm_" + randomToken();
-    const std::string prefix = rawSecret.substr(0, 12);
-    const std::string hash = tokenHash(rawSecret);
-    const std::string scopesCsv = joinCsv(normalizedScopes);
-    const std::string devicesCsv = joinCsv(normalizedDevices);
+        const std::string tokenId = "tok-" + randomToken();
+        const std::string rawSecret = "utm_" + randomToken();
+        const std::string prefix = rawSecret.substr(0, 12);
+        const std::string hash = tokenHash(rawSecret);
+        const std::string scopesCsv = joinCsv(normalizedScopes);
+        const std::string devicesCsv = joinCsv(normalizedDevices);
 
-    const auto inserted = expiresInDays
-                              ? co_await tx.query(
-                                    "INSERT INTO api_tokens(id,user_id,name,token_prefix,token_hash,scopes,device_ids,expires_at) "
-                                    "VALUES(?,?,?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL ? DAY) "
-                                    "RETURNING DATE_FORMAT(expires_at,'%Y-%m-%dT%H:%i:%s.%fZ'),DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ')",
-                                    tokenId, userId, name, prefix, hash, scopesCsv, devicesCsv, *expiresInDays)
-                              : co_await tx.query(
-                                    "INSERT INTO api_tokens(id,user_id,name,token_prefix,token_hash,scopes,device_ids,expires_at) "
-                                    "VALUES(?,?,?,?,?,?,?,NULL) "
-                                    "RETURNING DATE_FORMAT(expires_at,'%Y-%m-%dT%H:%i:%s.%fZ'),DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ')",
-                                    tokenId, userId, name, prefix, hash, scopesCsv, devicesCsv);
+        const auto inserted = expiresInDays
+                                  ? co_await tx.query(
+                                        "INSERT INTO api_tokens(id,user_id,name,token_prefix,token_hash,scopes,device_ids,expires_at) "
+                                        "VALUES(?,?,?,?,?,?,?,UTC_TIMESTAMP(6)+INTERVAL ? DAY) "
+                                        "RETURNING DATE_FORMAT(expires_at,'%Y-%m-%dT%H:%i:%s.%fZ'),DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ')",
+                                        tokenId, userId, name, prefix, hash, scopesCsv, devicesCsv, *expiresInDays)
+                                  : co_await tx.query(
+                                        "INSERT INTO api_tokens(id,user_id,name,token_prefix,token_hash,scopes,device_ids,expires_at) "
+                                        "VALUES(?,?,?,?,?,?,?,NULL) "
+                                        "RETURNING DATE_FORMAT(expires_at,'%Y-%m-%dT%H:%i:%s.%fZ'),DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ')",
+                                        tokenId, userId, name, prefix, hash, scopesCsv, devicesCsv);
 
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'token.create',true,?)", userId, tokenId.substr(0, 128));
-    co_await tx.commit();
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'token.create',true,?)", userId, tokenId.substr(0, 128));
+        // Commit issuance before decoding the returned timestamps.
+        co_await tx.commit();
 
-    CreatedApiToken created;
-    created.rawToken = rawSecret;
-    created.info = ApiTokenInfo{
-        tokenId,
-        name,
-        prefix,
-        std::move(normalizedScopes),
-        std::move(normalizedDevices),
-        dbOptional<std::string>(inserted[0][0]),
-        std::nullopt,
-        dbField<std::string>(inserted[0][1]),
-    };
-    co_return created;
+        CreatedApiToken created;
+        created.rawToken = rawSecret;
+        created.info = ApiTokenInfo{
+            tokenId,
+            name,
+            prefix,
+            std::move(normalizedScopes),
+            std::move(normalizedDevices),
+            dbOptional<std::string>(inserted[0][0]),
+            std::nullopt,
+            dbField<std::string>(inserted[0][1]),
+        };
+        co_return created;
+    }, kReadCommitted);
 }
 
 ruvia::task<bool> TokenService::revoke(ruvia::db_executor db, std::string userId, std::string tokenId) const {
     if (!validIdentifier(tokenId)) {
         co_return false;
     }
-    auto tx = co_await db.begin_transaction(kReadCommitted);
-    const auto updated = co_await tx.execute(
-        "UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) "
-        "WHERE id=? AND user_id=? AND revoked_at IS NULL",
-        tokenId, userId);
-    if (updated.affected_rows() == 0) {
-        co_await tx.rollback();
-        co_return false;
-    }
-    co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'token.revoke',true,?)", userId, tokenId.substr(0, 128));
-    co_await tx.commit();
-    co_return true;
+    co_return co_await db.in_transaction([&tokenId, &userId](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        const auto updated = co_await tx.execute(
+            "UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) "
+            "WHERE id=? AND user_id=? AND revoked_at IS NULL",
+            tokenId, userId);
+        if (updated.affected_rows() == 0) {
+            co_await tx.rollback();
+            co_return false;
+        }
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'token.revoke',true,?)", userId, tokenId.substr(0, 128));
+        co_return true;
+    }, kReadCommitted);
 }
 
 ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia::db_executor db, std::string bearerToken) const {
@@ -268,13 +270,13 @@ ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, const Authe
         const std::string boundedReason = reason.substr(0, 128);
         const auto reasonVal = boundedReason.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(boundedReason));
         if (!deviceId.empty() && validIdentifier(deviceId)) {
-            co_await db.execute(
+            (void)co_await db.execute(
                 "INSERT INTO audit_events(user_id,device_id,event_type,success,reason) "
                 "SELECT ?,d.id,?,?,? FROM (SELECT 1) _ LEFT JOIN devices d ON d.id=?",
                 token.user.id, event, success, reasonVal, deviceId);
             co_return;
         }
-        co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,NULL,?,?,?)",
+        (void)co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,NULL,?,?,?)",
                             token.user.id, event, success, reasonVal);
     } catch (...) {
     }

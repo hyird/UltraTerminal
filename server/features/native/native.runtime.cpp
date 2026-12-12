@@ -1,27 +1,21 @@
 #include "native.runtime.h"
 
 #include <algorithm>
-#include <app.h>
 #include <asio/co_spawn.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/ip/tcp.hpp>
-#include <asio/read.hpp>
-#include <asio/redirect_error.hpp>
 #include <asio/ssl.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/use_awaitable.hpp>
-#include <asio/use_future.hpp>
-#include <asio/write.hpp>
-#include <asio_bridge.h>
-#include <blocking_pool.h>
 #include <chrono>
-#include <event_loop.h>
 #include <map>
 #include <mutex>
-#include <one_shot.h>
 #include <thread>
-#include <type_traits>
 #include <unordered_map>
+
+#include <ruvia/app.h>
+#include <ruvia/asio_bridge.h>
+#include <ruvia/event_loop.h>
+#include <ruvia/one_shot.h>
+#include <ruvia/worker_timer.h>
 
 #include "common/log.h"
 #include "config/server.runtime.h"
@@ -52,49 +46,23 @@ struct NativeAuthOutcome {
     std::string deviceId;
     std::string credential;
     std::optional<DeviceIdentity> device;
-    bool aborted = false;
-};
-class NativeContext {
-  public:
-    NativeContext(ruvia::web_worker_context& context, DeviceIdentity device, std::shared_ptr<NativeChannel> channel)
-        : context_(context), device_(std::move(device)), channel_(std::move(channel)) {}
-    const ruvia::worker_ref& worker() const { return context_.worker(); }
-    template <typename T>
-    T& worker_state() { return context_.worker_state<T>(); }
-    template <typename Fn>
-    auto run_blocking(Fn&& operation) { return context_.run_blocking(std::forward<Fn>(operation)); }
-    ruvia::db_executor db() const { return context_.db(); }
-    template <typename T>
-    const T& request_state() const {
-        if constexpr (std::is_same_v<T, DeviceIdentity>) {
-            return device_;
-        } else {
-            throw std::logic_error("Native connections cannot impersonate browser users");
-        }
-    }
-    std::string_view transport_close_cause() const { return nativeCloseCauseName(channel_->closeCause.load()); }
-
-  private:
-    ruvia::web_worker_context& context_;
-    DeviceIdentity device_;
-    std::shared_ptr<NativeChannel> channel_;
 };
 ruvia::task<void> serveAuthenticated(ruvia::web_worker_context& context, DeviceIdentity device, wire::NativeConnect::Purpose purpose, std::shared_ptr<NativeChannel> channel) {
     try {
         channel->attach(context.worker());
-        NativeContext authenticated(context, std::move(device), channel);
+        auto& runtime = context.worker_state<ServerRuntime>();
         if (purpose == wire::NativeConnect::CONTROL) {
-            co_await runControlConnection(authenticated, *channel);
+            co_await runControlConnection(context, *channel, device);
         } else if (purpose == wire::NativeConnect::AGENT_UPDATE) {
-            co_await serveAgentUpdate(authenticated, *channel);
+            co_await serveAgentUpdate(context, *channel, device.id);
         } else if (purpose == wire::NativeConnect::FILE_TRANSFER) {
-            co_await serveFileTransfer(authenticated, *channel, *authenticated.worker_state<ServerRuntime>().shared->fileTransfers, authenticated.request_state<DeviceIdentity>().id);
+            co_await serveFileTransfer(context, *channel, *runtime.shared->fileTransfers, device.id);
         } else if (purpose == wire::NativeConnect::DESKTOP_SNAPSHOT) {
-            co_await serveDesktopSnapshot(authenticated, *channel, *authenticated.worker_state<ServerRuntime>().shared->desktopSnapshots, authenticated.request_state<DeviceIdentity>().id);
+            co_await serveDesktopSnapshot(*channel, *runtime.shared->desktopSnapshots, device.id);
         } else if (purpose == wire::NativeConnect::TERMINAL_CHANNEL) {
-            co_await runTerminalChannel(authenticated, *channel, protocol::ChannelSource::kAgent);
+            co_await runTerminalChannel(context, *channel, device);
         } else {
-            co_await runDesktopChannel(authenticated, *channel, protocol::ChannelSource::kAgent);
+            co_await runDesktopChannel(context, *channel, device);
         }
     } catch (const std::exception&) {
         // No peer payload, credential or database exception enters logs.
@@ -136,22 +104,18 @@ struct HandshakeTracker {
 struct NativePeer : std::enable_shared_from_this<NativePeer> {
     ruvia::event_loop loop;
     std::unique_ptr<NativeStream> stream;
-    asio::steady_timer authDeadline, readDeadline, writeDeadline;
+    ruvia::worker_timer_registration authDeadline, readDeadline, writeDeadline;
     std::shared_ptr<NativeChannel> channel;
     std::shared_ptr<std::atomic<std::size_t>> budget;
     std::shared_ptr<HandshakeTracker> handshaking;
     std::string peerAddress;
     std::size_t maximum = protocol::kMaximumNativeHandshakeBytes;
-    std::uint64_t authTimerGeneration = 0, readTimerGeneration = 0, writeTimerGeneration = 0;
     bool handshakeAccounted = true;
     bool stopped = false;
 
     NativePeer(ruvia::event_loop owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget, std::shared_ptr<HandshakeTracker> handshakeTracker, std::string peerIp)
         : loop(owner),
           stream(std::move(transport)),
-          authDeadline(owner.executor()),
-          readDeadline(owner.executor()),
-          writeDeadline(owner.executor()),
           channel(std::make_shared<NativeChannel>(owner.worker())),
           budget(std::move(receiveBudget)),
           handshaking(std::move(handshakeTracker)),
@@ -165,7 +129,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     }
     void bind() {
         channel->abortNetwork = [weak = weak_from_this(), owner = loop] {
-            (void)owner.worker().post([weak] {
+            (void)owner.defer_cleanup([weak] {
                 if (const auto self = weak.lock()) {
                     self->channel->recordCloseCause(NativeCloseCause::kServerAbort);
                     self->stop();
@@ -178,25 +142,22 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             return;
         }
         stopped = true;
-        disarm(authDeadline, authTimerGeneration);
-        disarm(readDeadline, readTimerGeneration);
-        disarm(writeDeadline, writeTimerGeneration);
+        authDeadline.cancel();
+        readDeadline.cancel();
+        writeDeadline.cancel();
         channel->closeQueues();
         stream->cancel();
     }
-    void disarm(asio::steady_timer& timer, std::uint64_t& generation) {
-        ++generation;
-        timer.cancel();
-    }
-    void arm(asio::steady_timer& timer, std::uint64_t& generation, NativeCloseCause cause) {
-        const auto expected = ++generation;
-        timer.expires_after(std::chrono::seconds(10));
-        timer.async_wait([self = shared_from_this(), &generation, expected, cause](const asio::error_code& error) {
-            if (!error && generation == expected && !self->stopped) {
-                self->channel->recordCloseCause(cause);
-                self->stop();
-            }
-        });
+    void arm(ruvia::worker_timer_registration& timer, NativeCloseCause cause) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        if (!timer.schedule(loop.worker(), deadline, [self = shared_from_this(), cause](ruvia::worker_timer_status status) noexcept {
+                if (status == ruvia::worker_timer_status::expired) {
+                    self->channel->recordCloseCause(cause);
+                    self->stop();
+                }
+            })) {
+            throw std::runtime_error("Native worker stopping");
+        }
     }
     asio::awaitable<std::shared_ptr<NativePayload>> readRecord() {
         protocol::StreamHeader header{};
@@ -206,9 +167,9 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             throw std::runtime_error("Native record exceeds limit");
         }
         auto payload = std::make_shared<NativePayload>(*size, budget);
-        arm(readDeadline, readTimerGeneration, NativeCloseCause::kReadTimeout);
+        arm(readDeadline, NativeCloseCause::kReadTimeout);
         co_await stream->read(std::as_writable_bytes(std::span(payload->bytes)));
-        disarm(readDeadline, readTimerGeneration);
+        readDeadline.cancel();
         co_return payload;
     }
     asio::awaitable<void> writeRecord(std::string_view bytes) {
@@ -216,9 +177,9 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
         if (!header) {
             throw std::runtime_error("Native write exceeds limit");
         }
-        arm(writeDeadline, writeTimerGeneration, NativeCloseCause::kWriteTimeout);
+        arm(writeDeadline, NativeCloseCause::kWriteTimeout);
         co_await stream->writeRecord(*header, std::as_bytes(std::span(bytes)));
-        disarm(writeDeadline, writeTimerGeneration);
+        writeDeadline.cancel();
     }
     asio::awaitable<void> read() {
         try {
@@ -267,7 +228,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
         bool handshaken = false;
         try {
             self->bind();
-            self->arm(self->authDeadline, self->authTimerGeneration, NativeCloseCause::kAuthorizationTimeout);
+            self->arm(self->authDeadline, NativeCloseCause::kAuthorizationTimeout);
             co_await self->stream->handshake();
             handshaken = true;
             auto first = co_await self->readRecord();
@@ -286,7 +247,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                 try {
                     auto& runtime = context.worker_state<ServerRuntime>();
                     if (req.purpose() == wire::NativeConnect::ENROLLMENT) {
-                        auto reg = co_await runtime.devices.registerDevice(context.db(), req.enrollment_code(), req.device_name());
+                        auto reg = co_await runtime.devices.registerDevice(ruvia::db(context), req.enrollment_code(), req.device_name());
                         req.Clear();
                         if (reg) {
                             outcome.accepted = true;
@@ -294,7 +255,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                             outcome.credential = std::move(reg->credential);
                         }
                     } else {
-                        auto dev = co_await runtime.devices.authenticate(context.db(), req.credential());
+                        auto dev = co_await runtime.devices.authenticate(ruvia::db(context), req.credential());
                         req.Clear();
                         if (dev) {
                             outcome.accepted = true;
@@ -338,13 +299,13 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                             : purpose == wire::NativeConnect::FILE_TRANSFER    ? protocol::kMaximumFileTransferFrameBytes
                             : purpose == wire::NativeConnect::DESKTOP_SNAPSHOT ? protocol::kMaximumSnapshotBytes + 4096
                                                                                : protocol::kMaximumMessageBytes;
-            self->disarm(self->authDeadline, self->authTimerGeneration);
+            self->authDeadline.cancel();
             self->releaseHandshakeSlot();
             auto device = *outcome.device;
             // Pin CONTROL by deviceId; shard DESKTOP/TERMINAL channels with WebSocket sessionId when applicable,
             // or shard across web workers deterministically by deviceId so native & web channels co-locate more often.
             const auto targetWorker = resolveWebWorker(device.id);
-            auto posted = targetWorker.post([channel = self->channel, device = std::move(device), purpose](ruvia::web_worker_context& context) {
+            auto posted = targetWorker.post([channel = self->channel, device = std::move(device), purpose](ruvia::web_worker_context& context) mutable {
                 return serveAuthenticated(context, std::move(device), purpose, std::move(channel));
             });
             if (!posted.accepted()) {
@@ -370,17 +331,18 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
 };
 } // namespace
 struct NativeServer::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop_pool pool{{.loop_count_ = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 2u), .queue_capacity_ = 256}};
+    // The accept worker creates TCP sockets on the selected peer worker's context.
+    ruvia::event_loop_pool pool{{.loop_count_ = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 2u), .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized}};
     ruvia::event_loop acceptLoop = pool.loop(0);
     asio::ssl::context tls{asio::ssl::context::tls_server};
-    asio::ip::tcp::acceptor acceptor{acceptLoop.executor()};
+    asio::ip::tcp::acceptor acceptor{ruvia::asio_executor(acceptLoop)};
     std::unique_ptr<QuicListener> quic;
     std::shared_ptr<std::atomic<std::size_t>> budget = std::make_shared<std::atomic<std::size_t>>(0);
     std::shared_ptr<HandshakeTracker> handshaking = std::make_shared<HandshakeTracker>();
     std::map<std::uint64_t, std::shared_ptr<NativePeer>> peers;
     ruvia::event_loop_stop_registration stopping;
     std::uint64_t sequence = 0;
-    asio::steady_timer peersDone{acceptLoop.executor()};
+    ruvia::one_shot_completion<void> peersDone;
     bool started = false, draining = false;
     explicit State(const ServerConfig& config) {
         if (SSL_CTX_set_min_proto_version(tls.native_handle(), TLS1_3_VERSION) != 1) {
@@ -401,18 +363,26 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         acceptor.bind(endpoint);
         acceptor.listen(64);
     }
-    void stop() {
+    void stopPeers() {
+        draining = true;
         asio::error_code ignored;
         acceptor.close(ignored);
-        if (quic) {
-            quic->stop();
-        }
         for (auto& [id, peer] : peers) {
             if (peer->loop.worker().is_current()) {
                 peer->stop();
             } else {
                 (void)peer->loop.defer_cleanup([peer] { peer->stop(); });
             }
+        }
+    }
+    void stop() {
+        stopPeers();
+        quic->stop();
+    }
+    void retire(std::uint64_t id) {
+        peers.erase(id);
+        if (draining && peers.empty() && peersDone.valid()) {
+            (void)peersDone.complete();
         }
     }
     void adopt(std::unique_ptr<NativeStream> stream, ruvia::event_loop targetLoop) {
@@ -426,46 +396,33 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
         const auto id = ++sequence;
         auto peer = std::make_shared<NativePeer>(targetLoop, std::move(stream), budget, handshaking, std::move(peerIp));
         peers.emplace(id, peer);
-        asio::co_spawn(targetLoop.executor(), NativePeer::run(peer, id), [self = shared_from_this(), owner = acceptLoop, id](std::exception_ptr) {
+        asio::co_spawn(ruvia::asio_executor(targetLoop), NativePeer::run(peer, id), [self = shared_from_this(), owner = acceptLoop, id](std::exception_ptr) {
             if (owner.worker().is_current()) {
-                self->peers.erase(id);
-                self->peersDone.cancel();
+                self->retire(id);
             } else {
-                (void)owner.defer_cleanup([self, id] {
-                    self->peers.erase(id);
-                    self->peersDone.cancel();
-                });
+                (void)owner.defer_cleanup([self, id] { self->retire(id); });
             }
         });
     }
-    static asio::awaitable<void> drain(std::shared_ptr<State> self) {
-        self->draining = true;
-        asio::error_code ignored;
-        self->acceptor.close(ignored);
-        for (auto& [id, peer] : self->peers) {
-            if (peer->loop.worker().is_current()) {
-                peer->stop();
-            } else {
-                (void)peer->loop.defer_cleanup([peer] { peer->stop(); });
-            }
+    static ruvia::task<void> drain(std::shared_ptr<State> self) {
+        self->stopPeers();
+        // Keep UDP pumping until the last peer has flushed its QUIC close.
+        if (!self->peers.empty()) {
+            auto [completion, receiver] = ruvia::make_one_shot<void>(self->acceptLoop.worker());
+            self->peersDone = std::move(completion);
+            (void)co_await receiver.wait({.timeout_ = std::chrono::seconds(3)});
         }
-        // The UDP listener must keep pumping until peer I/O has joined and
-        // each QUIC close has flushed its notification (bounded to three seconds).
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (!self->peers.empty() && std::chrono::steady_clock::now() < deadline) {
-            self->peersDone.expires_at(deadline);
-            co_await self->peersDone.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
-        }
-        self->stop();
+        self->quic->stop();
     }
-    static asio::awaitable<void> accept(std::shared_ptr<State> self) {
+    static ruvia::task<void> accept(std::shared_ptr<State> self) {
         auto lastWarn = std::chrono::steady_clock::time_point{};
         while (self->acceptor.is_open()) {
             auto targetLoop = self->pool.next_loop();
-            asio::ip::tcp::socket socket(targetLoop.executor());
-            asio::error_code ec;
-            co_await self->acceptor.async_accept(socket, asio::redirect_error(asio::use_awaitable, ec));
-            if (ec) {
+            asio::ip::tcp::socket socket(ruvia::asio_executor(targetLoop));
+            const auto accepted = co_await ruvia::async_asio(self->acceptLoop.worker(), [&](auto handler) {
+                self->acceptor.async_accept(socket, std::move(handler));
+            });
+            if (const auto ec = accepted.code()) {
                 if (!self->acceptor.is_open() || ec == asio::error::operation_aborted) {
                     break;
                 }
@@ -474,10 +431,9 @@ struct NativeServer::State : std::enable_shared_from_this<State> {
                     lastWarn = now;
                     log::warn("Native TCP accept transient error: {}", ec.value());
                 }
-                asio::steady_timer backoff(self->acceptLoop.executor());
-                backoff.expires_after(std::chrono::milliseconds(50));
-                asio::error_code ignored;
-                co_await backoff.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
+                if (co_await ruvia::sleep_for(self->acceptLoop.worker(), std::chrono::milliseconds(50)) != ruvia::sleep_status::elapsed) {
+                    break;
+                }
                 continue;
             }
             try {
@@ -504,8 +460,10 @@ void NativeServer::start() {
     });
     state_->pool.start();
     state_->started = true;
-    asio::co_spawn(state_->acceptLoop.executor(), State::accept(state_), [](std::exception_ptr) {});
-    asio::co_spawn(state_->acceptLoop.executor(), state_->quic->run(), [](std::exception_ptr failure) {
+    if (!state_->acceptLoop.submit(State::accept(state_)).accepted()) {
+        throw std::runtime_error("Cannot start native TCP listener");
+    }
+    asio::co_spawn(ruvia::asio_executor(state_->acceptLoop), state_->quic->run(), [](std::exception_ptr failure) {
         if (failure) {
             log::warn("Native UDP listener stopped; TLS/TCP remains available");
         }
@@ -515,15 +473,16 @@ void NativeServer::stop() {
     if (state_ && state_->started) {
         // Called by the application lifecycle thread, never the native loop.
         // Stop admission and drain transport tasks before stopping their executor.
-        auto drained = asio::co_spawn(state_->acceptLoop.executor(), State::drain(state_), asio::use_future);
-        try {
-            drained.get();
-        } catch (const std::exception&) {
-            // The registered stop callback still closes every socket on failure.
-        }
-        state_->pool.request_stop();
-        state_->pool.join();
         state_->started = false;
+        auto drained = state_->acceptLoop.submit(State::drain(state_));
+        if (drained.accepted()) {
+            try {
+                std::move(drained).take_value().take_value();
+            } catch (const std::exception&) {
+                log::warn("Native drain failed; closing remaining transports");
+            }
+        }
+        state_->pool.join();
     }
 }
 } // namespace ultraterimal::server

@@ -1,12 +1,13 @@
 #pragma once
 #include <cstdint>
-#include <db_entity.h>
-#include <db_executor.h>
-#include <db_repository.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <utility>
+
+#include <ruvia/db_entity.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_repository.h>
 
 namespace ultraterimal::server {
 inline constexpr ruvia::db_transaction_options kReadCommitted{
@@ -14,16 +15,15 @@ inline constexpr ruvia::db_transaction_options kReadCommitted{
 };
 template <typename T>
 inline T dbField(const ruvia::db_field& field) {
-    const auto parsed = field.as<T>();
+    auto parsed = field.as<T>();
     if (!parsed) {
-        throw std::runtime_error("Unexpected NULL or invalid database field");
+        throw std::runtime_error("Unexpected NULL database field");
     }
-    return *parsed;
+    return std::move(*parsed);
 }
 template <typename T>
 inline T dbFieldOr(const ruvia::db_field& field, T fallback) {
-    const auto parsed = field.as<T>();
-    return parsed ? *parsed : std::move(fallback);
+    return field.as<T>().value_or(std::move(fallback));
 }
 template <typename T>
 inline std::optional<T> dbOptional(const ruvia::db_field& field) {
@@ -40,12 +40,12 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(event_type, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 128}),
     RUVIA_DB_COLUMN(success, bool, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::boolean}),
     RUVIA_DB_COLUMN(reason, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 128}),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}))
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}));
 
 RUVIA_DB_ENTITY(
     GatewayLeaseEntity,
     "gateway_leases",
     RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 32}),
     RUVIA_DB_COLUMN(owner_id, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 64}),
-    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}))
+    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}));
 } // namespace ultraterimal::server

@@ -1,7 +1,8 @@
 #pragma once
 #include <cstdint>
-#include <db_entity.h>
 #include <string>
+
+#include <ruvia/db_entity.h>
 
 namespace ultraterimal::server {
 RUVIA_DB_ENTITY(
@@ -20,7 +21,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(totp_last_step, std::int64_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{"-1"}}),
     RUVIA_DB_COLUMN(failed_logins, std::int32_t, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::integer, .default_expression_ = ruvia::fixed_string{"0"}}),
     RUVIA_DB_COLUMN(login_blocked_until, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .nullable_ = true}),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}))
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}));
 
 RUVIA_DB_ENTITY(
     LoginSessionEntity,
@@ -28,13 +29,13 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(token_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 64}),
     RUVIA_DB_COLUMN(user_id, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 128}),
     RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}))
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}));
 
 RUVIA_DB_ENTITY(
     RecoveryCodeEntity,
     "recovery_codes",
     RUVIA_DB_COLUMN(user_id, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 128}),
-    RUVIA_DB_COLUMN(code_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 64}))
+    RUVIA_DB_COLUMN(code_hash, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 64}));
 
 RUVIA_DB_ENTITY(
     IdentityTelegramVerificationEntity,
@@ -46,5 +47,5 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(bot_generation, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 64}),
     RUVIA_DB_COLUMN(state, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::varchar, .length_ = 16, .default_expression_ = ruvia::fixed_string{"'pending'"}}),
     RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp, .default_expression_ = ruvia::fixed_string{"UTC_TIMESTAMP(6)"}}),
-    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}))
+    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{.data_type_ = ruvia::db_data_type::timestamp}));
 } // namespace ultraterimal::server
