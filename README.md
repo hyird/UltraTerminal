@@ -15,6 +15,8 @@
 
 依赖通过 vcpkg manifest 管理（不固定 `builtin-baseline`，使用最新 `vcpkg` 依赖）；Ruvia 在 [CMakeLists.txt](CMakeLists.txt) 中通过 FetchContent 固定提交 SHA。
 
+Linux 和 Windows Agent 共用 [version.config.h](agent/config/version.config.h) 中的 `kAgentVersion`。发布新版本时只需修改这一处（格式为 `主版本.次版本.修订号`）。CI 校验两端程序的 `--version` 输出，Windows MSI 和两端发布清单沿用同一版本号。
+
 ### Windows Agent
 
 需要 MSVC、Windows SDK、CMake 3.28+ 并设置 `VCPKG_ROOT`（静态链接 `/MT` 与 `x64-windows-static`）：
@@ -115,8 +117,14 @@ bun run build
 ```sh
 gateway --migrate <config.json>    # 执行版本化 MariaDB 迁移
 gateway --bootstrap <config.json>  # 从 stdin 读取 {"username","password"} 创建首个管理员
+gateway --reset-password admin     # 使用 /etc/ultraterimal/gateway.json
+gateway --reset-password <username> <config.json>  # 指定其他配置文件
 gateway --serve <config.json>      # 启动 Web 与原生入口
 ```
+
+仅限 Linux 服务器本机 root 执行密码重置，目标必须是未停用的管理员。无需输入原密码、TOTP 或恢复码。命令拒绝重定向标准输出。重置会清除登录失败计数和冷却时间。
+
+网关生成 24 位随机密码，从大小写英文字母和数字中仅排除 `iIl1o0O`。事务提交后仅在终端显示一次，请立即保存到密码管理器。重置保留角色和双重验证，撤销全部登录会话与 API 令牌，并记录审计事件。无需重启网关。
 
 Nginx 反向代理上游示例（WebSocket 回源固定 HTTP/1.1 Upgrade）：
 

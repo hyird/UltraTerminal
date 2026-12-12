@@ -1,6 +1,7 @@
 #include "security.protocol.h"
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -33,6 +34,28 @@ void require(bool ok) {
     }
 }
 } // namespace
+std::string generateResetPassword() {
+    constexpr std::string_view alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+    constexpr std::size_t length = 24;
+    // Discard the incomplete range so each symbol has the same probability.
+    constexpr auto limit = 256 / alphabet.size() * alphabet.size();
+    std::array<std::byte, 48> bytes{};
+    std::string password;
+    password.reserve(length);
+    while (password.size() < length) {
+        require(ruvia::fill_random_bytes(bytes));
+        for (const auto byte : bytes) {
+            const auto value = std::to_integer<unsigned>(byte);
+            if (value < limit) {
+                password.push_back(alphabet[value % alphabet.size()]);
+                if (password.size() == length) {
+                    break;
+                }
+            }
+        }
+    }
+    return password;
+}
 bool constantEqual(std::string_view left, std::string_view right) {
     return ruvia::constant_time_bytes_equal(left, right);
 }

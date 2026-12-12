@@ -15,9 +15,12 @@ param(
     [switch]$SkipIdd
 )
 $ErrorActionPreference = 'Stop'
-$product = ([xml](Get-Content -LiteralPath (Join-Path $PSScriptRoot 'agent.wxs') -Raw)).Wix.Package
-if ((& $AgentExe --version).Trim() -ne [string]$product.Version) { throw 'Agent binary and MSI version differ' }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
+$version = (& $AgentExe --version).Trim()
+$header = Get-Content -LiteralPath (Join-Path $repository 'agent\config\version.config.h') -Raw
+if ($LASTEXITCODE -ne 0 -or $header -cnotmatch 'kAgentVersion\[\]\s*=\s*"(\d+\.\d+\.\d+)"' -or $version -cne $Matches[1]) {
+    throw 'Windows Agent version does not match agent/config/version.config.h'
+}
 & git -C $repository diff --quiet HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Refusing to package an uncommitted source revision' }
 $untracked = @(& git -C $repository ls-files --others --exclude-standard)
@@ -69,10 +72,10 @@ foreach ($directory in Get-ChildItem (Join-Path $DependencyRoot 'share') -Direct
 [IO.File]::WriteAllText((Join-Path $payload 'third_party_notices.txt'), $notices.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 if (-not ($sourceResources | Where-Object { $_.package -eq 'openh264' -and $_.resources })) { throw 'OpenH264 source metadata missing' }
 $sourceMetadata = @{ project_commit=$commit; ruvia_commit=$ruvia; vcpkg_commit=$vcpkgCommit; agent_sha256=(Get-FileHash $AgentExe -Algorithm SHA256).Hash.ToLowerInvariant(); dependencies=$sourceResources } | ConvertTo-Json -Depth 12
-$sourceNotice = "Ultraterimal Agent $($product.Version) - GPL-3.0-or-later`nProject source and build instructions: $sourceUrl`nProject download: https://github.com/hyird/UltraTerminal/archive/$commit.tar.gz`nRuvia source location and exact revision: $sourceUrl/CMakeLists.txt`nDependency recipes: https://github.com/microsoft/vcpkg/tree/$vcpkgCommit`nDependency source locations and checksums (SPDX):`n$sourceMetadata`n"
+$sourceNotice = "Ultraterimal Agent $version - GPL-3.0-or-later`nProject source and build instructions: $sourceUrl`nProject download: https://github.com/hyird/UltraTerminal/archive/$commit.tar.gz`nRuvia source location and exact revision: $sourceUrl/CMakeLists.txt`nDependency recipes: https://github.com/microsoft/vcpkg/tree/$vcpkgCommit`nDependency source locations and checksums (SPDX):`n$sourceMetadata`n"
 [IO.File]::WriteAllText((Join-Path $payload 'source_info.txt'), $sourceNotice, (New-Object System.Text.UTF8Encoding($false)))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install_agent.ps1') -Destination (Join-Path $payload 'install_agent.ps1') -Force
-$wixDefines = @('-d', "Payload=$payload")
+$wixDefines = @('-d', "Payload=$payload", '-d', "AgentVersion=$version")
 $iddStage = Join-Path $payload 'idd'
 Remove-Item -LiteralPath $iddStage -Recurse -Force -ErrorAction SilentlyContinue
 if (-not $SkipIdd) {
@@ -119,7 +122,7 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $resolvedOutput) -Force |
 & $wixExe build -acceptEula wix7 -arch x64 @wixDefines -out $resolvedOutput (Join-Path $PSScriptRoot 'agent.wxs')
 if ($LASTEXITCODE -ne 0) { throw 'WiX build failed; WiX 7 requires the build owner to accept its OSMF EULA' }
 $outputDirectory = Split-Path -Parent $resolvedOutput
-$manifest = @{ source = $sourceUrl; source_commit = $commit; version = [string]$product.Version; file = '/assets/' + [IO.Path]::GetFileName($resolvedOutput); sha256 = (Get-FileHash -LiteralPath $resolvedOutput -Algorithm SHA256).Hash.ToLowerInvariant(); native_host = $GatewayHost; native_address = $GatewayAddress; native_port = $GatewayPort }
+$manifest = @{ source = $sourceUrl; source_commit = $commit; version = $version; file = '/assets/' + [IO.Path]::GetFileName($resolvedOutput); sha256 = (Get-FileHash -LiteralPath $resolvedOutput -Algorithm SHA256).Hash.ToLowerInvariant(); native_host = $GatewayHost; native_address = $GatewayAddress; native_port = $GatewayPort }
 [IO.File]::WriteAllText((Join-Path $outputDirectory 'windows-agent.json'), ($manifest | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
 Write-Output "MSI: $resolvedOutput"
 Write-Output "SHA256: $((Get-FileHash -LiteralPath $resolvedOutput -Algorithm SHA256).Hash)"

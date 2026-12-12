@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -24,6 +25,8 @@
 #include "config/storage.h"
 #include "features/native/native.runtime.h"
 #include "middleware/csrf.h"
+#include "modules/identity/console.transport.h"
+#include "modules/identity/identity.service.h"
 
 namespace {
 RUVIA_MODEL(BootstrapRequest,
@@ -38,37 +41,57 @@ int main(int argc, char** argv) {
 #endif
     using namespace ultraterimal::server;
     try {
-        if (argc != 3) {
-            std::cerr << "Usage: gateway --serve|--migrate|--bootstrap <config.json>\n";
+        const auto command = argc > 1 ? std::filesystem::path(argv[1]).string() : std::string{};
+        const bool reset = command == "--reset-password";
+        if (argc != 3 && !(reset && argc == 4)) {
+            std::cerr << "Usage: gateway --serve|--migrate|--bootstrap <config.json>\n"
+                         "       gateway --reset-password <username> [config.json]\n";
             return 2;
         }
-        const auto config = loadServerConfig(argv[2]);
-        const auto command = std::filesystem::path(argv[1]).string();
+        if (reset && !hasRootConsole()) {
+            std::cerr << "Password reset requires local Linux root privileges and terminal output.\n";
+            return 1;
+        }
+        const auto configPath = reset && argc == 3 ? std::filesystem::path("/etc/ultraterimal/gateway.json") : std::filesystem::path(argv[argc - 1]);
+        const auto config = loadServerConfig(configPath);
         if (command == "--migrate") {
             migrateDatabase(config.database);
             return 0;
         }
-        if (command == "--bootstrap") {
-            std::string input(4097, '\0');
-            std::cin.read(input.data(), static_cast<std::streamsize>(input.size()));
-            input.resize(static_cast<std::size_t>(std::cin.gcount()));
-            if (input.size() > 4096) {
-                throw std::invalid_argument("Bootstrap input too large");
+        if (command == "--bootstrap" || reset) {
+            std::string username, secret, generated;
+            if (reset) {
+                username = std::filesystem::path(argv[2]).string();
+            } else {
+                std::string input(4097, '\0');
+                std::cin.read(input.data(), static_cast<std::streamsize>(input.size()));
+                input.resize(static_cast<std::size_t>(std::cin.gcount()));
+                if (input.size() > 4096) {
+                    throw std::invalid_argument("Bootstrap input too large");
+                }
+                auto parsed = ruvia::parse_json<BootstrapRequest>(input, {.reject_unknown_fields_ = true});
+                if (!parsed.has_value()) {
+                    throw std::invalid_argument("Invalid bootstrap input");
+                }
+                username = textValue(parsed->get<"username">());
+                secret = textValue(parsed->get<"password">());
             }
-            auto parsed = ruvia::parse_json<BootstrapRequest>(input, {.reject_unknown_fields_ = true});
-            if (!parsed.has_value()) {
-                throw std::invalid_argument("Invalid bootstrap input");
-            }
-            const auto& request = *parsed;
             ruvia::event_loop_pool pool({.loop_count_ = 1, .queue_capacity_ = 16, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1}});
             pool.start();
             const auto loop = pool.loop(0);
             auto client = std::make_shared<ruvia::db_client>(loop, toRuviaDbConfig(config.database, 1));
-            auto submitted = loop.submit([](std::shared_ptr<ruvia::db_client> client, std::string username, std::string password) -> ruvia::task<void> {
+            auto submitted = loop.submit([](std::shared_ptr<ruvia::db_client> client, IdentityService identities, bool reset, std::string username, std::string secret, std::string& generated) -> ruvia::task<void> {
                 co_await client->connect();
                 std::exception_ptr failure;
                 try {
-                    co_await IdentityService().bootstrap(client->executor(), username, password);
+                    if (reset) {
+                        auto result = co_await identities.resetAdminPassword(client->executor(), std::move(username));
+                        if (result) {
+                            generated = std::move(*result);
+                        }
+                    } else {
+                        co_await identities.bootstrap(client->executor(), std::move(username), std::move(secret));
+                    }
                 } catch (...) {
                     failure = std::current_exception();
                 }
@@ -76,10 +99,10 @@ int main(int argc, char** argv) {
                 if (failure) {
                     std::rethrow_exception(failure);
                 }
-            }(client, textValue(request.get<"username">()), textValue(request.get<"password">())));
+            }(client, IdentityService(config.securityKey), reset, std::move(username), std::move(secret), generated));
             if (!submitted.accepted()) {
                 pool.join();
-                throw std::runtime_error("Cannot run bootstrap task");
+                throw std::runtime_error("Cannot run identity task");
             }
             try {
                 std::move(submitted).take_value().take_value();
@@ -88,6 +111,13 @@ int main(int argc, char** argv) {
                 throw;
             }
             pool.join();
+            if (reset) {
+                if (generated.empty()) {
+                    std::cerr << "Password reset denied. An active administrator account is required.\n";
+                    return 1;
+                }
+                std::cout << "New password: " << generated << std::endl;
+            }
             return 0;
         }
         if (command != "--serve") {

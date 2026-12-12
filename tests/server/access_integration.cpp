@@ -306,6 +306,20 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     check((co_await devices.setGrant(db, operatorLogin.user.id, device.id, allocation, true)) && !(co_await devices.find(db, recipient.user.id, device.id)), "Administrator revokes allocation");
     check(co_await identities.updateAccount(db, owner.user, operatorLogin.user.id, "user", false, {}), "Demote administrator");
     check(!(co_await devices.setGrant(db, operatorLogin.user.id, device.id, allocation, false)) && !(co_await devices.grants(db, operatorLogin.user.id, device.id)), "Database role revocation is authoritative");
+    phase = "local password recovery";
+    check(!(co_await identities.resetAdminPassword(db, "otpuser")), "Regular user rejected");
+    check((co_await identities.authenticate(db, otherOtpLogin.token)).has_value(), "Failure preserves sessions");
+    check(co_await identities.updateAccount(db, owner.user, guest.user.id, "admin", true, {}), "Prepare disabled admin");
+    check(!(co_await identities.resetAdminPassword(db, "guest")), "Disabled admin rejected");
+    const auto recovery = (co_await identities.changeSecurity(db, otherOtpLogin.user, "recovery", password, {})).value();
+    check(co_await identities.updateAccount(db, owner.user, otpUser.user.id, "admin", false, {}), "Promote TOTP user");
+    const auto recovered = (co_await identities.resetAdminPassword(db, "otpuser")).value();
+    const auto resetChallenge = co_await identities.login(db, "otpuser", recovered);
+    check(!resetChallenge && resetChallenge.error() == LoginError::kFactorRequired, "Reset retains TOTP");
+    check((co_await identities.login(db, "otpuser", recovered, recovery.recoveryCodes.front())).has_value(), "Recovery codes retained");
+    const auto replacement = (co_await identities.resetAdminPassword(db, "owner")).value();
+    check(!(co_await identities.authenticate(db, owner.token)) && !(co_await identities.login(db, "owner", password)), "Old session and password revoked");
+    check((co_await identities.login(db, "owner", replacement)).value().user.role == "admin", "Reset retains admin role");
 }
 ruvia::task<void> runWithClient(ruvia::event_loop loop, const DatabaseConfig& database, const char*& phase) {
     ruvia::db_client client(loop, toRuviaDbConfig(database, 2));

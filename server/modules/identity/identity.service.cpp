@@ -136,7 +136,7 @@ std::string tokenHash(std::string_view token) {
 }
 bool validToken(std::string_view token) { return ruvia::is_lower_hex(token, 64); }
 ruvia::task<void> IdentityService::bootstrap(ruvia::db_executor db, std::string username, std::string password) const {
-    if (username.size() < 3 || username.size() > 64 || username.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string_view::npos || password.size() < 12 || password.size() > 1024) {
+    if (!validUsername(username) || password.size() < 12 || password.size() > 1024) {
         throw std::invalid_argument("Invalid bootstrap identity");
     }
     const auto salt = randomToken(), digest = passwordHash(password, salt, 600000), id = "u-" + randomToken();
@@ -149,6 +149,26 @@ ruvia::task<void> IdentityService::bootstrap(ruvia::db_executor db, std::string 
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.bootstrap',true)", id);
     },
                                kReadCommitted);
+}
+ruvia::task<std::optional<std::string>> IdentityService::resetAdminPassword(ruvia::db_executor db, std::string username) const {
+    if (!validUsername(username)) {
+        co_return std::nullopt;
+    }
+    const auto newPassword = generateResetPassword();
+    const auto salt = randomToken(), digest = passwordHash(newPassword, salt, 600000);
+    co_return co_await db.in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<std::optional<std::string>> {
+        const auto rows = co_await tx.query("SELECT id FROM users WHERE username=? AND role='admin' AND NOT disabled FOR UPDATE", username);
+        if (rows.empty()) {
+            co_return std::nullopt;
+        }
+        const auto id = dbField<std::string>(rows[0][0]);
+        (void)co_await tx.execute("UPDATE users SET password_salt=?,password_hash=?,password_iterations=600000,failed_logins=0,login_blocked_until=NULL WHERE id=?", salt, digest, id);
+        (void)co_await tx.execute("UPDATE api_tokens SET revoked_at=UTC_TIMESTAMP(6) WHERE user_id=? AND revoked_at IS NULL", id);
+        co_await invalidateLogins(tx, id, {});
+        (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'identity.password_reset',true)", id);
+        co_return newPassword;
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvia::db_executor db, std::string username, std::string password, std::string code, ruvia::context* context) const {
     if (!validUsername(username) || password.empty() || password.size() > 1024 || code.size() > 32) {

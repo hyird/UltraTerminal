@@ -17,6 +17,12 @@ int main() {
         if (verifyTotp(secret, "12345", 59, -1) || verifyTotp(secret, "abcdef", 59, -1) || verifyTotp(secret, "287082", 180, -1)) {
             throw std::runtime_error("Invalid TOTP accepted");
         }
+        for (int i = 0; i < 128; ++i) {
+            const auto password = generateResetPassword();
+            if (password.size() != 24 || password.find_first_of("iIl1o0O") != std::string::npos || password.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != std::string::npos) {
+                throw std::runtime_error("Invalid reset password alphabet or length");
+            }
+        }
         const auto generated = newTotpSecret();
         if (generated.size() != 32 || !verifyTotp(generated, totpCode(generated, 100), 3000, -1)) {
             throw std::runtime_error("Generated TOTP invalid");

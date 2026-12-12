@@ -45,6 +45,7 @@ ultraterimal_configure_server_target(ultraterimal-terminal-runtime)
 target_link_libraries(ultraterimal-terminal-runtime PUBLIC ruvia::core ultraterimal::protocol)
 
 add_executable(ultraterimal-server main.cpp
+    modules/identity/console.transport.cpp
     config/server.runtime.cpp
     features/native/native.runtime.cpp
     features/native/stream.transport.cpp

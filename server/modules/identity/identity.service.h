@@ -25,6 +25,7 @@ class IdentityService {
   public:
     explicit IdentityService(std::string key = {}) : key_(std::move(key)) {}
     ruvia::task<void> bootstrap(ruvia::db_executor db, std::string username, std::string password) const;
+    ruvia::task<std::optional<std::string>> resetAdminPassword(ruvia::db_executor db, std::string username) const;
     ruvia::task<std::expected<LoginSession, LoginError>> login(ruvia::db_executor db, std::string username, std::string password, std::string code = {}, ruvia::context* context = nullptr) const;
     ruvia::task<std::optional<UserIdentity>> authenticate(ruvia::db_executor db, std::string token) const;
     ruvia::task<void> logout(ruvia::db_executor db, std::string token) const;
