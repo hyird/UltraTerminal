@@ -189,7 +189,8 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
         }
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success) VALUES(?,?,?,'session.create',true)", request.userId, request.deviceId, result.id);
         co_return result;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 ruvia::task<std::optional<ChannelAuthorization>> SessionService::consumeBrowser(ruvia::db_executor db, UserIdentity user, std::string sessionId, std::string channelId, wire::ChannelPurpose purpose, std::string ticket) const {
     if (user.id.empty() || !validToken(user.loginHash)) {
@@ -237,7 +238,8 @@ ruvia::task<std::optional<ChannelAuthorization>> SessionService::consume(ruvia::
             (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success) VALUES(?,?,?,'session.active',true)", request.userId, request.deviceId, sessionId);
         }
         co_return request;
-    }, kReadCommitted);
+    },
+                                                 kReadCommitted);
     if (!authorized) {
         co_return std::nullopt;
     }
@@ -258,7 +260,8 @@ ruvia::task<bool> SessionService::close(ruvia::db_executor db, std::string userI
             (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success,reason) VALUES(?,?,?,'session.end',?,?)", userId, dbField<std::string>(ended[0][0]), sessionId, reason == SessionEnd::kUser, reasonText);
         }
         co_return true;
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<bool> SessionService::authorized(ruvia::db_executor db, std::string sessionId) const {
     const auto rows = co_await db.query(
@@ -305,7 +308,8 @@ ruvia::task<void> SessionService::recoverAfterRestart(ruvia::db_executor db) con
     return db.in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
         auto rows = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE state<>'closed' FOR UPDATE");
         (void)co_await endSessions(tx, std::move(rows), "gateway_restarted");
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::optional<SessionInfo>> SessionService::get(ruvia::db_executor db, std::string userId, std::string sessionId) const {
     const auto found = co_await db.repository<RemoteSessionEntity>().find_first({.where_ = RemoteSessionEntity::column<"id">() == sessionId && RemoteSessionEntity::column<"user_id">() == userId});
@@ -328,7 +332,8 @@ ruvia::task<bool> SessionService::closeForDevice(ruvia::db_executor db, DeviceId
         auto toClose = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE id=? AND device_id=? AND state<>'closed' FOR UPDATE", sessionId, device.id);
         (void)co_await endSessions(tx, std::move(toClose), endReason(reason), reason == SessionEnd::kAgentClosed);
         co_return true;
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::vector<std::string>> SessionService::revokeDevice(ruvia::db_executor db, std::string deviceId) const {
     return db.in_transaction([deviceId = std::move(deviceId)](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
@@ -340,7 +345,8 @@ ruvia::task<std::vector<std::string>> SessionService::revokeDevice(ruvia::db_exe
             result.push_back(std::move(item.id));
         }
         co_return result;
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<void> SessionService::disconnectDevice(ruvia::db_executor db, DeviceIdentity device) const {
     return db.in_transaction([device = std::move(device)](ruvia::db_transaction& tx) -> ruvia::task<void> {
@@ -351,7 +357,8 @@ ruvia::task<void> SessionService::disconnectDevice(ruvia::db_executor db, Device
         }
         auto toClose = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE device_id=? AND state<>'closed' FOR UPDATE", device.id);
         (void)co_await endSessions(tx, std::move(toClose), "agent_disconnected");
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::vector<SessionInfo>> SessionService::revalidate(ruvia::db_executor db, std::string userId) const {
     auto ended = co_await db.in_transaction([&userId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<EndedSessionRow>> {
@@ -374,7 +381,8 @@ ruvia::task<std::vector<SessionInfo>> SessionService::revalidate(ruvia::db_execu
                            ? co_await tx.query(sql, static_cast<int>(wire::DESKTOP), static_cast<int>(wire::SSH))
                            : co_await tx.query(sql, userId, static_cast<int>(wire::DESKTOP), static_cast<int>(wire::SSH));
         co_return co_await endSessions(tx, std::move(invalid), "permission_revoked");
-    }, kReadCommitted);
+    },
+                                            kReadCommitted);
     std::vector<SessionInfo> result;
     result.reserve(ended.size());
     for (auto& item : ended) {

@@ -186,7 +186,8 @@ ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::crea
             dbField<std::string>(inserted[0][1]),
         };
         co_return created;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 
 ruvia::task<bool> TokenService::revoke(ruvia::db_executor db, std::string userId, std::string tokenId) const {
@@ -204,7 +205,8 @@ ruvia::task<bool> TokenService::revoke(ruvia::db_executor db, std::string userId
         }
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success,reason) VALUES(?,'token.revoke',true,?)", userId, tokenId.substr(0, 128));
         co_return true;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 
 ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia::db_executor db, std::string bearerToken) const {
@@ -277,7 +279,7 @@ ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, const Authe
             co_return;
         }
         (void)co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,NULL,?,?,?)",
-                            token.user.id, event, success, reasonVal);
+                                  token.user.id, event, success, reasonVal);
     } catch (...) {
     }
 }

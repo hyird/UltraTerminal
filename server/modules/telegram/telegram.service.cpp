@@ -60,7 +60,8 @@ ruvia::task<bool> TelegramService::configure(ruvia::db_executor db, UserIdentity
         (void)co_await tx.repository<TelegramSettingsEntity>().upsert(settings, {.any_unique_key_ = true});
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'telegram.configure',true)", actor.id);
         co_return true;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 ruvia::task<bool> TelegramService::disable(ruvia::db_executor db, UserIdentity actor) const {
     return db.in_transaction([actor = std::move(actor)](ruvia::db_transaction& tx) -> ruvia::task<bool> {
@@ -76,7 +77,8 @@ ruvia::task<bool> TelegramService::disable(ruvia::db_executor db, UserIdentity a
         (void)co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE state IN ('pending','approved')");
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'telegram.disable',true)", actor.id);
         co_return true;
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::optional<std::string>> TelegramService::beginBinding(ruvia::db_executor db, UserIdentity user) const {
     std::string token;
@@ -99,7 +101,8 @@ ruvia::task<std::optional<std::string>> TelegramService::beginBinding(ruvia::db_
         (void)co_await tx.execute("DELETE FROM telegram_bindings WHERE user_id=?", user.id);
         (void)co_await tx.execute("INSERT INTO telegram_bindings(token_hash,user_id,login_token_hash,expires_at) VALUES(?,?,?,UTC_TIMESTAMP(6)+INTERVAL 10 MINUTE)", tokenHash(token), user.id, user.loginHash);
         co_return bot;
-    }, kReadCommitted);
+    },
+                                                     kReadCommitted);
     if (!settings) {
         co_return std::nullopt;
     }
@@ -131,7 +134,8 @@ ruvia::task<std::optional<std::string>> TelegramService::bind(ruvia::db_executor
         (void)co_await tx.repository<TelegramBindingEntity>().delete_by(TelegramBindingEntity::column<"user_id">() == user);
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'telegram.bind',true)", user);
         co_return user;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 ruvia::task<void> TelegramService::unbind(ruvia::db_executor db, UserIdentity user) const {
     return db.in_transaction([user = std::move(user)](ruvia::db_transaction& tx) -> ruvia::task<void> {
@@ -145,7 +149,8 @@ ruvia::task<void> TelegramService::unbind(ruvia::db_executor db, UserIdentity us
         (void)co_await tx.repository<TelegramBindingEntity>().delete_by(TelegramBindingEntity::column<"user_id">() == user.id);
         (void)co_await tx.execute("UPDATE connection_verifications SET state='cancelled' WHERE user_id=? AND state IN ('pending','approved')", user.id);
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,event_type,success) VALUES(?,'telegram.unbind',true)", user.id);
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::optional<ApprovalDispatch>> TelegramService::requestApproval(ruvia::db_executor db, UserIdentity user, std::string deviceId, bool writeControl) const {
     if (!writeControl) {
@@ -180,7 +185,8 @@ ruvia::task<std::optional<ApprovalDispatch>> TelegramService::requestApproval(ru
         ApprovalDispatch result{{id, deviceId, "pending", writeControl, dbField<std::int64_t>(inserted[0][0])}, openSecret(key_, "telegram:token", dbField<std::string>(rows[0][4])), dbField<std::string>(rows[0][2]), dbField<std::string>(rows[0][0]), dbField<std::int64_t>(rows[0][3])};
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'connection.request',true,?)", user.id, deviceId, id);
         co_return result;
-    }, kReadCommitted);
+    },
+                                         kReadCommitted);
 }
 ruvia::task<void> TelegramService::deliveryFailed(ruvia::db_executor db, std::string id) const {
     ConnectionVerificationEntity failed;
@@ -199,7 +205,8 @@ ruvia::task<std::optional<std::string>> TelegramService::decide(ruvia::db_execut
         auto userId = dbField<std::string>(rows[0][0]);
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'connection.decide',?,?)", userId, dbField<std::string>(rows[0][1]), accept, id);
         co_return userId;
-    }, kReadCommitted);
+    },
+                             kReadCommitted);
 }
 ruvia::task<std::vector<ApprovalInfo>> TelegramService::approvals(ruvia::db_executor db, UserIdentity user) const {
     const auto sql = "SELECT id,device_id,CASE WHEN state IN ('pending','approved') AND (expires_at<=UTC_TIMESTAMP(6) OR NOT " + std::string(kValidApproval) + ") THEN 'cancelled' ELSE state END,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at) FROM connection_verifications WHERE user_id=? AND login_token_hash=? ORDER BY created_at DESC LIMIT 20";
