@@ -98,6 +98,7 @@ class DesktopCapture {
     ID3D11Texture2D* texture() const;
     void readTexture(CapturedFrame& frame, CaptureTiming* timing = nullptr);
     bool customModeSupported() const noexcept;
+    bool usingIddPixels() const noexcept;
     std::vector<DisplayMode> displayModes() const;
     bool resize(std::uint32_t width, std::uint32_t height);
 

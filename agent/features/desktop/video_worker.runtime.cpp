@@ -266,6 +266,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             capture = std::make_unique<DesktopCapture>(display);
             cachedDisplayModes = capture->displayModes();
             cachedCustomModeSupported = capture->customModeSupported();
+            diagnostics.usingIddPixels = capture->usingIddPixels();
         }
         (void)capabilities;
         const bool configurationChanged = requestedV2 != optimizationV2 || requestedContinuous != continuousFrames;
@@ -448,6 +449,8 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
                                                     keyRequired, repeated, changedArea,
                                                     rate, stages, encodeStarted, gpuEncoding && encoder->gpu()));
     } catch (const DesktopChanged& error) {
+        ++diagnostics.captureResets;
+        diagnostics.lastCaptureResetCode = error.code();
         discard();
         if (!recovery.restart(VideoClock::now())) {
             throw DesktopFailure(error.code(), "Desktop capture recovery budget exhausted");

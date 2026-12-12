@@ -288,6 +288,97 @@ void midRttNarrowLinkAgeStallBackoff() {
     require(flow.rate().bitrate < before, "Age-stalled mid-RTT narrow link failed to back off bitrate");
 }
 
+void appLimitedBurstsDoNotPoisonDeliveryOrByteWindow() {
+    // Normal 2274x1230 desktop traffic over a 70ms RTT 20 Mbps link: mostly tiny
+    // 1.5 KB P-frames with occasional 35 KB redraw bursts. Occasional bursts must
+    // not poison delivery_bps downward or collapse byteWindow to 64 KB.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(2274, 1230), "2274x1230 geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(70ms, now);
+    std::uint64_t id = 0;
+    flow.sent(1, ++id, now, 80000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, id, 2000, 0, now + 72ms, false, 128), "App-limited baseline ACK failed");
+    now += 100ms;
+    struct PendingAck {
+        std::uint64_t frame;
+        DesktopFrameFlow::Clock::time_point due;
+    };
+    std::deque<PendingAck> acks;
+    auto nextSend = now;
+    unsigned frameCounter = 0;
+    const auto end = now + 8s;
+    while (now < end) {
+        while (!acks.empty() && acks.front().due <= now) {
+            require(flow.acknowledge(1, acks.front().frame, 1000, 0, now, false, 128), "App-limited ACK failed");
+            acks.pop_front();
+        }
+        if (now >= nextSend && flow.canEncode(now)) {
+            const std::size_t bytes = (frameCounter++ % 15 == 0) ? 35000u : 1500u;
+            flow.observeFrame(FrameType::kVideo, bytes, 640 * 360, 8ms);
+            flow.sent(1, ++id, now, bytes, FrameType::kVideo);
+            acks.push_back({id, now + 72ms});
+            nextSend = now + 20ms;
+        }
+        now += 1ms;
+    }
+    const auto snap = flow.snapshot(now);
+    std::cout << "app_limited_bursts bitrate=" << flow.rate().bitrate << " fps=" << flow.rate().framesPerSecond
+              << " byte_window=" << snap.byteWindow << " delivery_bps=" << static_cast<std::uint64_t>(snap.deliveryBytesPerSecond) * 8 << '\n';
+    require(flow.rate().bitrate == flow.targetBitrate(), "App-limited desktop bursts reduced target bitrate");
+    require(flow.rate().framesPerSecond == DesktopFrameFlow::kMaximumFramesPerSecond, "App-limited desktop bursts reduced FPS");
+    require(snap.byteWindow >= 200000, "App-limited desktop bursts collapsed byte window");
+}
+
+void desktopRecoversToClarityBudgetWithoutHeavyLoad() {
+    // After congestion pushes a 2274x1230 session down to narrow-link rates
+    // (~1 Mbps / ~15 FPS), light desktop activity on a clean link must still
+    // recover back to the 60 FPS clarity budget instead of being trapped by !activeLoad.
+    Link link;
+    require(link.flow.setGeometry(2274, 1230), "2274x1230 recovery geometry rejected");
+    link.run(20s, 125000, 70ms);
+    const auto degraded = link.flow.rate();
+    require(degraded.bitrate < 2000000 && degraded.framesPerSecond < 30, "Narrow link did not degrade before light-load recovery");
+    // Link is now clean (10 MB/s), but user is only typing/browsing (2 KB frames, !activeLoad).
+    link.run(25s, 10000000, 70ms, {.fixedBytes = 2000, .changedPixels = 320 * 180});
+    const auto recovered = link.flow.rate();
+    std::cout << "light_load_recovery before_bps=" << degraded.bitrate << " before_fps=" << degraded.framesPerSecond
+              << " after_bps=" << recovered.bitrate << " after_fps=" << recovered.framesPerSecond << '\n';
+    require(recovered.framesPerSecond == DesktopFrameFlow::kMaximumFramesPerSecond, "Light desktop traffic stayed trapped below 60 FPS after congestion cleared");
+}
+
+void transientSingleRetransmitJitterOnLightFlightDoesNotHalveBitrate() {
+    // On a 70ms RTT link (maximumFrameAge = 320ms), one ACK delayed to 330ms on
+    // a light 55 KB flight (small desktop frames) must not trigger immediate severeStall halving.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(2274, 1230), "2274x1230 jitter geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(70ms, now);
+    flow.sent(1, 1, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, 1, 1000, 0, now + 71ms, false, 128), "Jitter baseline ACK failed");
+    now += 100ms;
+    const auto before = flow.rate().bitrate;
+    for (std::uint64_t id = 2; id <= 16; ++id) {
+        flow.observeFrame(FrameType::kVideo, 3500, 320 * 180, 8ms);
+        flow.sent(1, id, now + std::chrono::milliseconds((id - 2) * 16), 3500, FrameType::kVideo);
+    }
+    require(flow.acknowledge(1, 2, 1000, 0, now + 331ms, false, 128), "Single marginal jitter ACK failed");
+    require(flow.rate().bitrate == before, "Single marginal retransmit on light flight halved bitrate");
+}
+
+void rollingMinRttAvoidsHardExpirySpike() {
+    DesktopFrameFlow flow;
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(70ms, now);
+    now += 16s;
+    flow.observeRoundTrip(70ms, now);
+    now += 15s; // 31s total: previous bucket still holds 70ms from t=17s.
+    flow.observeRoundTrip(115ms, now);
+    const auto pathDelayUs = flow.snapshot(now).pathDelayMicroseconds;
+    std::cout << "rolling_min_rtt path_delay_us=" << pathDelayUs << '\n';
+    require(pathDelayUs <= 75000, "Hard RTT expiry jumped path delay to a single noisy sample");
+}
+
 } // namespace
 int main() {
     try {
@@ -300,6 +391,10 @@ int main() {
         singleStallWaveDoesNotTripleSlash();
         cliffLinkAvoidsPeriodicSawtooth();
         midRttNarrowLinkAgeStallBackoff();
+        appLimitedBurstsDoNotPoisonDeliveryOrByteWindow();
+        desktopRecoversToClarityBudgetWithoutHeavyLoad();
+        transientSingleRetransmitJitterOnLightFlightDoesNotHalveBitrate();
+        rollingMinRttAvoidsHardExpirySpike();
         auto now = DesktopFrameFlow::Clock::time_point{1s};
         DesktopFrameFlow flow;
         DesktopFrameFlow motionCredit;

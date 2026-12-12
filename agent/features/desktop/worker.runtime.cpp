@@ -513,12 +513,24 @@ class DesktopWorker {
         if (!failure_) {
             return;
         }
+        const auto suffix = [&]() -> std::string {
+            if (ready_) {
+                return {};
+            }
+            const auto d = video_.diagnostics();
+            return " (before_ready capture_calls=" + std::to_string(d.captureCalls) +
+                   " timeouts=" + std::to_string(d.captureTimeouts) +
+                   " resets=" + std::to_string(d.captureResets) +
+                   " reset_code=" + std::to_string(static_cast<int>(d.lastCaptureResetCode)) +
+                   " encoded=" + std::to_string(d.encodedFrames) +
+                   " idd=" + std::string(d.usingIddPixels ? "1" : "0") + ")";
+        }();
         try {
             std::rethrow_exception(failure_);
         } catch (const std::exception& error) {
-            reportDesktopFailure(failureStage_, error.what(), session_);
+            reportDesktopFailure(failureStage_, std::string(error.what()) + suffix, session_);
         } catch (...) {
-            reportDesktopFailure(failureStage_, "Unknown desktop worker exception", session_);
+            reportDesktopFailure(failureStage_, "Unknown desktop worker exception" + suffix, session_);
         }
     }
     struct OutstandingProbe {

@@ -86,12 +86,35 @@ class DisplayActivity {
             (void)PowerSetRequest(request_.get(), PowerRequestSystemRequired);
             (void)PowerSetRequest(request_.get(), PowerRequestDisplayRequired);
         }
-        (void)SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+        wake(false);
     }
     ~DisplayActivity() {
         if (request_) {
             PowerClearRequest(request_.get(), PowerRequestDisplayRequired);
             PowerClearRequest(request_.get(), PowerRequestSystemRequired);
+        }
+    }
+    void wake(bool nudgeCursor) noexcept {
+        (void)SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        // After an unattended Sleeping (Idle) reboot (e.g. Windows Update),
+        // Windows suppresses PowerRequestDisplayRequired alone until real or
+        // synthetic HID input transitions the console out of UserAbsent.
+        if (nudgeCursor) {
+            INPUT forward{};
+            forward.type = INPUT_MOUSE;
+            forward.mi.dwFlags = MOUSEEVENTF_MOVE;
+            forward.mi.dx = 1;
+            (void)SendInput(1, &forward, sizeof(INPUT));
+            INPUT back{};
+            back.type = INPUT_MOUSE;
+            back.mi.dwFlags = MOUSEEVENTF_MOVE;
+            back.mi.dx = -1;
+            (void)SendInput(1, &back, sizeof(INPUT));
+        } else {
+            INPUT input{};
+            input.type = INPUT_MOUSE;
+            input.mi.dwFlags = MOUSEEVENTF_MOVE;
+            (void)SendInput(1, &input, sizeof(INPUT));
         }
     }
 
@@ -571,6 +594,8 @@ struct DesktopCapture::State {
     std::uint32_t lastPixelsWidth = 0, lastPixelsHeight = 0;
     std::unique_ptr<IddSharedCapture> iddCapture;
     bool useIddPixels = false;
+    Clock::time_point nextWakeAt = Clock::now() + std::chrono::milliseconds(300);
+    unsigned wakeEscalations = 0;
     StagingReadback readback;
     DxgiPointerTracker pointer;
 };
@@ -639,18 +664,24 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
         const auto expectedW = static_cast<std::uint32_t>(std::max<LONG>(0, state_->bounds.right - state_->bounds.left));
         const auto expectedH = static_cast<std::uint32_t>(std::max<LONG>(0, state_->bounds.bottom - state_->bounds.top));
         auto idd = std::make_unique<IddSharedCapture>();
-        if (idd->waitForDriverReady(std::chrono::milliseconds(500), expectedW, expectedH) && idd->isActiveInSystemMemory()) {
+        bool iddReady = idd->waitForDriverReady(std::chrono::milliseconds(250), expectedW, expectedH) && idd->isActiveInSystemMemory();
+        if (!iddReady) {
+            if (state_->activity) {
+                state_->activity->wake(true);
+            }
+            (void)InvalidateRect(nullptr, nullptr, FALSE);
+            iddReady = idd->waitForDriverReady(std::chrono::milliseconds(500), expectedW, expectedH) && idd->isActiveInSystemMemory();
+        }
+        if (iddReady) {
             state_->iddCapture = std::move(idd);
             state_->useIddPixels = true;
             state_->description.DesktopImageInSystemMemory = TRUE;
             state_->description.Rotation = outputDescription.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED ? outputDescription.Rotation : DXGI_MODE_ROTATION_IDENTITY;
             return;
         }
-        if (idd->isDriverActive()) {
-            // Keep the SHM channel for custom resolution control while DXGI handles pixel capture.
-            state_->iddCapture = std::move(idd);
-            state_->useIddPixels = false;
-        }
+        // Keep the SHM channel for custom resolution control and post-wake IDD promotion while DXGI handles pixel capture.
+        state_->iddCapture = std::move(idd);
+        state_->useIddPixels = false;
     }
     require(D3D11CreateDevice(selectedAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                               nullptr, 0, D3D11_SDK_VERSION, &state_->device, nullptr, &state_->context),
@@ -674,6 +705,9 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
 DesktopCapture::~DesktopCapture() = default;
 bool DesktopCapture::customModeSupported() const noexcept {
     return state_->iddCapture != nullptr && state_->iddCapture->isDriverActive();
+}
+bool DesktopCapture::usingIddPixels() const noexcept {
+    return state_->useIddPixels;
 }
 std::vector<DesktopCapture::DisplayMode> DesktopCapture::displayModes() const {
     ScopedDpiContext dpi;
@@ -823,6 +857,24 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             state_->bounds, static_cast<std::uint32_t>(state_->description.Rotation),
             state_->captureEpoch, state_->sourceSerial, timing->stages);
     };
+    auto maybeEscalateInitialWake = [&]() {
+        if (state_->pixelsCaptured || state_->wakeEscalations >= 4) {
+            return;
+        }
+        const auto now = Clock::now();
+        if (now < state_->nextWakeAt) {
+            return;
+        }
+        ++state_->wakeEscalations;
+        state_->nextWakeAt = now + std::chrono::milliseconds(500);
+        if (state_->activity) {
+            state_->activity->wake(true);
+        }
+        (void)InvalidateRect(nullptr, nullptr, FALSE);
+        if (!state_->useIddPixels && state_->iddCapture && state_->iddCapture->isActiveInSystemMemory()) {
+            throw CaptureReset();
+        }
+    };
     if (state_->useIddPixels && state_->iddCapture) {
         resetCaptureTiming(true);
         if (!readPixels) {
@@ -835,6 +887,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             timeout, !state_->pixelsCaptured, state_->captureEpoch, state_->sourceSerial,
             frame, reusablePixels, timing, directConsumer);
         if (!gotFrame) {
+            maybeEscalateInitialWake();
             return pollCursorOnly();
         }
         const auto expectedW = static_cast<std::uint32_t>(std::max<LONG>(0, state_->bounds.right - state_->bounds.left));
@@ -886,6 +939,7 @@ std::optional<CapturedFrame> DesktopCapture::nextFrame(std::chrono::milliseconds
             frame.stageTiming = timing->stages;
             return frame;
         }
+        maybeEscalateInitialWake();
         return pollCursorOnly();
     }
     require(result, "AcquireNextFrame (recreate capture after access loss)");

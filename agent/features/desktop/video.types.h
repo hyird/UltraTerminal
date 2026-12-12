@@ -51,6 +51,9 @@ struct DesktopVideoDiagnostics {
     std::uint64_t pixelUpdates = 0;
     std::uint64_t cursorOnlyUpdates = 0;
     std::uint64_t captureTimeouts = 0;
+    std::uint64_t captureResets = 0;
+    wire::DesktopFault::Code lastCaptureResetCode = wire::DesktopFault::CODE_UNKNOWN;
+    bool usingIddPixels = false;
     std::uint64_t pendingBeforeDeadlineCalls = 0;
     std::uint64_t backpressuredCalls = 0;
     // Worker-produced VIDEO updates are not owner-loop publications. Rejected
