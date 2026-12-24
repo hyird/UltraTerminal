@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <memory>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "connection.config.h"
 
@@ -12,7 +12,7 @@ namespace ultraterimal::agent {
 struct ControlCheck {
     unsigned heartbeatSeconds = 0;
 };
-asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, ConnectionConfig config);
+asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop_ref loop, ConnectionConfig config);
 struct ControlStatistics {
     std::uint64_t attempts = 0;
     std::uint64_t connections = 0;
@@ -28,7 +28,7 @@ class ConsoleSessionEvents;
 class ControlRuntime {
   public:
     // Empty executable disables desktop dispatch for connection-only probes.
-    ControlRuntime(ruvia::event_loop loop, ConnectionConfig config, std::filesystem::path desktopExecutable = {}, ConsoleSessionEvents* consoleEvents = nullptr, ruvia::event_loop_pool* loopPool = nullptr);
+    ControlRuntime(ruvia::event_loop_ref loop, ConnectionConfig config, std::filesystem::path desktopExecutable = {}, ConsoleSessionEvents* consoleEvents = nullptr, ruvia::worker_pool* loopPool = nullptr);
     ~ControlRuntime();
     ControlRuntime(const ControlRuntime&) = delete;
     ControlRuntime& operator=(const ControlRuntime&) = delete;

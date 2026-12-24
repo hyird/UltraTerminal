@@ -1,120 +1,72 @@
 #pragma once
-#include <atomic>
 #include <chrono>
-#include <functional>
+#include <cstddef>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
-#include <ruvia/channel.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 
-#include "common/task_scope.h"
+#include "common/mailbox.h"
+#include "common/task_group.h"
 #include "features/native/native.transport.h"
 #include "ultraterimal/protocol/file.protocol.h"
 
 namespace ultraterimal::server {
 struct ServerRuntime;
+struct FileAdmissions;
+enum class FilePairStatus { kPaired,
+                            kBusy,
+                            kSetupFailed };
+
 struct FileTransferBridge {
-    std::string transferId;
-    std::string deviceId;
-    std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> toHttp;
-    std::optional<std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>>> toAgent;
-    std::optional<ruvia::one_shot_completion<bool>> connectedCompletion;
-    std::optional<ruvia::one_shot_receiver<bool>> connectedReceiver;
-    std::mutex mutex;
-    std::function<void()> onRelease;
-    bool paired = false;
-    bool closed = false;
+    const std::string transferId;
+    Mailbox<std::string> toHttp;
+    std::optional<Mailbox<std::string>> toAgent;
+    Mailbox<FilePairStatus> connected;
 
-    FileTransferBridge(std::string id, std::string device, ruvia::worker_ref httpWorker, std::function<void()> release = {})
-        : transferId(std::move(id)),
-          deviceId(std::move(device)),
-          toHttp(ruvia::make_channel<std::string>(httpWorker, {.capacity_ = 8})),
-          onRelease(std::move(release)) {
-        auto [completion, receiver] = ruvia::make_one_shot<bool>(httpWorker);
-        connectedCompletion.emplace(std::move(completion));
-        connectedReceiver.emplace(std::move(receiver));
-    }
+    FileTransferBridge(std::string id, ruvia::worker_ref httpWorker)
+        : transferId(std::move(id)), toHttp(httpWorker, 8), connected(std::move(httpWorker)) {}
     ~FileTransferBridge() { close(); }
+    ruvia::task<bool> waitForDispatch(ruvia::operation_options options);
+    void close() noexcept;
 
-    void close() {
-        std::optional<ruvia::one_shot_completion<bool>> pending;
-        std::function<void()> release;
-        {
-            std::lock_guard lock(mutex);
-            if (closed) {
-                return;
-            }
-            closed = true;
-            pending = std::move(connectedCompletion);
-            release = std::move(onRelease);
-            if (toAgent) {
-                toAgent->first.close();
-            }
-        }
-        toHttp.first.close();
-        if (pending && pending->valid()) {
-            (void)pending->complete(false);
-        }
-        if (release) {
-            release();
-        }
-    }
+  private:
+    friend class FileTransferHub;
+    std::shared_ptr<FileAdmissions> admissions_;
+    std::optional<Mailbox<bool>> dispatch_;
 };
 
 class FileTransferHub {
   public:
-    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, ruvia::worker_ref httpWorker);
+    FileTransferHub();
+    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, ruvia::worker_ref httpWorker, std::size_t pathBytes);
     std::shared_ptr<FileTransferBridge> pair(const std::string& transferId, const std::string& deviceId, ruvia::worker_ref agentWorker);
-    void remove(const std::string& transferId);
+    bool reject(const wire::FileTransferRejected& rejection, const std::string& deviceId);
 
   private:
-    std::mutex mutex_;
-    std::unordered_map<std::string, std::shared_ptr<FileTransferBridge>> pending_;
-    std::shared_ptr<std::atomic<std::size_t>> activeCount_ = std::make_shared<std::atomic<std::size_t>>(0);
+    std::shared_ptr<FileAdmissions> admissions_;
 };
 
+// Either peer leaving must wake the other even while it holds its own reference.
 struct FileTransferLease {
-    std::shared_ptr<FileTransferHub> hub;
     std::shared_ptr<FileTransferBridge> bridge;
-
-    FileTransferLease() = default;
-    FileTransferLease(std::shared_ptr<FileTransferHub> h, std::shared_ptr<FileTransferBridge> b)
-        : hub(std::move(h)), bridge(std::move(b)) {}
-    FileTransferLease(FileTransferLease&& other) noexcept = default;
-    FileTransferLease& operator=(FileTransferLease&& other) noexcept {
-        if (this != &other) {
-            reset();
-            hub = std::move(other.hub);
-            bridge = std::move(other.bridge);
-        }
-        return *this;
-    }
-    FileTransferLease(const FileTransferLease&) = delete;
-    FileTransferLease& operator=(const FileTransferLease&) = delete;
-    ~FileTransferLease() { reset(); }
-
-    void reset() noexcept {
+    explicit FileTransferLease(std::shared_ptr<FileTransferBridge> value = {}) : bridge(std::move(value)) {}
+    FileTransferLease(FileTransferLease&&) noexcept = default;
+    FileTransferLease& operator=(FileTransferLease&&) = delete;
+    ~FileTransferLease() {
         if (bridge) {
-            if (hub) {
-                hub->remove(bridge->transferId);
-            }
             bridge->close();
-            bridge.reset();
         }
-        hub.reset();
     }
 };
 
 enum class FileSessionOpenStatus {
     kOk,
-    kTooManyTransfers,
+    kDeviceBusy,
+    kDispatchFailed,
     kDeviceUnavailable,
     kTimeout,
     kAborted,
@@ -126,7 +78,7 @@ struct FileSessionOpenResult {
     FileSessionOpenStatus status = FileSessionOpenStatus::kAborted;
     wire::FileErrorCode agentError = wire::FILE_ERROR_NONE;
     wire::FileTransferMeta meta;
-    FileTransferLease lease;
+    FileTransferLease lease{};
 };
 
 ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_ref& worker,
@@ -148,22 +100,19 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
     if (!hello || !hello->has_hello()) {
         co_return;
     }
-    auto bridge = hub.pair(hello->hello().transfer_id(), deviceId, context.worker());
+    FileTransferLease guard(hub.pair(hello->hello().transfer_id(), deviceId, context.worker()));
+    const auto& bridge = guard.bridge;
     if (!bridge) {
         co_return;
     }
-    struct BridgeGuard {
-        std::shared_ptr<FileTransferBridge> bridge;
-        ~BridgeGuard() { bridge->close(); }
-    } guard{bridge};
 
-    co_await runTaskScope(
+    co_await runTaskGroup(
         context.worker(),
-        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
-            scope.spawn([](Connection* sock, std::shared_ptr<FileTransferBridge> br, ruvia::task_scope* sc) -> ruvia::task<void> {
+        [&](ruvia::task_group& scope) -> ruvia::task<void> {
+            scope.spawn([](Connection* sock, std::shared_ptr<FileTransferBridge> br, ruvia::task_group* sc) -> ruvia::task<void> {
                 try {
                     while (!sc->stop_requested()) {
-                        auto incoming = co_await br->toAgent->second.receive({.stop_token_ = sc->token()});
+                        auto incoming = co_await br->toAgent->receive({.stop_token_ = sc->token()});
                         if (!incoming.has_value()) {
                             break;
                         }
@@ -178,12 +127,14 @@ ruvia::task<void> serveFileTransfer(Context& context, Connection& socket, FileTr
 
             try {
                 while (!scope.stop_requested()) {
-                    auto msg = co_await socket.read(std::chrono::seconds(90));
+                    // Uploads send no inbound frame between metadata and the
+                    // final receipt. The HTTP/MCP lease bounds each wait and
+                    // closing it wakes the writer, which aborts this read.
+                    auto msg = co_await socket.read();
                     if (!msg || !msg->is_binary()) {
                         break;
                     }
-                    const auto sent = co_await bridge->toHttp.first.send_wait(msg->takeBytes(), {.stop_token_ = scope.token()});
-                    if (!sent.accepted()) {
+                    if (!(co_await bridge->toHttp.send(msg->takeBytes(), {.stop_token_ = scope.token()}))) {
                         break;
                     }
                 }

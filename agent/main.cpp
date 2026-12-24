@@ -16,7 +16,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "config/command_line.config.h"
 #include "config/version.config.h"
@@ -36,10 +36,7 @@
 namespace {
 void runControlLoop(const ultraterimal::agent::ConnectionConfig& config, ultraterimal::agent::ConsoleSessionEvents* consoleEvents, std::stop_token serviceStop, bool watchSignals) {
     using namespace ultraterimal::agent;
-    const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
-    const auto serviceThreads = std::min<std::size_t>(coreCount, 2u);
-    const auto blockingThreads = std::clamp<std::size_t>(coreCount * 2u, 4u, 8u);
-    ruvia::event_loop_pool loopPool{{.loop_count_ = serviceThreads, .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = blockingThreads, .queue_capacity_ = 64}}};
+    ruvia::worker_pool loopPool{{.io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{}}};
     auto controlLoop = loopPool.loop_for("control");
     ControlRuntime runtime(controlLoop, config, agentExecutablePath(), consoleEvents, &loopPool);
     std::optional<asio::signal_set> signals;
@@ -80,27 +77,20 @@ int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
         std::vector<std::wstring_view> arguments;
-        for (int i = 1; i < argc; ++i) {
-            arguments.emplace_back(argv[i]);
-        }
-        const auto options = parseCommandLine(arguments);
-        background = options && (options->command == Command::kService || options->command == Command::kDesktop || options->command == Command::kDesktopTool || options->command == Command::kApplyUpdate);
-        if (!options) {
-            std::wcerr << options.error() << L'\n';
-            return 2;
-        }
+        auto& errors = std::wcerr;
 #else
         std::vector<std::string_view> arguments;
+        auto& errors = std::cerr;
+#endif
         for (int i = 1; i < argc; ++i) {
             arguments.emplace_back(argv[i]);
         }
         const auto options = parseCommandLine(arguments);
-        background = options && (options->command == Command::kService || options->command == Command::kApplyUpdate);
         if (!options) {
-            std::cerr << options.error() << '\n';
+            errors << options.error() << '\n';
             return 2;
         }
-#endif
+        background = options->command == Command::kService || options->command == Command::kDesktop || options->command == Command::kDesktopTool || options->command == Command::kApplyUpdate;
         switch (options->command) {
         case Command::kApplyUpdate:
             return runAgentUpdate();
@@ -168,7 +158,7 @@ int main(int argc, char** argv) {
             DesktopParent parent(options->windowsSession, options->parentProcess);
             const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
             ruvia::blocking_pool blockingPool{{.thread_count_ = coreCount, .queue_capacity_ = std::max<std::size_t>(64u, coreCount * 16u)}};
-            ruvia::event_loop_pool loopPool{{.loop_count_ = 1, .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = &blockingPool}};
+            ruvia::worker_pool loopPool{{.loop_count_ = 1, .queue_capacity_ = 256, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = &blockingPool}};
             auto workerLoop = loopPool.next_loop();
             auto pipe = NamedPipeTransport::connect(ruvia::asio_executor(workerLoop), options->pipeName, options->parentProcess);
             std::promise<std::pair<std::exception_ptr, std::uint32_t>> completed;

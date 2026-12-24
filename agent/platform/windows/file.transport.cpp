@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cstring>
+#include <cwctype>
 #include <deque>
 #include <filesystem>
 #include <limits>
@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include "platform/file_list.protocol.h"
 #include "platform/windows/handle.types.h"
 #include "platform/windows/win32_platform.transport.h"
 #include "platform/zip.protocol.h"
@@ -149,10 +150,13 @@ struct PendingZipTask {
 wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
     wire::FileListResult result;
     result.set_request_id(request.request_id());
+    if (!protocol::validFileListCursor(request.after())) {
+        result.set_error(wire::FILE_ERROR_INVALID_PATH);
+        return result;
+    }
     if (request.path().empty()) {
+        FileListPage page(request);
         const DWORD mask = GetLogicalDrives();
-        result.set_success(true);
-        result.set_error(wire::FILE_ERROR_NONE);
         for (int i = 0; i < 26; ++i) {
             if ((mask & (1u << i)) == 0) {
                 continue;
@@ -162,13 +166,9 @@ wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
             if (type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR) {
                 continue;
             }
-            auto* entry = result.add_entries();
-            entry->set_name(std::string{static_cast<char>('A' + i), ':', '\\'});
-            entry->set_directory(true);
-            entry->set_size(0);
-            entry->set_modified_unix_seconds(0);
+            page.add(std::string{static_cast<char>('A' + i), ':', '\\'}, true, 0, 0);
         }
-        return result;
+        return page.finish();
     }
 
     std::wstring widePath;
@@ -208,14 +208,7 @@ wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
         }
     }
 
-    struct RawEntry {
-        std::string name;
-        std::string sortKey;
-        bool directory = false;
-        std::uint64_t size = 0;
-        std::int64_t modified = 0;
-    };
-    std::vector<RawEntry> entries;
+    FileListPage page(request, std::move(normalized), std::move(parent));
     if (finder.handle != INVALID_HANDLE_VALUE) {
         do {
             const std::wstring_view nameView(data.cFileName);
@@ -223,65 +216,25 @@ wire::FileListResult listWindowsFiles(const wire::FileListRequest& request) {
                 continue;
             }
             std::string utf8Name = wideToUtf8(nameView);
-            if (utf8Name.empty() || utf8Name.size() > 512) {
+            if (!protocol::validFileListName(utf8Name)) {
                 continue;
             }
-            RawEntry entry;
-            entry.name = std::move(utf8Name);
-            entry.sortKey = entry.name;
-            std::transform(entry.sortKey.begin(), entry.sortKey.end(), entry.sortKey.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            entry.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            if (!entry.directory) {
-                ULARGE_INTEGER size{};
+            const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            ULARGE_INTEGER size{};
+            if (!directory) {
                 size.LowPart = data.nFileSizeLow;
                 size.HighPart = data.nFileSizeHigh;
-                entry.size = size.QuadPart;
             }
-            entry.modified = fileTimeToUnixSeconds(data.ftLastWriteTime);
-            entries.push_back(std::move(entry));
-            if (entries.size() >= protocol::kMaximumFileListEntries * 4) {
-                result.set_truncated(true);
-                break;
-            }
+            page.add(std::move(utf8Name), directory, size.QuadPart, fileTimeToUnixSeconds(data.ftLastWriteTime));
         } while (FindNextFileW(finder.handle, &data));
-        if (!result.truncated()) {
-            const DWORD lastErr = GetLastError();
-            if (lastErr != ERROR_NO_MORE_FILES) {
-                result.set_success(false);
-                result.set_error(mapWin32Error(lastErr));
-                return result;
-            }
+        const DWORD lastErr = GetLastError();
+        if (lastErr != ERROR_NO_MORE_FILES) {
+            result.set_success(false);
+            result.set_error(mapWin32Error(lastErr));
+            return result;
         }
     }
-
-    std::sort(entries.begin(), entries.end(), [](const RawEntry& a, const RawEntry& b) {
-        if (a.directory != b.directory) {
-            return a.directory;
-        }
-        return a.sortKey < b.sortKey;
-    });
-
-    result.set_success(true);
-    result.set_error(wire::FILE_ERROR_NONE);
-    result.set_normalized_path(normalized);
-    result.set_parent_path(parent);
-
-    std::size_t estimatedBytes = normalized.size() + parent.size() + 64;
-    for (const auto& item : entries) {
-        const std::size_t entryBytes = item.name.size() + 36;
-        if (static_cast<std::size_t>(result.entries_size()) >= protocol::kMaximumFileListEntries ||
-            estimatedBytes + entryBytes > protocol::kMaximumFileListControlBytes) {
-            result.set_truncated(true);
-            break;
-        }
-        auto* out = result.add_entries();
-        out->set_name(item.name);
-        out->set_directory(item.directory);
-        out->set_size(item.size);
-        out->set_modified_unix_seconds(item.modified);
-        estimatedBytes += entryBytes;
-    }
-    return result;
+    return page.finish();
 }
 
 wire::FileStatResult statWindowsFile(const wire::FileStatRequest& request) {
@@ -504,16 +457,16 @@ std::uint64_t FileDownloadStream::declaredSize() const noexcept { return state_-
 bool FileDownloadStream::isArchiveZip() const noexcept { return state_->archiveZip; }
 std::uint64_t FileDownloadStream::bytesProduced() const noexcept { return state_->bytesProduced; }
 
-std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDownloadStream::open(std::string_view utf8Path) {
+tl::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDownloadStream::open(std::string_view utf8Path) {
     std::wstring widePath;
     std::string normalized;
     std::string parent;
     if (!normalizeWindowsPath(utf8Path, widePath, normalized, parent)) {
-        return std::unexpected(wire::FILE_ERROR_INVALID_PATH);
+        return tl::unexpected(wire::FILE_ERROR_INVALID_PATH);
     }
     WIN32_FILE_ATTRIBUTE_DATA attrs{};
     if (!GetFileAttributesExW(extendedPath(widePath).c_str(), GetFileExInfoStandard, &attrs)) {
-        return std::unexpected(mapWin32Error(GetLastError()));
+        return tl::unexpected(mapWin32Error(GetLastError()));
     }
 
     auto state = std::make_unique<State>();
@@ -534,7 +487,7 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
 
         const auto check = state->enqueueDirectoryChildren(rootTask);
         if (check != wire::FILE_ERROR_NONE) {
-            return std::unexpected(check);
+            return tl::unexpected(check);
         }
         state->filename = leaf + ".zip";
         state->declaredSize = 0;
@@ -544,11 +497,11 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
 
     UniqueHandle opened(CreateFileW(extendedPath(widePath).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     if (!opened) {
-        return std::unexpected(mapWin32Error(GetLastError()));
+        return tl::unexpected(mapWin32Error(GetLastError()));
     }
     LARGE_INTEGER fileSize{};
     if (!GetFileSizeEx(opened.get(), &fileSize) || fileSize.QuadPart < 0) {
-        return std::unexpected(mapWin32Error(GetLastError()));
+        return tl::unexpected(mapWin32Error(GetLastError()));
     }
     state->singleFile = std::move(opened);
     state->filename = std::move(leaf);
@@ -557,7 +510,7 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
     return std::unique_ptr<FileDownloadStream>(new FileDownloadStream(std::move(state)));
 }
 
-std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(std::size_t maxBytes) {
+tl::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(std::size_t maxBytes) {
     if (maxBytes == 0 || maxBytes > protocol::kFileTransferChunkBytes) {
         maxBytes = protocol::kFileTransferChunkBytes;
     }
@@ -565,21 +518,12 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
         if (state_->finished || !state_->singleFile) {
             return std::string{};
         }
-        wire::FileErrorCode readError = wire::FILE_ERROR_NONE;
-        std::size_t bytesRead = 0;
-        std::string chunk;
-        chunk.resize_and_overwrite(maxBytes, [&](char* dst, std::size_t n) noexcept -> std::size_t {
-            DWORD readBytes = 0;
-            if (!ReadFile(state_->singleFile.get(), dst, static_cast<DWORD>(n), &readBytes, nullptr)) {
-                readError = mapWin32Error(GetLastError());
-                return 0;
-            }
-            bytesRead = readBytes;
-            return readBytes;
-        });
-        if (readError != wire::FILE_ERROR_NONE) {
-            return std::unexpected(readError);
+        std::string chunk(maxBytes, '\0');
+        DWORD bytesRead = 0;
+        if (!ReadFile(state_->singleFile.get(), chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, nullptr)) {
+            return tl::unexpected(mapWin32Error(GetLastError()));
         }
+        chunk.resize(bytesRead);
         if (bytesRead == 0) {
             state_->finished = true;
             state_->singleFile.reset();
@@ -591,7 +535,7 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
 
     const auto err = state_->advanceZip(maxBytes);
     if (err != wire::FILE_ERROR_NONE) {
-        return std::unexpected(err);
+        return tl::unexpected(err);
     }
     std::string chunk = state_->zip.takeChunk(maxBytes);
     state_->bytesProduced += chunk.size();
@@ -621,39 +565,39 @@ FileUploadSink::~FileUploadSink() = default;
 const std::string& FileUploadSink::filename() const noexcept { return state_->filename; }
 std::uint64_t FileUploadSink::bytesWritten() const noexcept { return state_->bytesWritten; }
 
-std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSink::open(std::string_view utf8Path, bool overwrite) {
+tl::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSink::open(std::string_view utf8Path, bool overwrite) {
     std::wstring widePath;
     std::string normalized;
     std::string parent;
     if (!normalizeWindowsPath(utf8Path, widePath, normalized, parent)) {
-        return std::unexpected(wire::FILE_ERROR_INVALID_PATH);
+        return tl::unexpected(wire::FILE_ERROR_INVALID_PATH);
     }
     if (widePath.size() <= 3) {
-        return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
+        return tl::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
     }
     const DWORD attrs = GetFileAttributesW(extendedPath(widePath).c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES) {
         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
+            return tl::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
         }
         if (!overwrite) {
-            return std::unexpected(wire::FILE_ERROR_ALREADY_EXISTS);
+            return tl::unexpected(wire::FILE_ERROR_ALREADY_EXISTS);
         }
     }
     const auto parentPath = std::filesystem::path(widePath).parent_path().wstring();
     const DWORD parentAttrs = GetFileAttributesW(extendedPath(parentPath).c_str());
     if (parentAttrs == INVALID_FILE_ATTRIBUTES) {
-        return std::unexpected(mapWin32Error(GetLastError()));
+        return tl::unexpected(mapWin32Error(GetLastError()));
     }
     if ((parentAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        return std::unexpected(wire::FILE_ERROR_NOT_DIRECTORY);
+        return tl::unexpected(wire::FILE_ERROR_NOT_DIRECTORY);
     }
 
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
     const std::wstring tempPath = parentPath + (parentPath.back() == L'\\' ? L"" : L"\\") + L".utpart." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(nonce);
     UniqueHandle opened(CreateFileW(extendedPath(tempPath).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!opened) {
-        return std::unexpected(mapWin32Error(GetLastError()));
+        return tl::unexpected(mapWin32Error(GetLastError()));
     }
     struct TempFileCleanup {
         HANDLE handle = nullptr;

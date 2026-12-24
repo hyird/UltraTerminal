@@ -1,0 +1,231 @@
+#include "update_journal.transport.h"
+
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
+#ifdef _WIN32
+#include "platform/windows/handle.types.h"
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "platform/linux/posix.transport.h"
+#endif
+
+namespace ultraterimal::agent {
+namespace {
+using Result = wire::AgentUpdateResult;
+constexpr std::string_view kResultPrefix = "result-";
+constexpr std::size_t kMaxRecordBytes = 1024;
+
+std::filesystem::path resultPath(const std::filesystem::path& directory, std::string_view id) {
+    if (!protocol::validHexToken64(id)) {
+        throw std::invalid_argument("Invalid update operation ID");
+    }
+    return directory / ("result-" + std::string(id));
+}
+
+void checkDirectory(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        throw std::runtime_error("Invalid updater directory");
+    }
+#else
+    struct stat info{};
+    if (::lstat(directory.c_str(), &info) || !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid()) {
+        throw std::runtime_error("Invalid updater directory");
+    }
+#endif
+}
+
+// Install without replacing an existing reservation or unacknowledged result.
+// A crash can leave a temporary file, never a partially readable record.
+void publish(const std::filesystem::path& path, const std::string& bytes) {
+    if (bytes.empty() || bytes.size() > kMaxRecordBytes) {
+        throw std::runtime_error("Invalid update record length");
+    }
+#ifdef _WIN32
+    auto temporary = path;
+    temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId());
+    UniqueHandle output(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    DWORD written = 0;
+    const auto size = static_cast<DWORD>(bytes.size());
+    const bool complete = output && WriteFile(output.get(), bytes.data(), size, &written, nullptr) && written == size && FlushFileBuffers(output.get());
+    output.reset();
+    if (!complete || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary.c_str());
+        throw std::runtime_error("Cannot publish update record");
+    }
+#else
+    auto temporary = path.string() + ".tmp-XXXXXX";
+    UniqueFd output(::mkostemp(temporary.data(), O_CLOEXEC));
+    if (!output) {
+        throw std::system_error(errno, std::generic_category(), "Create update record");
+    }
+    const bool complete = ::write(output.get(), bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
+                          ::fsync(output.get()) == 0 && ::link(temporary.c_str(), path.c_str()) == 0;
+    const auto error = errno;
+    ::unlink(temporary.c_str());
+    if (!complete) {
+        throw std::system_error(error, std::generic_category(), "Publish update record");
+    }
+    UniqueFd parent(::open(path.parent_path().c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+    if (!parent || ::fsync(parent.get()) != 0) {
+        throw std::system_error(errno, std::generic_category(), "Sync update record");
+    }
+#endif
+}
+
+template <typename Message>
+Message readRecord(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::array<char, kMaxRecordBytes + 1> bytes;
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    auto record = protocol::parseBoundedProto<Message>({bytes.data(), static_cast<std::size_t>(input.gcount())}, kMaxRecordBytes);
+    if (input.bad() || !record || !protocol::validHexToken64(record->operation_id())) {
+        throw std::runtime_error("Invalid update record");
+    }
+    return std::move(*record);
+}
+
+Result readResult(const std::filesystem::path& path, std::string_view id) {
+    auto result = readRecord<Result>(path);
+    if (result.operation_id() != id ||
+        (result.status() != Result::COMPLETED && result.status() != Result::FAILED && result.status() != Result::BUSY) ||
+        (result.status() == Result::COMPLETED && result.exit_code() != 0 && result.exit_code() != 3010) ||
+        (result.status() == Result::BUSY && result.exit_code() != 0)) {
+        throw std::runtime_error("Invalid update outcome");
+    }
+    return result;
+}
+
+void writeResult(const std::filesystem::path& directory, std::string_view id, Result::Status status, std::uint32_t code) {
+    Result result;
+    result.set_operation_id(id.data(), id.size());
+    result.set_status(status);
+    result.set_exit_code(code);
+    publish(resultPath(directory, id), result.SerializeAsString());
+}
+
+bool updaterRunning(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    (void)directory;
+    UniqueHandle mutex(OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\UltraterimalAgentUpdate"));
+    return mutex || GetLastError() != ERROR_FILE_NOT_FOUND;
+#else
+    UniqueFd lock(::open((directory / "lock").c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    return !lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0;
+#endif
+}
+} // namespace
+
+std::optional<wire::AgentUpdate> UpdateJournal::operation() const {
+    const auto path = directory_ / "operation";
+    if (!std::filesystem::exists(path)) {
+        return {};
+    }
+    auto request = readRecord<wire::AgentUpdate>(path);
+    if (!protocol::validUpdate(request)) {
+        throw std::runtime_error("Invalid update reservation");
+    }
+    return request;
+}
+
+std::optional<wire::AgentUpdate> UpdateJournal::launchRequest() const {
+    checkDirectory(directory_);
+    auto request = operation();
+    if (request && std::filesystem::exists(resultPath(directory_, request->operation_id()))) {
+        return {};
+    }
+    return request;
+}
+
+bool UpdateJournal::reserve(const wire::AgentUpdate& request) const {
+    if (!protocol::validHexToken64(request.operation_id()) || !protocol::validUpdate(request)) {
+        throw std::invalid_argument("Invalid update request");
+    }
+    std::filesystem::create_directory(directory_);
+    checkDirectory(directory_);
+#ifndef _WIN32
+    if (::chmod(directory_.c_str(), 0700) != 0) {
+        throw std::system_error(errno, std::generic_category(), "Protect updater directory");
+    }
+#endif
+    const auto& id = request.operation_id();
+    const auto active = operation();
+    if ((active && active->operation_id() == id) || std::filesystem::exists(resultPath(directory_, id))) {
+        return false;
+    }
+    const auto outbox = pending();
+    if (active || !outbox.results.empty() || updaterRunning(directory_)) {
+        // Leave room for the running updater's terminal outcome.
+        if (outbox.results.size() + (outbox.running ? 1 : 0) >= kCapacity) {
+            throw std::length_error("Update outcome capacity reached");
+        }
+        writeResult(directory_, id, Result::BUSY, 0);
+        return false;
+    }
+    publish(directory_ / "operation", request.SerializeAsString());
+    return true;
+}
+
+void UpdateJournal::finish(std::string_view operationId, std::uint32_t code) const {
+    const auto active = operation();
+    if (!active || active->operation_id() != operationId) {
+        throw std::runtime_error("Update reservation changed");
+    }
+    writeResult(directory_, operationId, code == 0 || code == 3010 ? Result::COMPLETED : Result::FAILED, code);
+}
+
+UpdateJournal::Pending UpdateJournal::pending() const {
+    Pending outbox;
+    if (!std::filesystem::exists(directory_)) {
+        return outbox;
+    }
+    checkDirectory(directory_);
+    const auto active = operation();
+    if (active && !std::filesystem::exists(resultPath(directory_, active->operation_id()))) {
+        const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(directory_ / "operation");
+        if (age >= std::chrono::minutes(20) && !updaterRunning(directory_)) {
+            finish(active->operation_id(), 1);
+        } else {
+            outbox.running = true;
+        }
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(kResultPrefix) || name.size() != kResultPrefix.size() + 64) {
+            continue;
+        }
+        if (outbox.results.size() == kCapacity) {
+            throw std::runtime_error("Too many update outcomes");
+        }
+        outbox.results.push_back(readResult(entry.path(), std::string_view(name).substr(kResultPrefix.size())));
+    }
+    return outbox;
+}
+
+bool UpdateJournal::acknowledge(std::string_view operationId) const {
+    const auto result = resultPath(directory_, operationId);
+    if (!std::filesystem::exists(result)) {
+        return false;
+    }
+    checkDirectory(directory_);
+    (void)readResult(result, operationId);
+    // Remove the reservation first: a crash between removals must leave a
+    // replayable outcome, not a running operation without its result.
+    if (const auto active = operation(); active && active->operation_id() == operationId) {
+        std::filesystem::remove(directory_ / "operation");
+    }
+    return std::filesystem::remove(result);
+}
+} // namespace ultraterimal::agent

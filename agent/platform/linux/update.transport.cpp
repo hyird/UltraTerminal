@@ -13,18 +13,10 @@
 #include "config/version.config.h"
 #include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
+#include "platform/update_journal.transport.h"
 
 namespace ultraterimal::agent {
 namespace {
-void writeResult(const std::filesystem::path& root, std::uint32_t code) {
-    const auto temp = root / ".update/result.tmp";
-    std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-    output << code;
-    output.close();
-    if (!output || ::rename(temp.c_str(), (root / ".update/result").c_str()) != 0) {
-        throw std::runtime_error("Cannot persist update result");
-    }
-}
 bool validTargetFilename(std::string_view name) {
     return !name.empty() && name != "." && name != ".." && name.size() <= 128 &&
            name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
@@ -48,18 +40,12 @@ void fsyncFile(const std::filesystem::path& path) {
 } // namespace
 
 bool launchAgentUpdate(const std::filesystem::path& executable, const wire::AgentUpdate& update) {
-    if (::geteuid() != 0 || !protocol::newerUpdate(update, kAgentVersion)) {
+    if (::geteuid() != 0 || !protocol::validHexToken64(update.operation_id()) || !protocol::newerUpdate(update, kAgentVersion)) {
         return false;
     }
     const auto root = executable.parent_path();
     const auto dir = root / ".update";
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    struct stat st{};
-    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    (void)::chmod(dir.c_str(), 0700);
     const auto helper = dir / "updater";
     std::filesystem::copy_file(executable, helper, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
@@ -67,17 +53,29 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
     }
     (void)::chmod(helper.c_str(), 0755);
     const std::string targetName = executable.filename().string();
-    if (validTargetFilename(targetName)) {
-        std::ofstream nameOut(dir / "target_name", std::ios::binary | std::ios::trunc);
-        nameOut.write(targetName.data(), static_cast<std::streamsize>(targetName.size()));
-    }
-    std::ofstream request(dir / "request", std::ios::binary | std::ios::trunc);
-    if (!update.SerializeToOstream(&request)) {
+    if (!validTargetFilename(targetName)) {
         return false;
     }
-    request.close();
-    if (!request) {
+    std::ofstream nameOut(dir / "target_name", std::ios::binary | std::ios::trunc);
+    nameOut.write(targetName.data(), static_cast<std::streamsize>(targetName.size()));
+    nameOut.close();
+    if (!nameOut) {
         return false;
+    }
+
+    // The intermediate child can report a successful fork before exec fails.
+    // EOF on this close-on-exec pipe confirms that the helper actually started.
+    int descriptors[2];
+    if (::pipe2(descriptors, O_CLOEXEC) != 0) {
+        return false;
+    }
+    UniqueFd reader(descriptors[0]), writer(descriptors[1]);
+    if (writer.get() <= STDERR_FILENO) {
+        const int moved = ::fcntl(writer.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved < 0) {
+            return false;
+        }
+        writer.reset(moved);
     }
 
     const std::string helperStr = helper.string();
@@ -106,15 +104,25 @@ bool launchAgentUpdate(const std::filesystem::path& executable, const wire::Agen
                 ::close(nullFd);
             }
         }
-        closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
+        closeInheritedFds(writer.get());
         char* const argv[] = {const_cast<char*>(helperStr.c_str()), const_cast<char*>("--apply-update"), nullptr};
         ::execv(helperStr.c_str(), argv);
+        while (::write(writer.get(), "!", 1) < 0 && errno == EINTR) {
+        }
         ::_exit(127);
     }
+    writer.reset();
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    pid_t child;
+    do {
+        child = ::waitpid(pid, &status, 0);
+    } while (child < 0 && errno == EINTR);
+    char failure;
+    ssize_t received;
+    do {
+        received = ::read(reader.get(), &failure, 1);
+    } while (received < 0 && errno == EINTR);
+    return child == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && received == 0;
 }
 
 struct PlatformAgentUpdate::State {
@@ -132,13 +140,11 @@ struct PlatformAgentUpdate::State {
             lockFd.reset();
             throw std::runtime_error("Another update is already running");
         }
-        std::ifstream input(directory / "request", std::ios::binary);
-        std::string bytes(1025, '\0');
-        input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        bytes.resize(static_cast<std::size_t>(input.gcount()));
-        if (bytes.size() > 1024 || !request.ParseFromString(bytes) || !protocol::newerUpdate(request, kAgentVersion)) {
+        auto operation = UpdateJournal(directory).launchRequest();
+        if (!operation || !protocol::newerUpdate(*operation, kAgentVersion)) {
             throw std::runtime_error("Invalid update request");
         }
+        request = std::move(*operation);
     }
     ~State() {
         if (lockFd) {
@@ -164,7 +170,7 @@ const wire::AgentUpdate& PlatformAgentUpdate::request() const { return state_->r
 
 void PlatformAgentUpdate::failed(std::uint32_t code) noexcept {
     try {
-        writeResult(root(), code);
+        UpdateJournal(state_->directory).finish(request().operation_id(), code);
     } catch (...) {
     }
 }
@@ -200,7 +206,7 @@ int PlatformAgentUpdate::install() {
             while (::fsync(dirFd.get()) != 0 && errno == EINTR) {
             }
         }
-        writeResult(installed, 0);
+        UpdateJournal(state_->directory).finish(request().operation_id(), 0);
         const char* systemctl = findSystemctlPath();
         if (!systemctl) {
             return 0;
@@ -242,16 +248,4 @@ int PlatformAgentUpdate::install() {
     }
 }
 
-std::optional<std::uint32_t> takeAgentUpdateResult(const std::filesystem::path& root) {
-    const auto file = root / ".update/result";
-    std::ifstream input(file);
-    std::uint32_t result = 0;
-    if (!(input >> result)) {
-        return {};
-    }
-    input.close();
-    std::error_code ignored;
-    std::filesystem::remove(file, ignored);
-    return result;
-}
 } // namespace ultraterimal::agent

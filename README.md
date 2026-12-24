@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/hyird/UltraTerminal/actions/workflows/ci.yml/badge.svg)](https://github.com/hyird/UltraTerminal/actions/workflows/ci.yml)
 
-浏览器远程桌面与终端访问平台。Agent 与网关使用 C++23（基于 [Ruvia](https://github.com/hyird/Ruvia)），数据库为 MariaDB，前端使用 React + TypeScript + Tailwind CSS + HeroUI Pro（Bun 构建）。
+浏览器远程桌面与终端访问平台。Agent、共享协议和网关使用 C++20（基于 [Ruvia](https://github.com/hyird/Ruvia)），数据库为 MariaDB，前端使用 React + TypeScript + Tailwind CSS + HeroUI Pro（Bun 构建）。
 
 - **Windows Agent**：LocalSystem 系统服务 + 目标会话高权限桌面工作进程，DXGI Desktop Duplication 整帧采集，Media Foundation 硬件编码优先、内嵌 OpenH264 软件回退，独立光标传输，支持未登录、锁屏与 UAC 桌面切换，内嵌 Credential Provider 自动登录，同时提供交互式 ConPTY 终端与文件传输。通过原生加密 QUIC/UDP（降级 TLS/TCP）主动连接网关。
 - **Linux x64 Agent**：全静态 musl 单文件部署（`systemd` 系统服务），内嵌交互式 PTY 终端（`@xterm/xterm`）与跨平台文件传输（支持目录流式 ZIP64 下载），支持一键脚本安装、在线自更新与系统重启；不包含 Linux 图形桌面采集或监控探针。
@@ -13,13 +13,13 @@
 
 ## 构建与测试
 
-依赖通过 vcpkg manifest 管理（不固定 `builtin-baseline`，使用最新 `vcpkg` 依赖）；Ruvia 在 [CMakeLists.txt](CMakeLists.txt) 中通过 FetchContent 固定提交 SHA。
+依赖通过 vcpkg manifest 管理（不固定 `builtin-baseline`，使用最新 `vcpkg` 依赖）；[Ruvia 2.0.0](https://github.com/hyird/Ruvia/releases/tag/v2.0.0) 在 [CMakeLists.txt](CMakeLists.txt) 中通过 FetchContent 固定正式标签对应的提交 SHA。
 
-Linux 和 Windows Agent 共用 [version.config.h](agent/config/version.config.h) 中的 `kAgentVersion`。发布新版本时只需修改这一处（格式为 `主版本.次版本.修订号`）。CI 校验两端程序的 `--version` 输出，Windows MSI 和两端发布清单沿用同一版本号。
+Windows 和 Linux Agent 共用 [agent/config/version.txt](agent/config/version.txt) 中的三段版本号。发布时只修改此文件；程序上报、`--version`、Windows 文件属性、MSI 和更新清单使用同一版本，驱动 `DriverVer` 按 Windows 格式补 `.0`。在线更新只接受更高版本。
 
 ### Windows Agent
 
-需要 MSVC、Windows SDK、CMake 3.28+ 并设置 `VCPKG_ROOT`（静态链接 `/MT` 与 `x64-windows-static`）：
+需要 MSVC、Windows SDK、CMake 3.28+ 并设置 `VCPKG_ROOT`（静态链接 `/MT` 与 `x64-windows-static`）。构建虚拟显示驱动还需要匹配的 WDK。CI 使用 Visual Studio 2026 和微软 NuGet 的 Windows SDK、SDK x64 库及 WDK `10.0.28000.3231`，不依赖镜像内置的旧版头文件和库。
 
 ```powershell
 cmake -S . -B build/windows-agent -A x64 `
@@ -33,7 +33,7 @@ ctest --test-dir build/windows-agent -C Release -L unit --output-on-failure
 
 输出文件：`build/windows-agent/agent/Release/agent.exe`、`ultraterimal_login.dll`。
 
-打包 MSI（需 .NET SDK 8+，自动安装 WiX 7.0.1，要求工作区无未提交改动）：
+打包 MSI（CI 使用 .NET SDK 11.0.x，自动安装 WiX 7.0.1，要求工作区无未提交改动）：
 
 ```powershell
 ./agent/platform/windows/package_agent.ps1 `
@@ -85,7 +85,7 @@ ctest --test-dir build/linux-agent -L unit --output-on-failure
 
 ### 前端
 
-使用 Bun 1.4.4（HeroUI Pro 需先 `bun x heroui-pro login`，CI 通过 `HEROUI_AUTH_TOKEN` 注入）：
+使用 [web/package.json](web/package.json) 指定的 Bun 1.5.0（HeroUI Pro 需先 `bun x heroui-pro login`，CI 通过 `HEROUI_AUTH_TOKEN` 注入）：
 
 ```powershell
 cd web
@@ -95,15 +95,24 @@ bun run test
 bun run build
 ```
 
-构建先从 `protocol/schemas/session.proto` 生成客户端契约，再输出 `build/web/index.html`（CSS 内嵌）与 `web-assets/` 下的登录入口及业务包。本地托管 JetBrainsMono Nerd Font Mono 与 Maple Mono NF CN 字体（OFL 许可位于 `web/public/fonts/`）。
+构建从 `protocol/schemas/` 下按领域划分的消息定义生成客户端契约，`session.proto` 是信封入口。输出 `build/web/index.html`（CSS 内嵌）与 `web-assets/` 下的登录入口及业务包。本地托管 JetBrainsMono Nerd Font Mono 与 Maple Mono NF CN 字体（OFL 许可位于 `web/public/fonts/`）。
 
 ## 网关配置与运行
+
+升级前备份 MariaDB，停止旧网关，执行 `gateway --migrate`，再发布同一版本的网关、前端和 Agent。目录协议和列表响应不兼容旧客户端，旧页面需刷新。网关失去独占租约或无法按时确认续租时停止服务。
+
+- `/api/users`、`/api/tokens`、`/api/approvals` 返回 `items`，`/api/devices` 和 MCP `devices_list` 返回 `devices`。首请求不传 `after`；若响应包含 `next_cursor`，将其原样作为下次请求的 `after`，直至不再返回游标。每页只包含当前有权查看的数据。浏览器收到完整设备或申请快照后才替换对应列表。
+- `/api/devices/files/list` 和 MCP `file_list` 同样使用 `after` 和 `next_cursor`，翻页时保持设备和目录不变。目录优先，按名称排序；目录变化后刷新可从头读取。MCP `file_read` 支持从任意行开始，单次最多返回 256 KiB 文本；有后续内容时将 `next_offset_bytes` 作为下一次的 `offset_bytes`，不再同时传 `offset_line`。
+- 账户、令牌、设备、注册码、终端、状态订阅与文件传输不按固定总数拒绝；独占桌面、认证限流、消息和归档安全限制仍生效。普通文件分块传输，同设备集中建连时按序排队，配对后立即让出握手名额。队列或设备资源繁忙返回 HTTP 429，专用连接建立失败返回 HTTP 502。反向代理也应配置合适的上传大小、流式转发与超时策略。
+- Agent 更新请求返回操作 ID；重复请求同一发布包不会并发安装。Agent 重连后重发尚未确认的安装结果，网关持久化终态后才确认，不以诊断日志判断成功。超过 15 分钟未收到结果的操作记为未知，迟到结果只更新原操作。
 
 配置文件为 JSON，相对路径按配置文件所在目录解析，含数据库凭据的配置须限制为服务账户与管理员可读：
 
 | 字段 | 含义 |
 | --- | --- |
 | `address`、`port` | 反向代理上游 HTTP/WS 监听地址与端口（默认 `127.0.0.1`、`8080`） |
+| `workers` | Web 和原生入口各自的 Worker 数，默认逻辑 CPU 数的一半（向下取整、至少 1），可在 1 到逻辑 CPU 数之间设置。每个 Web Worker 使用 1 条 MariaDB 连接，另为租约和维护各预留 1 条。 |
+| `trusted_proxies` | 允许提供转发地址与协议的反向代理 CIDR 列表；只填写受控代理的地址。 |
 | `native_address`、`native_port` | Agent 原生 UDP/TCP 监听地址与端口（默认 `0.0.0.0`、`7443`） |
 | `native_host`、`native_public_address` | Agent TLS 校验域名与直连源站地址（CDN 场景必填源站地址） |
 | `native_certificate_file`、`native_key_file` | 原生入口证书链与私钥（必填） |
@@ -126,7 +135,7 @@ gateway --serve <config.json>      # 启动 Web 与原生入口
 
 网关生成 24 位随机密码，从大小写英文字母和数字中仅排除 `iIl1o0O`。事务提交后仅在终端显示一次，请立即保存到密码管理器。重置保留角色和双重验证，撤销全部登录会话与 API 令牌，并记录审计事件。无需重启网关。
 
-Nginx 反向代理上游示例（WebSocket 回源固定 HTTP/1.1 Upgrade）：
+Nginx 反向代理上游示例（WebSocket 回源固定 HTTP/1.1 Upgrade）。仅上传路由关闭请求缓冲和 Nginx 默认大小限制；其他请求保留缓冲和大小限制。网关按请求体连续 45 秒无进展超时，不对持续上传设置总时长上限。
 
 ```nginx
 location / {
@@ -140,6 +149,13 @@ location / {
     proxy_buffering off;
     proxy_read_timeout 75s;
     proxy_send_timeout 75s;
+
+    location = /api/devices/files/upload {
+        client_max_body_size 0;
+        client_body_timeout 45s;
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:8080;
+    }
 }
 ```
 
@@ -169,8 +185,8 @@ Windows Server 2016（桌面体验）的远程桌面需要支持 DXGI Desktop Du
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 `main` 推送、PR 与手动触发时运行：
 
-- 每次运行解析最新 `clang-cross`（校验 SHA256）与 `microsoft/vcpkg` `master` 提交。
-- 分别执行前端单测与构建、Linux Server 全静态构建与 `unit` 单测、Linux Agent 全静态构建与 `unit` 单测、Windows Agent 静态构建、`unit` 单测与 MSI 打包。
+- Linux 使用 `ubuntu-latest`（当前为 Ubuntu 26.04）；每次运行解析最新 `clang-cross`（校验 SHA256）与 `microsoft/vcpkg` `master` 提交。mise 安装稳定版 CMake、Ninja、ccache 和 clang-format；当前构建工具版本分别为 4.5.2、1.13.2、4.14.4 和 23.1.7。
+- 并行执行前端单测与构建、Linux Server 全静态构建与 `unit` 单测、Linux Agent 全静态构建与 `unit` 单测、Windows Agent 静态构建、`unit` 单测与 MSI 打包。网关和前端均通过后，组装同一提交的 Server 发布包。
 - 仅运行功能单元测试，不自动部署；真实 DXGI、锁屏/UAC 与端到端验收在专用测试环境执行。
 
 ## 许可

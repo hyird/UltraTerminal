@@ -96,7 +96,7 @@ struct DesktopVideoWorker {
   private:
     void beginGeneration();
     DesktopCapture::DirectPixelConsumer makeDirectPixelConsumer(std::size_t yuvSlot, std::uint32_t expectedWidth, std::uint32_t expectedHeight, std::uint64_t expectedEpoch, VideoPixelFormat format);
-    std::optional<DesktopVideoUpdate> finalizeEncodedFrame(std::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
+    std::optional<DesktopVideoUpdate> finalizeEncodedFrame(tl::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
                                                            const CapturedFrame& cursorSource, bool keyRequired, bool repeated, std::uint64_t changedPixels,
                                                            DesktopFrameFlow::Rate rate, DesktopVideoStages stages,
                                                            std::chrono::steady_clock::time_point encodeStarted, bool gpuEncoded);

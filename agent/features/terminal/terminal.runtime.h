@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -17,7 +17,7 @@ struct TerminalSessionResult {
 
 class TerminalSession {
   public:
-    TerminalSession(ruvia::event_loop loop, ConnectionConfig config, wire::Envelope sessionOpen);
+    TerminalSession(ruvia::event_loop_ref loop, ConnectionConfig config, const wire::Envelope& grant);
     ~TerminalSession();
     TerminalSession(const TerminalSession&) = delete;
     TerminalSession& operator=(const TerminalSession&) = delete;

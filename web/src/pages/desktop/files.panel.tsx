@@ -5,13 +5,17 @@ import { formatLocalTime } from "../../lib/http";
 import {
   deviceFileDownloadUrl,
   joinRemotePath,
-  listDeviceFiles,
   statDeviceFile,
   uploadDeviceFile,
   type ActiveUploadHandle,
   type DeviceFileEntry,
-} from "./files.api";
-import type { DevicePlatform } from "../devices/device.types";
+} from "../../modules/files/files.api";
+import {
+  readDirectoryPage,
+  type DirectoryPage,
+  type DirectoryTarget,
+} from "../../modules/files/files.service";
+import type { DevicePlatform } from "../../modules/devices/device.types";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -37,24 +41,31 @@ interface OverwritePromptState {
   resolve: (overwrite: boolean) => void;
 }
 
-export function DesktopFilesPanel({
-  deviceId,
-  sessionId,
-  writeControl,
-  platform = "windows-x64",
-}: {
+interface SessionFilesPanelProps {
   deviceId: string;
   sessionId: string;
   writeControl: boolean;
   platform?: DevicePlatform;
-}) {
+}
+
+export function SessionFilesPanel(props: SessionFilesPanelProps) {
+  return (
+    <FileBrowser key={`${props.deviceId}:${props.sessionId}`} {...props} />
+  );
+}
+
+function FileBrowser({
+  deviceId,
+  sessionId,
+  writeControl,
+  platform = "windows-x64",
+}: SessionFilesPanelProps) {
   const isLinux = platform === "linux-x64";
-  const [currentPath, setCurrentPath] = useState("");
+  const [page, setPage] = useState<DirectoryPage>();
+  const currentPath = page?.listing.normalizedPath ?? "";
+  const parentPath = page?.listing.parentPath ?? "";
+  const entries = page?.listing.entries ?? [];
   const [pathInput, setPathInput] = useState("");
-  const [parentPath, setParentPath] = useState("");
-  const [entries, setEntries] = useState<DeviceFileEntry[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [initialized, setInitialized] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState<UploadProgressState | null>(null);
@@ -63,43 +74,56 @@ export function DesktopFilesPanel({
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const activeUpload = useRef<ActiveUploadHandle | null>(null);
-  const directoryAbort = useRef<AbortController | null>(null);
+  const directoryRequest = useRef<{
+    path: string;
+    controller: AbortController;
+  } | null>(null);
+  const currentPathRef = useRef("");
+  const tableRegion = useRef<HTMLDivElement>(null);
   const statAbort = useRef<AbortController | null>(null);
   const mounted = useRef(true);
-  const loadSeq = useRef(0);
 
   const loadDirectory = useCallback(
-    async (targetPath: string) => {
-      directoryAbort.current?.abort();
+    async (target: DirectoryTarget) => {
+      directoryRequest.current?.controller.abort();
       const controller = new AbortController();
-      directoryAbort.current = controller;
-      const seq = ++loadSeq.current;
+      directoryRequest.current = {
+        path: typeof target === "string" ? target : target.path,
+        controller,
+      };
       setLoading(true);
       setError("");
       try {
-        const result = await listDeviceFiles(
+        const result = await readDirectoryPage(
           deviceId,
           sessionId,
-          targetPath,
+          target,
           controller.signal,
         );
-        if (!mounted.current || seq !== loadSeq.current) return;
-        setCurrentPath(result.normalizedPath);
-        setPathInput(result.normalizedPath);
-        setParentPath(result.parentPath);
-        setEntries(result.entries);
-        setTruncated(result.truncated);
-        setInitialized(true);
+        if (controller.signal.aborted) return;
+        currentPathRef.current = result.listing.normalizedPath;
+        setPage(result);
+        if (typeof target === "string")
+          setPathInput(result.listing.normalizedPath);
+        const region = tableRegion.current;
+        if (region) {
+          region.scrollTop = 0;
+          if (
+            region.contains(document.activeElement) ||
+            (typeof target !== "string" &&
+              document.activeElement === document.body)
+          ) {
+            region.focus();
+          }
+        }
       } catch (err) {
-        if (
-          !mounted.current ||
-          seq !== loadSeq.current ||
-          controller.signal.aborted
-        )
-          return;
+        if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "读取目录失败");
       } finally {
-        if (mounted.current && seq === loadSeq.current) setLoading(false);
+        if (!controller.signal.aborted) {
+          directoryRequest.current = null;
+          setLoading(false);
+        }
       }
     },
     [deviceId, sessionId],
@@ -107,8 +131,6 @@ export function DesktopFilesPanel({
 
   const [uploadBusy, setUploadBusy] = useState(false);
   const uploadLockRef = useRef(false);
-  const currentPathRef = useRef(currentPath);
-  currentPathRef.current = currentPath;
   const overwritePromptRef = useRef(overwritePrompt);
   overwritePromptRef.current = overwritePrompt;
   const unmountingRef = useRef(false);
@@ -120,7 +142,7 @@ export function DesktopFilesPanel({
     return () => {
       mounted.current = false;
       unmountingRef.current = true;
-      directoryAbort.current?.abort();
+      directoryRequest.current?.controller.abort();
       statAbort.current?.abort();
       overwritePromptRef.current?.resolve(false);
       activeUpload.current?.abort();
@@ -239,8 +261,14 @@ export function DesktopFilesPanel({
         }
         if (batchAborted) break;
       }
-      if (uploadedAny && mounted.current) {
-        void loadDirectory(currentPathRef.current);
+      if (
+        uploadedAny &&
+        mounted.current &&
+        currentPathRef.current === targetDir &&
+        (!directoryRequest.current ||
+          directoryRequest.current.path === targetDir)
+      ) {
+        void loadDirectory(targetDir);
       }
     } finally {
       uploadLockRef.current = false;
@@ -328,12 +356,7 @@ export function DesktopFilesPanel({
               autoCorrect="off"
               className="border-border bg-default/40 text-foreground placeholder:text-muted min-w-0 flex-1 rounded border px-2.5 py-1 font-mono text-xs outline-none focus:border-accent"
             />
-            <Button
-              size="sm"
-              type="submit"
-              variant="tertiary"
-              isDisabled={loading}
-            >
+            <Button size="sm" type="submit" variant="tertiary">
               跳转
             </Button>
           </form>
@@ -403,49 +426,118 @@ export function DesktopFilesPanel({
         )}
 
         {error && (
-          <div className="text-danger bg-danger/10 rounded px-3 py-2 text-xs">
+          <div
+            role="alert"
+            className="text-danger bg-danger/10 rounded px-3 py-2 text-xs"
+          >
             {error}
           </div>
         )}
 
-        {truncated && (
-          <div className="text-warning bg-warning/10 rounded px-3 py-1.5 text-xs">
-            当前目录项过多，仅显示前 {entries.length} 项。
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <output className="text-muted mr-auto text-xs">
+            {page && `第 ${page.number} 页 · ${entries.length} 项`}
+          </output>
+          {loading && (
+            <Button
+              size="sm"
+              variant="tertiary"
+              onPress={() => {
+                directoryRequest.current?.controller.abort();
+                directoryRequest.current = null;
+                setLoading(false);
+                setPathInput(currentPath);
+                tableRegion.current?.focus();
+              }}
+            >
+              取消读取
+            </Button>
+          )}
+          {page && (page.previous || page.next) && (
+            <>
+              <Button
+                size="sm"
+                variant="tertiary"
+                isDisabled={loading || !page.previous}
+                onPress={() => {
+                  if (page.previous) void loadDirectory(page.previous);
+                }}
+              >
+                上一页
+              </Button>
+              <Button
+                size="sm"
+                variant="tertiary"
+                isDisabled={loading || !page.next}
+                onPress={() => {
+                  if (page.next) void loadDirectory(page.next);
+                }}
+              >
+                下一页
+              </Button>
+            </>
+          )}
+        </div>
 
-        <div className="border-border h-[min(50vh,24rem)] min-h-48 overflow-y-auto rounded border">
+        <div
+          ref={tableRegion}
+          role="region"
+          aria-label="远程目录"
+          aria-busy={loading}
+          tabIndex={0}
+          className="border-border h-[min(50vh,24rem)] min-h-48 overflow-y-auto rounded border"
+        >
           <table className="w-full text-left text-xs">
+            <caption className="sr-only">
+              {currentPath || (isLinux ? "根目录" : "全部磁盘")}
+            </caption>
             <thead className="bg-default/50 text-muted sticky top-0 z-10 backdrop-blur-xs">
               <tr>
-                <th className="px-3 py-2 font-medium">名称</th>
-                <th className="w-24 px-3 py-2 font-medium">大小</th>
-                <th className="w-44 px-3 py-2 font-medium max-sm:hidden">
+                <th scope="col" className="px-3 py-2 font-medium">
+                  名称
+                </th>
+                <th scope="col" className="w-24 px-3 py-2 font-medium">
+                  大小
+                </th>
+                <th
+                  scope="col"
+                  className="w-44 px-3 py-2 font-medium max-sm:hidden"
+                >
                   修改时间
                 </th>
-                <th className="w-32 px-3 py-2 text-right font-medium">操作</th>
+                <th
+                  scope="col"
+                  className="w-32 px-3 py-2 text-right font-medium"
+                >
+                  操作
+                </th>
               </tr>
             </thead>
             <tbody
               className={`divide-border divide-y transition-opacity duration-150 ${
-                loading && initialized ? "opacity-60" : ""
+                loading && page ? "opacity-60" : ""
               }`}
             >
-              {!initialized && loading ? (
+              {!page ? (
                 <tr>
                   <td colSpan={4} className="text-muted px-3 py-8 text-center">
-                    正在加载目录…
+                    {loading ? "正在加载目录…" : "尚未读取目录，点击刷新重试"}
                   </td>
                 </tr>
               ) : entries.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="text-muted px-3 py-8 text-center">
-                    目录为空
+                    {page.previous
+                      ? "本页已无目录项，请返回上一页或刷新"
+                      : "目录为空"}
                   </td>
                 </tr>
               ) : (
                 entries.map((entry) => (
-                  <tr key={entry.name} className="hover:bg-default/30">
+                  <tr
+                    key={`${entry.directory ? "d" : "f"}:${entry.name}`}
+                    className="hover:bg-default/30"
+                  >
                     <td className="max-w-0 truncate px-3 py-2">
                       {entry.directory ? (
                         <button
@@ -473,6 +565,7 @@ export function DesktopFilesPanel({
                       <Button
                         size="sm"
                         variant="tertiary"
+                        aria-label={`下载 ${entry.name}`}
                         onPress={() => triggerDownload(entry)}
                       >
                         下载

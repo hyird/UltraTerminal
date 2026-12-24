@@ -1,5 +1,5 @@
 BasedOnStyle: LLVM
-Standard: Latest
+Standard: c++20
 IndentWidth: 4
 ColumnLimit: 0
 UseTab: Never

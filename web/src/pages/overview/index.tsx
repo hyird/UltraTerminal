@@ -4,8 +4,8 @@ import { Button, Card, Chip } from "@heroui/react";
 import { DataGrid, type DataGridColumn } from "@heroui-pro/react";
 import { useNavigate } from "react-router";
 import { useApprovals, useDevices } from "../../store/devices";
-import type { Device } from "../devices/device.types";
-import { useDesktops } from "../../store/desktops";
+import type { Device } from "../../modules/devices/device.types";
+import { useSessions } from "../../store/sessions";
 import { Notice } from "../../components/form";
 import { Empty, pageLayout } from "../../layout/page";
 
@@ -44,7 +44,7 @@ const columns: DataGridColumn<Device>[] = [
 export function OverviewPage() {
   const { devices, loading, error } = useDevices();
   const approvals = useApprovals();
-  const { entries } = useDesktops();
+  const { entries } = useSessions();
   const navigate = useNavigate();
   const now = Date.now();
   const activeApprovals = approvals.filter(

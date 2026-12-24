@@ -2,7 +2,7 @@ import { ConnectionRequestsProvider } from "../store/connection_requests";
 import { AppLayout } from "@heroui-pro/react";
 import { Outlet, useLocation, useNavigate } from "react-router";
 import { useAuth } from "../store/auth";
-import { DesktopTabs, DesktopWorkspace } from "../pages/desktop";
+import { SessionTabs, SessionWorkspace } from "../pages/desktop";
 import { DashboardNavbar } from "./dashboard_navbar";
 import { DashboardSidebar } from "./dashboard_sidebar";
 import { navigation } from "./navigation";
@@ -14,7 +14,7 @@ export function AppShell() {
   const { user } = useAuth();
   const content = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const desktopVisible = pathname === "/workbench/sessions";
+  const sessionsVisible = pathname === "/workbench/sessions";
   const title =
     pathname === "/overview"
       ? `你好，${user?.username ?? ""}`
@@ -40,7 +40,7 @@ export function AppShell() {
       <AppLayout
         navbar={
           <DashboardNavbar title={title} headingRef={heading}>
-            {desktopVisible && <DesktopTabs />}
+            {sessionsVisible && <SessionTabs />}
           </DashboardNavbar>
         }
         navigate={navigate}
@@ -54,7 +54,7 @@ export function AppShell() {
           className="min-h-0 min-w-0 outline-none"
         >
           <Outlet />
-          <DesktopWorkspace />
+          <SessionWorkspace />
         </div>
       </AppLayout>
     </ConnectionRequestsProvider>

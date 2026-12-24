@@ -8,8 +8,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { User } from "../pages/identity/identity.types";
-import { currentUser, logout } from "../pages/identity/identity.service";
+import type { User } from "../modules/identity/identity.types";
+import { currentUser, logout } from "../modules/identity/identity.service";
 import { authEvents } from "../lib/http";
 interface Auth {
   user: User | null;

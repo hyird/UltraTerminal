@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "schemas/session.pb.h"
+#include "schemas/logs.pb.h"
 
 namespace ultraterimal::protocol {
 // Version 1 worker exit status: 0x5544SSCC. The process handle remains usable

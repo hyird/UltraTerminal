@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -10,13 +11,13 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/channel.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/task.h>
 
+#include "common/mailbox.h"
 #include "ultraterimal/protocol/native.protocol.h"
 
 namespace ultraterimal::server {
+inline constexpr std::size_t kNativeHandshakesPerIp = 8;
 enum class NativeCloseCause { kUnknown,
                               kAuthorizationTimeout,
                               kReadTimeout,
@@ -61,7 +62,7 @@ struct NativePayload {
             throw std::runtime_error("Native receive budget exceeded");
         }
         try {
-            bytes.resize_and_overwrite(size, [](char*, std::size_t n) noexcept { return n; });
+            bytes.resize(size);
         } catch (...) {
             budget->fetch_sub(size);
             throw;
@@ -86,33 +87,31 @@ class NativeMessage {
 class NativeChannel {
   public:
     explicit NativeChannel(ruvia::worker_ref networkWorker)
-        : outgoing(ruvia::make_channel<std::string>(networkWorker, {.capacity_ = 1})),
-          readCredit(ruvia::make_channel<bool>(networkWorker, {.capacity_ = 1})),
-          initialized(ruvia::make_channel<bool>(networkWorker, {.capacity_ = 1})) {}
+        : outgoing(networkWorker), readCredit(networkWorker), initialized(std::move(networkWorker)) {}
     void attach(ruvia::worker_ref businessWorker) {
-        incoming.emplace(ruvia::make_channel<NativeMessage>(businessWorker, {.capacity_ = 1}));
-        writeDone.emplace(ruvia::make_channel<bool>(businessWorker, {.capacity_ = 1}));
+        incoming.emplace(businessWorker);
+        writeDone.emplace(std::move(businessWorker));
         attached.store(true);
-        if (!initialized.first.send(true).accepted()) {
-            incoming->first.close();
-            writeDone->first.close();
+        if (!initialized.push(true)) {
+            incoming->close();
+            writeDone->close();
             throw std::runtime_error("Native channel setup cancelled");
         }
     }
     ruvia::task<std::optional<NativeMessage>> read(std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
-        auto result = timeout ? co_await incoming->second.receive({.timeout_ = *timeout}) : co_await incoming->second.receive();
+        auto result = co_await incoming->receive({.timeout_ = timeout});
         if (!result.has_value()) {
             co_return std::nullopt;
         }
         // Preserve already-received messages even if the network side closed readCredit right after enqueueing.
-        (void)readCredit.first.send(true);
+        (void)readCredit.push(true);
         co_return std::move(result).take_value();
     }
     ruvia::task<void> binary(std::string bytes) {
-        if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes || !outgoing.first.send(std::move(bytes)).accepted()) {
+        if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes || !outgoing.push(std::move(bytes))) {
             throw std::runtime_error("Native write rejected");
         }
-        auto result = co_await writeDone->second.receive();
+        auto result = co_await writeDone->receive();
         if (!result.has_value() || !result.value()) {
             throw std::runtime_error("Native write failed");
         }
@@ -123,20 +122,20 @@ class NativeChannel {
         (void)closeCause.compare_exchange_strong(unknown, cause);
     }
     void closeQueues() {
-        outgoing.first.close();
-        readCredit.first.close();
-        initialized.first.close();
+        outgoing.close();
+        readCredit.close();
+        initialized.close();
         if (attached.load()) {
-            incoming->first.close();
-            writeDone->first.close();
+            incoming->close();
+            writeDone->close();
         }
     }
     std::function<void()> abortNetwork;
     std::atomic<NativeCloseCause> closeCause = NativeCloseCause::kUnknown;
     std::atomic<bool> attached = false;
-    std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> outgoing;
-    std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> readCredit, initialized;
-    std::optional<std::pair<ruvia::channel_sender<NativeMessage>, ruvia::channel_receiver<NativeMessage>>> incoming;
-    std::optional<std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>>> writeDone;
+    Mailbox<std::string> outgoing;
+    Mailbox<bool> readCredit, initialized;
+    std::optional<Mailbox<NativeMessage>> incoming;
+    std::optional<Mailbox<bool>> writeDone;
 };
 } // namespace ultraterimal::server

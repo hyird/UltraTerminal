@@ -22,7 +22,7 @@
 
 namespace ultraterimal::server {
 struct QuicListener::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     asio::ip::udp::socket socket;
     asio::steady_timer timer;
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{nullptr, SSL_CTX_free};
@@ -37,7 +37,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
     std::vector<SSL*> connections;
     bool stopped = false;
 
-    State(ruvia::event_loop owner, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept)
+    State(ruvia::event_loop_ref owner, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept)
         : loop(owner), socket(ruvia::asio_executor(owner)), timer(ruvia::asio_executor(owner)), accepted(std::move(accept)) {
         context.reset(SSL_CTX_new(OSSL_QUIC_server_method()));
         if (!context || SSL_CTX_use_certificate_chain_file(context.get(), config.nativeCertificateFile.string().c_str()) != 1 || SSL_CTX_use_PrivateKey_file(context.get(), config.nativeKeyFile.string().c_str(), SSL_FILETYPE_PEM) != 1 || SSL_CTX_check_private_key(context.get()) != 1) {
@@ -378,7 +378,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         }
     }
 };
-QuicListener::QuicListener(ruvia::event_loop loop, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept) : state_(std::make_shared<State>(loop, config, std::move(accept))) {}
+QuicListener::QuicListener(ruvia::event_loop_ref loop, const ServerConfig& config, std::function<void(std::unique_ptr<NativeStream>)> accept) : state_(std::make_shared<State>(loop, config, std::move(accept))) {}
 QuicListener::~QuicListener() { stop(); }
 asio::awaitable<void> QuicListener::run() { return State::run(state_); }
 void QuicListener::stop() { state_->stop(); }

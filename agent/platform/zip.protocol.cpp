@@ -45,50 +45,6 @@ void appendLe64(std::string& out, std::uint64_t v) {
 }
 } // namespace
 
-bool validUtf8(std::string_view text) noexcept {
-    std::size_t i = 0;
-    while (i < text.size()) {
-        const auto c = static_cast<unsigned char>(text[i]);
-        if (c < 0x80u) {
-            ++i;
-            continue;
-        }
-        std::size_t cont = 0;
-        std::uint32_t cp = 0;
-        std::uint32_t minCp = 0;
-        if ((c & 0xE0u) == 0xC0u) {
-            cont = 1;
-            cp = c & 0x1Fu;
-            minCp = 0x80u;
-        } else if ((c & 0xF0u) == 0xE0u) {
-            cont = 2;
-            cp = c & 0x0Fu;
-            minCp = 0x800u;
-        } else if ((c & 0xF8u) == 0xF0u) {
-            cont = 3;
-            cp = c & 0x07u;
-            minCp = 0x10000u;
-        } else {
-            return false;
-        }
-        if (i + cont >= text.size()) {
-            return false;
-        }
-        for (std::size_t j = 1; j <= cont; ++j) {
-            const auto b = static_cast<unsigned char>(text[i + j]);
-            if ((b & 0xC0u) != 0x80u) {
-                return false;
-            }
-            cp = (cp << 6) | (b & 0x3Fu);
-        }
-        if (cp < minCp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
-            return false;
-        }
-        i += cont + 1;
-    }
-    return true;
-}
-
 struct StreamingZipWriter::Impl {
     std::vector<ZipCentralEntry> central;
     std::string pending;
@@ -255,7 +211,7 @@ StreamingZipWriter::~StreamingZipWriter() = default;
 bool StreamingZipWriter::validArchiveName(std::string_view name) noexcept {
     if (name.empty() || name.size() > 65500u || name.front() == '/' ||
         name.find('\0') != std::string_view::npos || name.find('\\') != std::string_view::npos ||
-        !validUtf8(name)) {
+        !protocol::validUtf8(name)) {
         return false;
     }
     const bool trailingSlash = name.back() == '/';

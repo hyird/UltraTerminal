@@ -7,7 +7,7 @@
 #include <string>
 #include <utility>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/desktop_failure.protocol.h"
@@ -64,9 +64,9 @@ struct DesktopSessionResult {
 class ConsoleSessionEvents;
 class DesktopSession {
   public:
-    DesktopSession(ruvia::event_loop loop, ConnectionConfig config, wire::Envelope grant,
+    DesktopSession(ruvia::event_loop_ref loop, ConnectionConfig config, wire::Envelope grant,
                    std::filesystem::path executable, std::uint32_t windowsSession, ConsoleSessionEvents* consoleEvents = nullptr,
-                   ruvia::event_loop_pool* loopPool = nullptr);
+                   ruvia::worker_pool* loopPool = nullptr);
     ~DesktopSession();
     DesktopSession(const DesktopSession&) = delete;
     DesktopSession& operator=(const DesktopSession&) = delete;

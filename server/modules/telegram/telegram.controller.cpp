@@ -1,19 +1,20 @@
 #include "telegram.controller.h"
 
 #include "common/log.h"
+#include "features/status/status_dispatch.runtime.h"
 #include "modules/identity/security.protocol.h"
 #include "telegram.transport.h"
 
 namespace ultraterimal::server {
 namespace {
 ruvia::http_response rejected(ruvia::context& context) {
-    return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "telegram_rejected", .message_ = "Telegram operation rejected; check binding and permissions"});
+    return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "telegram_rejected", .message_ = "Telegram operation rejected; check binding and permissions"});
 }
 TelegramSendMessageRequest buildInlinePrompt(std::int64_t chatId, std::string_view text, std::string_view acceptText, std::string_view acceptData, std::string_view rejectText, std::string_view rejectData) {
     TelegramSendMessageRequest request;
     request.set<"chat_id">(chatId).set<"text">(text);
     auto& keyboard = request.ensure<"reply_markup">().ensure<"inline_keyboard">();
-    ruvia::array<TelegramInlineButton> row;
+    ruvia::model_array<TelegramInlineButton> row;
     TelegramInlineButton accept;
     accept.set<"text">(acceptText).set<"callback_data">(acceptData);
     TelegramInlineButton reject;
@@ -35,15 +36,15 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto db = ruvia::db(context);
     const bool allowed = user.role == "admin" && (co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context));
-    if (!allowed || runtime.shared->telegramConfiguring->exchange(true, std::memory_order_acq_rel)) {
+    if (!allowed || runtime.shared->telegramConfiguring.exchange(true, std::memory_order_acq_rel)) {
         co_return rejected(context);
     }
     struct Guard {
         std::atomic_bool& flag;
         ~Guard() { flag.store(false, std::memory_order_release); }
-    } guard{*runtime.shared->telegramConfiguring};
+    } guard{runtime.shared->telegramConfiguring};
+    const auto previous = co_await runtime.telegram.configuration(db);
     if (body.get<"disable">()) {
-        const auto previous = co_await runtime.telegram.configuration(db);
         if (previous) {
             TelegramDeleteWebhookRequest req;
             req.set<"drop_pending_updates">(true);
@@ -61,10 +62,9 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
         publishClusterStatus(runtime, "u:*");
         co_return jsonResponse(context, okResponse());
     }
-    const auto previous = co_await runtime.telegram.configuration(db);
     const auto token = optionalTextValue(body.get<"token">());
     if (token.empty()) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid request field"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid request field"});
     }
     TelegramConfig config{token, {}, randomToken(), randomToken()};
     const auto me = co_await telegramCall(context, config.token, "getMe", ruvia::json_object{});
@@ -84,8 +84,8 @@ ruvia::task<ruvia::http_response> TelegramController::configure(ruvia::context& 
         .set<"secret_token">(config.webhookSecret)
         .set<"drop_pending_updates">(true);
     auto& updates = webhookReq.ensure<"allowed_updates">();
-    updates.push_back(ruvia::string("message"));
-    updates.push_back(ruvia::string("callback_query"));
+    updates.push_back(ruvia::model_string("message"));
+    updates.push_back(ruvia::model_string("callback_query"));
     const auto installed = co_await telegramCall(context, config.token, "setWebhook", webhookReq);
     if (!installed || *installed != "true") {
         co_return rejected(context);
@@ -164,7 +164,7 @@ ruvia::task<ruvia::http_response> TelegramController::webhook(ruvia::context& co
     if (!config || !constantEqual(providedSecret.value_, config->webhookSecret)) {
         co_return rejected(context);
     }
-    const auto bytes = co_await context.read_body_text();
+    const auto bytes = co_await context.read_body_text_view();
     const auto parsedUpdate = ruvia::parse_json<TelegramWebhookUpdate>(bytes);
     if (!parsedUpdate) {
         // Ignore unsupported or malformed events without retrying a poison update.
@@ -246,14 +246,13 @@ ruvia::task<ruvia::http_response> TelegramController::request(ruvia::context& co
     response.set<"id">(dispatch->approval.id).set<"expires_at">(dispatch->approval.expiresAt).set<"write_control">(dispatch->approval.writeControl);
     co_return jsonResponse(context, response);
 }
-ruvia::task<ruvia::http_response> TelegramController::approvals(ruvia::context& context) {
-    const auto approvals = co_await context.worker_state<ServerRuntime>().telegram.approvals(ruvia::db(context), context.state().get<UserIdentity>());
-    ruvia::array<TelegramApprovalItem> result;
-    for (const auto& a : approvals) {
-        TelegramApprovalItem item;
-        item.set<"id">(a.id).set<"device_id">(a.deviceId).set<"state">(a.state).set<"write_control">(a.writeControl).set<"expires_at">(a.expiresAt);
-        result.push_back(std::move(item));
+ruvia::task<ruvia::http_response> TelegramController::approvals(ruvia::context& context, const IdPageQuery& query) {
+    const auto page = co_await context.worker_state<ServerRuntime>().telegram.approvals(ruvia::db(context), context.state().get<UserIdentity>(), optionalTextValue(query.get<"after">()));
+    TelegramApprovalPage result;
+    if (page.nextCursor) {
+        result.set<"next_cursor">(*page.nextCursor);
     }
+    appendApprovals(result.ensure<"items">(), page.items);
     co_return jsonResponse(context, result);
 }
 ruvia::task<ruvia::http_response> TelegramController::cancel(ruvia::context& context, const TelegramCancelRequest& body) {

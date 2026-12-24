@@ -1,10 +1,10 @@
 import { ApiError } from "../../lib/http";
-import type { DesktopTicket } from "../../sessions/desktop/desktop.types";
+import type { DesktopTicket } from "../sessions/session.types";
 import {
-  closeDesktop,
-  desktopState,
-  openDesktop,
-} from "../devices/device.service";
+  closeSession,
+  sessionState,
+  openDesktopSession,
+} from "../sessions/session.service";
 
 const kMaxReconnectAttempts = 20;
 
@@ -73,7 +73,7 @@ export class DesktopReconnect {
     this.running = true;
     try {
       if (!this.released) {
-        const state = await desktopState(this.sessionId);
+        const state = await sessionState(this.sessionId);
         if (this.stopped) return;
         if (
           ["preempted", "permission_revoked", "user_closed"].includes(
@@ -96,16 +96,15 @@ export class DesktopReconnect {
       }
       if (this.stopped) return;
       this.status("正在重新建立加密连接…");
-      const ticket = await openDesktop(
-        this.deviceId,
-        this.writeControl,
-        false,
+      const ticket = await openDesktopSession(this.deviceId, {
+        writeControl: this.writeControl,
+        preempt: false,
         approvalId,
-        code,
-        this.sessionId,
-      );
+        verificationCode: code,
+        reconnectSessionId: this.sessionId,
+      });
       if (this.stopped) {
-        await closeDesktop(ticket.id).catch(() => {});
+        await closeSession(ticket.id).catch(() => {});
         return;
       }
       this.stop();

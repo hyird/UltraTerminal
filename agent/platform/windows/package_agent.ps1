@@ -16,11 +16,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
-$version = (& $AgentExe --version).Trim()
-$header = Get-Content -LiteralPath (Join-Path $repository 'agent\config\version.config.h') -Raw
-if ($LASTEXITCODE -ne 0 -or $header -cnotmatch 'kAgentVersion\[\]\s*=\s*"(\d+\.\d+\.\d+)"' -or $version -cne $Matches[1]) {
-    throw 'Windows Agent version does not match agent/config/version.config.h'
+$version = (Get-Content -Raw -LiteralPath (Join-Path $repository 'agent/config/version.txt')).Trim()
+function Assert-AgentVersion([string]$Path) {
+    $info = (Get-Item -LiteralPath $Path).VersionInfo
+    if ($info.ProductVersion -cne $version -or $info.FileVersion -cne $version) {
+        throw "Expected Agent version $version in $Path"
+    }
 }
+Assert-AgentVersion $AgentExe
+Assert-AgentVersion $LoginDll
+if ((& $AgentExe --version).Trim() -cne $version -or $LASTEXITCODE -ne 0) { throw 'Agent executable and release version differ' }
 & git -C $repository diff --quiet HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Refusing to package an uncommitted source revision' }
 $untracked = @(& git -C $repository ls-files --others --exclude-standard)
@@ -99,6 +104,11 @@ if (-not $SkipIdd) {
         $src = Join-Path $IddDriverDir $name
         if (-not (Test-Path -LiteralPath $src)) { throw "Missing IDD driver file: $src" }
         Copy-Item -LiteralPath $src -Destination (Join-Path $iddStage $name) -Force
+    }
+    Assert-AgentVersion (Join-Path $iddStage 'ultraterimal_idd.dll')
+    $inf = Get-Content -Raw -LiteralPath (Join-Path $iddStage 'ultraterimal_idd.inf')
+    if ($inf -notmatch '(?m)^DriverVer=[^,\r\n]+,([0-9.]+)\r?$' -or $Matches[1] -cne "$version.0") {
+        throw "Expected IDD DriverVer $version.0"
     }
     foreach ($signedName in @('ultraterimal_idd.dll', 'ultraterimal_idd.cat')) {
         $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $iddStage $signedName)

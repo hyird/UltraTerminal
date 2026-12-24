@@ -14,32 +14,32 @@ void DesktopPipeValidator::setOptimizationContract(std::uint32_t contract) noexc
 void DesktopPipeValidator::setContinuousFrames(bool allowed) noexcept {
     video_.setContinuousFrames(allowed);
 }
-std::expected<void, DesktopMessageError> DesktopPipeValidator::accept(const wire::Envelope& message) {
+tl::expected<void, DesktopMessageError> DesktopPipeValidator::accept(const wire::Envelope& message) {
     if (!validateMessage(message)) {
-        return std::unexpected(DesktopMessageError::kMalformed);
+        return tl::unexpected(DesktopMessageError::kMalformed);
     }
     return acceptValidated(message);
 }
-std::expected<void, DesktopMessageError> DesktopPipeValidator::acceptValidated(const wire::Envelope& message) {
+tl::expected<void, DesktopMessageError> DesktopPipeValidator::acceptValidated(const wire::Envelope& message) {
     if (message.session_id() != binding_.sessionId) {
-        return std::unexpected(DesktopMessageError::kBinding);
+        return tl::unexpected(DesktopMessageError::kBinding);
     }
     if (ended_ || message.sequence() <= sequence_) {
-        return std::unexpected(DesktopMessageError::kReplay);
+        return tl::unexpected(DesktopMessageError::kReplay);
     }
     if (message.has_session_close() || message.has_session_error()) {
         if (!message.channel_id().empty() || message.generation() || message.frame_id() || message.base_frame_id() ||
             (!started_ && message.sequence() != 1) || message.ByteSizeLong() > kMaximumControlBytes) {
-            return std::unexpected(DesktopMessageError::kMalformed);
+            return tl::unexpected(DesktopMessageError::kMalformed);
         }
         ended_ = true;
     } else if (!started_) {
         if (binding_.source == DesktopPipeSource::kService) {
             if (!message.has_desktop_start() || message.desktop_start().windows_session_id() != binding_.windowsSessionId || message.desktop_start().write_control() != binding_.writeControl) {
-                return std::unexpected(DesktopMessageError::kBinding);
+                return tl::unexpected(DesktopMessageError::kBinding);
             }
         } else if (!message.has_desktop_ready()) {
-            return std::unexpected(DesktopMessageError::kDirection);
+            return tl::unexpected(DesktopMessageError::kDirection);
         }
         started_ = true;
     } else {
@@ -49,7 +49,7 @@ std::expected<void, DesktopMessageError> DesktopPipeValidator::acceptValidated(c
             if (binding_.source == DesktopPipeSource::kDesktop && message.has_input_event() &&
                 message.input_event().kind() == wire::InputEvent::SECURE_ATTENTION) {
                 if (!binding_.writeControl) {
-                    return std::unexpected(DesktopMessageError::kReadOnly);
+                    return tl::unexpected(DesktopMessageError::kReadOnly);
                 }
                 sequence_ = message.sequence();
                 return {};
@@ -62,7 +62,7 @@ std::expected<void, DesktopMessageError> DesktopPipeValidator::acceptValidated(c
                 return result;
             }
         } else {
-            return std::unexpected(DesktopMessageError::kDirection);
+            return tl::unexpected(DesktopMessageError::kDirection);
         }
     }
     sequence_ = message.sequence();

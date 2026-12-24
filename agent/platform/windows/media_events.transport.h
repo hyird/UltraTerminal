@@ -1,7 +1,7 @@
 #pragma once
 #include <chrono>
-#include <expected>
 #include <mfidl.h>
+#include <tl/expected.hpp>
 
 #include <windows.h>
 
@@ -16,7 +16,7 @@ class MediaEvents {
     ~MediaEvents();
     MediaEvents(const MediaEvents&) = delete;
     MediaEvents& operator=(const MediaEvents&) = delete;
-    std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> next(std::chrono::milliseconds timeout);
+    tl::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> next(std::chrono::milliseconds timeout);
     void stop() noexcept;
 
   private:

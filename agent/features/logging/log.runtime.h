@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -13,6 +15,10 @@ namespace ultraterimal::agent {
 class AgentLogBuffer {
   public:
     explicit AgentLogBuffer(std::string runtimeId) { batch_.set_runtime_id(std::move(runtimeId)); }
+    void record(wire::AgentLog::Event event, std::string sessionId = {}, std::uint32_t exitCode = 0, bool forcedExit = false, const wire::DesktopFault* fault = nullptr) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        append(event, static_cast<std::uint64_t>(std::max<std::int64_t>(1, now)), std::move(sessionId), exitCode, forcedExit, fault);
+    }
     void append(wire::AgentLog::Event event, std::uint64_t timestamp, std::string sessionId = {}, std::uint32_t exitCode = 0, bool forcedExit = false, const wire::DesktopFault* fault = nullptr) {
         if (pending_.size() >= kCapacity) {
             pending_.pop_front();

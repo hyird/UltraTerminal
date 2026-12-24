@@ -6,7 +6,10 @@
 #include <utility>
 
 #include "common/log.h"
-#include "features/desktop/access.runtime.h"
+#include "features/control/device_dispatch.runtime.h"
+#include "features/sessions/access.runtime.h"
+#include "features/status/device_view.types.h"
+#include "features/status/status_dispatch.runtime.h"
 #include "installer.script.h"
 #include "ultraterimal/protocol/platform.protocol.h"
 #include "update.service.h"
@@ -33,32 +36,52 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
         const auto& user = context.state().get<UserIdentity>().id;
         const auto found = co_await runtime.devices.find(ruvia::db(context), user, device);
         if (!found || !found->canManage) {
-            co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can update its Agent"});
+            co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can update its Agent"});
         }
         stage = "release_lookup";
         auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform = found->platform] { return agentRelease(root, platform); });
         if (!releaseResult.completed()) {
-            co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+            co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
         }
-        const auto release = std::move(releaseResult).take_value();
+        auto release = std::move(releaseResult).take_value();
         if (!release) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
+            co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
         }
-        stage = "control_dispatch";
-        const auto dispatched = co_await dispatchDeviceUpdate(context.worker(), runtime, device, user, *release);
-        if (dispatched.status == DeviceUpdateDispatch::kOffline) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or requires an initial installer upgrade"});
+        stage = "capability_query";
+        const auto online = co_await queryDeviceOnlineState(context.worker(), runtime, device);
+        if (!online) {
+            co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "Agent status is unavailable"});
         }
-        if (dispatched.status == DeviceUpdateDispatch::kCurrent) {
-            DeviceUpdateResponse response;
-            response.set<"status">("current").set<"version">(dispatched.version);
-            co_return jsonResponse(context, response);
-        }
-        if (dispatched.status == DeviceUpdateDispatch::kBusy) {
-            co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "agent_busy", .message_ = "Agent control queue is unavailable"});
+        if (!online->online || !online->agentUpdateAvailable || !protocol::updateVersion(online->agentVersion) || online->platform != found->platform) {
+            co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or requires an initial installer upgrade"});
         }
         DeviceUpdateResponse response;
-        response.set<"status">("requested").set<"version">(dispatched.version);
+        auto& update = release->update;
+        if (!protocol::newerUpdate(update, online->agentVersion)) {
+            response.set<"status">("current").set<"version">(online->agentVersion);
+            co_return jsonResponse(context, response);
+        }
+        stage = "operation_admission";
+        const auto operation = co_await runtime.updates.request(ruvia::db(context), user, device, update);
+        if (!operation) {
+            if (operation.error() == UpdateError::kForbidden) {
+                co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Agent update permission changed"});
+            }
+            co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "update_in_progress", .message_ = "Another Agent release is already being installed"});
+        }
+        response.set<"status">("requested").set<"version">(update.version()).set<"id">(operation->id);
+        if (operation->created) {
+            stage = "control_dispatch";
+            update.set_operation_id(operation->id);
+            const auto dispatched = co_await dispatchDeviceUpdate(context.worker(), runtime, device, std::move(update));
+            if (!dispatched) {
+                // Once admitted, an interrupted reply cannot prove non-delivery.
+                if (dispatched.error() != DispatchError::kInterrupted) {
+                    co_await runtime.updates.rejectDispatch(ruvia::db(context), operation->id);
+                }
+                co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "Agent update handoff could not be confirmed"});
+            }
+        }
         co_return jsonResponse(context, response, {.status_ = ruvia::http_status::accepted});
     } catch (const std::exception& error) {
         // Fixed phase and exception type identify failures without exposing
@@ -68,16 +91,16 @@ ruvia::task<ruvia::http_response> DeviceController::update(ruvia::context& conte
     }
 }
 ruvia::task<ruvia::http_response> DeviceInstallerController::script(ruvia::context& context) {
-    context.response_policy().header("Cache-Control", "no-store");
+    context.response_overrides().header("Cache-Control", "no-store");
     co_return context.text(ruvia::static_text(kWindowsInstallScript));
 }
 ruvia::task<ruvia::http_response> DeviceInstallerController::linuxScript(ruvia::context& context) {
-    context.response_policy().header("Cache-Control", "no-store");
+    context.response_overrides().header("Cache-Control", "no-store");
     co_return context.text(ruvia::static_text(kLinuxInstallScript));
 }
 ruvia::task<ruvia::http_response> DeviceController::install(ruvia::context& context) {
-    context.response_policy().header("Cache-Control", "no-store");
-    context.response_policy().header("Referrer-Policy", "no-referrer");
+    context.response_overrides().header("Cache-Control", "no-store");
+    context.response_overrides().header("Referrer-Policy", "no-referrer");
     const auto code = std::string(context.request().query("code").value_or(""));
     const auto repair = std::string(context.request().query("device").value_or(""));
     std::optional<std::string> device;
@@ -96,8 +119,8 @@ ruvia::task<ruvia::http_response> DeviceController::install(ruvia::context& cont
     co_return context.text(std::move(script));
 }
 ruvia::task<ruvia::http_response> DeviceController::installSh(ruvia::context& context) {
-    context.response_policy().header("Cache-Control", "no-store");
-    context.response_policy().header("Referrer-Policy", "no-referrer");
+    context.response_overrides().header("Cache-Control", "no-store");
+    context.response_overrides().header("Referrer-Policy", "no-referrer");
     const auto code = std::string(context.request().query("code").value_or(""));
     const auto repair = std::string(context.request().query("device").value_or(""));
     std::optional<std::string> device;
@@ -120,20 +143,20 @@ ruvia::task<ruvia::http_response> DeviceController::installManifest(ruvia::conte
     const auto requestedPlatform = optionalTextValue(body.get<"platform">());
     const auto platform = std::string(protocol::normalizePlatform(requestedPlatform));
     if (!protocol::validPlatform(platform)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const bool authorized = co_await authorizeInstallerRequest(runtime.devices, ruvia::db(context), device, code, credential);
     if (!authorized) {
-        co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
+        co_return context.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
     auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); });
     if (!releaseResult.completed()) {
-        co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+        co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
     }
     const auto release = std::move(releaseResult).take_value();
     if (!release) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "No validated Agent release is published"});
     }
     const auto& config = runtime.config;
     InstallManifestResponse response;
@@ -154,25 +177,25 @@ ruvia::task<ruvia::http_response> DeviceController::installPackage(ruvia::contex
     const auto requestedPlatform = optionalTextValue(body.get<"platform">());
     const auto platform = std::string(protocol::normalizePlatform(requestedPlatform));
     if (!protocol::validPlatform(platform)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const bool authorized = co_await authorizeInstallerRequest(runtime.devices, ruvia::db(context), device, code, credential);
     if (!authorized) {
-        co_return context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
+        co_return context.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid device enrollment code or credential is required"});
     }
     auto releaseResult = co_await context.run_blocking([root = runtime.config.agentReleaseDir, platform] { return agentRelease(root, platform); });
     if (!releaseResult.completed()) {
-        co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
+        co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "server_busy", .message_ = "Server is busy, please retry"});
     }
     const auto release = std::move(releaseResult).take_value();
     if (!release || (!expectedSha256.empty() && release->update.sha256() != expectedSha256)) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Requested Agent package is unavailable"});
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Requested Agent package is unavailable"});
     }
     if (release->update.size() == 0 || release->update.size() > 64ull * 1024 * 1024) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Agent package size exceeds limit"});
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "release_unavailable", .message_ = "Agent package size exceeds limit"});
     }
-    context.response_policy().header("Cache-Control", "no-store");
+    context.response_overrides().header("Cache-Control", "no-store");
     co_return co_await context.file({.path_ = release->file, .content_type_ = "application/octet-stream"});
 }
 ruvia::task<ruvia::http_response> DeviceController::rename(ruvia::context& context, const DeviceRenameRequest& body) {
@@ -181,7 +204,7 @@ ruvia::task<ruvia::http_response> DeviceController::rename(ruvia::context& conte
     auto& runtime = context.worker_state<ServerRuntime>();
     const bool updated = co_await runtime.devices.rename(ruvia::db(context), context.state().get<UserIdentity>().id, device, name);
     if (!updated) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can rename an active device"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can rename an active device"});
     }
     publishClusterStatus(runtime, "o:" + device);
     DeviceRenameResponse response;
@@ -196,7 +219,7 @@ ruvia::task<ruvia::http_response> DeviceController::transferOwner(ruvia::context
     const auto db = ruvia::db(context);
     const bool transferred = user.role == "admin" && (co_await runtime.identities.reauthenticate(db, user, optionalTextValue(body.get<"current_password">()), optionalTextValue(body.get<"code">()), optionalTextValue(body.get<"telegram_proof">()), &context)) && (co_await runtime.devices.transferOwner(db, user.id, device, owner));
     if (!transferred) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "owner_transfer_rejected", .message_ = "Owner transfer rejected"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "owner_transfer_rejected", .message_ = "Owner transfer rejected"});
     }
     co_await revalidateAccess(context);
     publishClusterStatus(runtime, "v:" + device + ":" + owner);
@@ -211,7 +234,7 @@ ruvia::task<ruvia::http_response> DeviceController::remove(ruvia::context& conte
     const auto db = ruvia::db(context);
     const bool removed = co_await runtime.devices.remove(db, context.state().get<UserIdentity>().id, device);
     if (!removed) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can delete a device"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can delete a device"});
     }
     closeDeviceControl(runtime, device);
     const auto sessions = co_await runtime.sessions.revokeDevice(db, device);
@@ -219,7 +242,7 @@ ruvia::task<ruvia::http_response> DeviceController::remove(ruvia::context& conte
         closeDesktopSession(runtime, id, DesktopCloseReason::kDeviceDeleted);
         closeTerminalSession(runtime, id, TerminalCloseReason::kDeviceDeleted);
     }
-    publishClusterStatus(runtime, "o:" + device);
+    publishClusterStatus(runtime, "r:" + device);
     publishClusterStatus(runtime, "u:*");
     DeviceDeleteResponse response;
     response.set<"id">(device).set<"deleted">(true);
@@ -243,22 +266,21 @@ ruvia::task<ruvia::http_response> DeviceController::windowsLogin(ruvia::context&
             request.set_domain(domain);
         }
     } else if (body.get<"username">().has_value() || body.get<"domain">().has_value() || body.get<"password">().has_value() || request.action() == wire::WindowsLoginRequest::UNSPECIFIED) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid Windows credential operation"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid Windows credential operation"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto db = ruvia::db(context);
     const bool allowed = co_await runtime.devices.canConfigureWindowsLogin(db, context.state().get<UserIdentity>().id, device);
     if (!allowed) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Windows credential configuration requires control permission"});
-    }
-    const auto online = co_await queryDeviceOnlineState(context.worker(), runtime, device);
-    if (!online.online || !online.windowsLoginAvailable) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or does not support Windows credentials"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Windows credential configuration requires control permission"});
     }
     auto result = co_await requestDeviceWindowsLogin(context.worker(), runtime, device, std::move(request));
+    if (!result && result.error() == DispatchError::kUnavailable) {
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Agent is offline or does not support Windows credentials"});
+    }
     co_await runtime.devices.auditWindowsLogin(db, context.state().get<UserIdentity>().id, device, action, result && result->success());
     if (!result || !result->success()) {
-        co_return context.error({.status_ = ruvia::http_status::service_unavailable, .code_ = "agent_settings_failed", .message_ = "Agent could not complete the credential operation; read the saved state before retrying"});
+        co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "agent_settings_failed", .message_ = "Agent could not complete the credential operation; read the saved state before retrying"});
     }
     WindowsLoginResponse response;
     response.set<"saved">(result->saved()).set<"username">(result->username()).set<"domain">(result->domain());
@@ -268,7 +290,7 @@ ruvia::task<ruvia::http_response> DeviceController::restartPermissionStatus(ruvi
     const auto device = textValue(query.get<"deviceId">());
     const auto allowed = co_await context.worker_state<ServerRuntime>().devices.systemRestartPermission(ruvia::db(context), context.state().get<UserIdentity>().id, device);
     if (!allowed) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can read restart permission"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device registrant can read restart permission"});
     }
     RestartPermissionResponse response;
     response.set<"allowed">(*allowed);
@@ -285,17 +307,20 @@ ruvia::task<ruvia::http_response> DeviceController::restart(ruvia::context& cont
     if (!operation) {
         const auto permission = co_await runtime.devices.systemRestartPermission(db, user, device);
         if (!permission || !*permission) {
-            co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Restart is not permitted"});
+            co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Restart is not permitted"});
         }
         const auto capability = co_await queryDeviceRestartCapability(context.worker(), runtime, device);
-        if (!capability.ready) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Device is offline or does not support restart"});
+        if (!capability) {
+            co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "Agent status is unavailable"});
         }
-        operation = co_await runtime.devices.createRestart(db, user, device, key, capability.bootTimeUnixSeconds);
+        if (!capability->ready) {
+            co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "agent_unavailable", .message_ = "Device is offline or does not support restart"});
+        }
+        operation = co_await runtime.devices.createRestart(db, user, device, key, capability->bootTimeUnixSeconds);
         dispatchNew = true;
     }
     if (!operation) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Restart is not permitted"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Restart is not permitted"});
     }
     if (operation->newlyCreated && dispatchNew) {
         wire::WindowsRestartRequest request;
@@ -304,8 +329,8 @@ ruvia::task<ruvia::http_response> DeviceController::restart(ruvia::context& cont
         request.set_expires_at_unix_seconds(operation->expiresAtUnixSeconds);
         // This handoff is the ownership boundary: HTTP never waits for the Agent.
         // Cancellation before dispatch leaves the durable PENDING record to expire.
-        const bool enqueued = co_await enqueueDeviceRestart(context.worker(), runtime, device, std::move(request));
-        if (!enqueued) {
+        const auto enqueued = co_await enqueueDeviceRestart(context.worker(), runtime, device, std::move(request));
+        if (!enqueued && enqueued.error() != DispatchError::kInterrupted) {
             co_await runtime.devices.updateRestart(db, operation->id, "FAILED");
             operation->status = "FAILED";
         }
@@ -323,7 +348,7 @@ ruvia::task<ruvia::http_response> DeviceController::restartStatus(ruvia::context
     const auto id = std::string(context.request().param("id").value_or(""));
     const auto operation = co_await context.worker_state<ServerRuntime>().devices.restart(ruvia::db(context), context.state().get<UserIdentity>().id, id);
     if (!operation) {
-        co_return context.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Restart operation not found"});
+        co_return context.error_response({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Restart operation not found"});
     }
     const auto status = operation->status == "PENDING" ? "requested" : operation->status == "ACCEPTED" ? "agent_accepted"
                                                                    : operation->status == "COMPLETED"  ? "confirmed"
@@ -338,19 +363,16 @@ ruvia::task<ruvia::http_response> DeviceController::enrollment(ruvia::context& c
     const auto id = textValue(body.get<"device_id">());
     const auto requestedPlatform = body.get<"platform">().view();
     if (!protocol::validPlatform(requestedPlatform)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto storedPlatform = co_await runtime.devices.platform(ruvia::db(context), id);
     if (storedPlatform && *storedPlatform != requestedPlatform) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "platform_mismatch", .message_ = "Requested platform does not match device platform"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "platform_mismatch", .message_ = "Requested platform does not match device platform"});
     }
     const auto code = co_await runtime.devices.createEnrollment(ruvia::db(context), context.state().get<UserIdentity>().id, id);
     if (!code) {
-        if (code.error() == EnrollmentCreateError::kLimitReached) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "enrollment_limit", .message_ = "Active enrollment code limit reached"});
-        }
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device owner can install an Agent"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Only the device owner can install an Agent"});
     }
     const auto& config = runtime.config;
     DeviceEnrollmentResponse response;
@@ -367,21 +389,18 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
     const auto name = textValue(body.get<"name">());
     const auto platform = std::string(protocol::normalizePlatform(optionalTextValue(body.get<"platform">())));
     if (!protocol::validPlatform(platform)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "unsupported_platform", .message_ = "Platform not supported"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto created = co_await runtime.devices.createDevice(ruvia::db(context), context.state().get<UserIdentity>().id, name, platform);
     if (!created) {
-        if (created.error() == DeviceCreateError::kDeviceLimitReached) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_limit", .message_ = "Device limit reached"});
-        }
         if (created.error() == DeviceCreateError::kInvalidInput) {
-            co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid device name or platform"});
+            co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Invalid device name or platform"});
         }
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "User account unavailable"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "User account unavailable"});
     }
     const auto& device = *created;
-    publishClusterStatus(runtime, "v:" + device.id + ":" + context.state().get<UserIdentity>().id);
+    publishClusterStatus(runtime, "c:" + device.id + ":" + context.state().get<UserIdentity>().id);
     DeviceCreateResponse response;
     response.set<"id">(device.id)
         .set<"name">(device.name)
@@ -399,55 +418,21 @@ ruvia::task<ruvia::http_response> DeviceController::create(ruvia::context& conte
         .set_null<"last_seen">();
     co_return jsonResponse(context, response, {.status_ = ruvia::http_status::created});
 }
-ruvia::task<ruvia::http_response> DeviceController::devices(ruvia::context& context) {
+ruvia::task<ruvia::http_response> DeviceController::devices(ruvia::context& context, const IdPageQuery& query) {
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto devices = co_await runtime.devices.list(ruvia::db(context), context.state().get<UserIdentity>().id);
-    std::vector<std::string> deviceIds;
-    deviceIds.reserve(devices.size());
-    for (const auto& device : devices) {
-        deviceIds.push_back(device.id);
+    const auto page = co_await runtime.devices.listPage(ruvia::db(context), context.state().get<UserIdentity>().id, false, optionalTextValue(query.get<"after">()));
+    const auto onlineStates = co_await queryDeviceOnlineStates(context.worker(), runtime, devicePageIds(page));
+    if (!onlineStates) {
+        co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "Device status is unavailable"});
     }
-    const auto onlineStates = co_await queryDeviceOnlineStates(context.worker(), runtime, deviceIds);
-    ruvia::array<DeviceListItem> response;
-    for (const auto& device : devices) {
-        const auto found = onlineStates.find(device.id);
-        const auto& state = found != onlineStates.end() ? found->second : DeviceOnlineState{};
-        DeviceListItem item;
-        if (state.online && !state.agentVersion.empty()) {
-            item.set<"agent_version">(state.agentVersion);
-        } else if (device.agentVersion && !device.agentVersion->empty()) {
-            item.set<"agent_version">(*device.agentVersion);
-        } else {
-            item.set_null<"agent_version">();
-        }
-        item.set<"id">(device.id)
-            .set<"name">(device.name)
-            .set<"platform">(state.online && !state.platform.empty() ? state.platform : device.platform)
-            .set<"enrolled">(device.enrolled)
-            .set<"can_manage">(device.canManage)
-            .set<"desktop">(device.desktop)
-            .set<"write_control">(device.writeControl)
-            .set<"verification_method">(device.verificationMethod)
-            .set<"manage_credentials">(device.manageCredentials)
-            .set<"online">(state.online)
-            .set<"capture_available">(state.online ? state.captureAvailable : false)
-            .set<"terminal_available">(state.online ? state.terminalAvailable : false)
-            .set<"windows_login_available">(state.online ? state.windowsLoginAvailable : false);
-        if (device.lastSeen) {
-            item.set<"last_seen">(*device.lastSeen);
-        } else {
-            item.set_null<"last_seen">();
-        }
-        response.push_back(std::move(item));
-    }
-    co_return jsonResponse(context, response);
+    co_return jsonResponse(context, deviceListResponse(page, *onlineStates));
 }
 ruvia::task<ruvia::http_response> DeviceController::grants(ruvia::context& context) {
     const auto result = co_await context.worker_state<ServerRuntime>().devices.grants(ruvia::db(context), context.state().get<UserIdentity>().id, std::string(context.request().param("id").value_or("")));
     if (!result) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Device owner or administrator required"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Device owner or administrator required"});
     }
-    ruvia::array<DeviceGrantItem> grants;
+    ruvia::model_array<DeviceGrantItem> grants;
     for (const auto& g : *result) {
         DeviceGrantItem item;
         item.set<"user_id">(g.userId).set<"username">(g.username).set<"connect">(g.desktop && g.writeControl).set<"verification_method">(g.verificationMethod);
@@ -462,10 +447,10 @@ ruvia::task<ruvia::http_response> DeviceController::saveGrant(ruvia::context& co
     auto& runtime = context.worker_state<ServerRuntime>();
     const bool ok = co_await runtime.devices.setGrant(ruvia::db(context), context.state().get<UserIdentity>().id, device, grant, body.get<"remove">());
     if (!ok) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "grant_rejected", .message_ = "Grant rejected; check administrator or owner, target user and Telegram configuration"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "grant_rejected", .message_ = "Grant rejected; check administrator or owner, target user and Telegram configuration"});
     }
     co_await revalidateAccess(context);
-    publishClusterStatus(runtime, "d:" + device);
+    publishClusterStatus(runtime, (body.get<"remove">() ? "r:" : "d:") + device);
     publishClusterStatus(runtime, "u:*");
     co_return jsonResponse(context, okResponse());
 }

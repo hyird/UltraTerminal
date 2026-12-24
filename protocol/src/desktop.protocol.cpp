@@ -12,18 +12,18 @@ void DesktopChannelValidator::setOptimizationContract(std::uint32_t contract) no
 void DesktopChannelValidator::setContinuousFrames(bool allowed) noexcept {
     allowedContinuousFrames_ = allowed;
 }
-std::expected<void, DesktopMessageError> DesktopChannelValidator::accept(const wire::Envelope& message) {
+tl::expected<void, DesktopMessageError> DesktopChannelValidator::accept(const wire::Envelope& message) {
     if (!validateMessage(message)) {
-        return std::unexpected(DesktopMessageError::kMalformed);
+        return tl::unexpected(DesktopMessageError::kMalformed);
     }
     return acceptValidated(message);
 }
-std::expected<void, DesktopMessageError> DesktopChannelValidator::acceptValidated(const wire::Envelope& message) {
+tl::expected<void, DesktopMessageError> DesktopChannelValidator::acceptValidated(const wire::Envelope& message) {
     if (message.session_id() != binding_.sessionId || message.channel_id() != binding_.channelId) {
-        return std::unexpected(DesktopMessageError::kBinding);
+        return tl::unexpected(DesktopMessageError::kBinding);
     }
     if (message.sequence() <= sequence_) {
-        return std::unexpected(DesktopMessageError::kReplay);
+        return tl::unexpected(DesktopMessageError::kReplay);
     }
     bool allowed = false;
     if (binding_.purpose == wire::DESKTOP_INPUT) {
@@ -32,20 +32,20 @@ std::expected<void, DesktopMessageError> DesktopChannelValidator::acceptValidate
         } else {
             allowed = message.has_input_event() || message.has_quality_feedback() || message.has_request_refresh() || message.has_desktop_resize() || message.has_desktop_probe() || message.has_desktop_video_capabilities() || message.has_audio_control();
             if ((message.has_input_event() || message.has_desktop_resize()) && !binding_.writeControl) {
-                return std::unexpected(DesktopMessageError::kReadOnly);
+                return tl::unexpected(DesktopMessageError::kReadOnly);
             }
             if (message.has_desktop_probe() && (message.desktop_probe().reset_input() || message.desktop_probe().accepted_response_nonce())) {
-                return std::unexpected(DesktopMessageError::kDirection);
+                return tl::unexpected(DesktopMessageError::kDirection);
             }
         }
     } else if (binding_.purpose == wire::DESKTOP_VIDEO && binding_.source == ChannelSource::kAgent) {
         allowed = message.has_video_config() || message.has_video_frame();
     }
     if (!allowed) {
-        return std::unexpected(DesktopMessageError::kDirection);
+        return tl::unexpected(DesktopMessageError::kDirection);
     }
     if (binding_.purpose == wire::DESKTOP_VIDEO && !acceptFrame(message)) {
-        return std::unexpected(DesktopMessageError::kFrameState);
+        return tl::unexpected(DesktopMessageError::kFrameState);
     }
     sequence_ = message.sequence();
     return {};

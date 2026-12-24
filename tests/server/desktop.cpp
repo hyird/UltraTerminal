@@ -11,8 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/event_loop.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_pool.h>
+#include <ruvia/worker_timer.h>
 
 #include "features/desktop/desktop.runtime.h"
 #include "features/desktop/desktop_exchange.runtime.h"
@@ -144,11 +145,11 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
     auto budget = std::make_shared<server::DesktopBudget>(256 * 1024 * 1024);
     auto owner = std::make_shared<server::DesktopSession>(worker, budget);
     auto& session = *owner;
-    std::array<server::detail::ChannelState, 4> states;
+    std::array<server::detail::ChannelState<server::detail::DesktopChannel>, 4> states;
     std::array<TestDesktopWriter, 4> writers{{{worker, {}, false}, {worker, {}, false}, {worker, {}, false}, {worker, {}, false}}};
     {
         const auto scopeWorker = worker;
-        ruvia::task_scope scope(scopeWorker);
+        ruvia::task_group scope(scopeWorker);
         bool scopeJoined = false;
         std::exception_ptr scopeFailure;
         try {
@@ -157,6 +158,7 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
                 state.authorization = authorization(slot >= 2);
                 state.source = slot % 2 ? protocol::ChannelSource::kAgent : protocol::ChannelSource::kBrowser;
                 state.session = owner;
+                state.owner.worker = worker;
                 state.endpoint = session.attach(*state.authorization, state.source);
                 require(bool(state.endpoint));
             }
@@ -524,7 +526,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         require(budget->used == occupied);
         for (std::uint64_t sequence = 3; sequence <= 10; ++sequence) {
             auto delivery = co_await endpoints[1]->receive({});
-            const auto message = delivery ? protocol::decodeMessage(delivery->bytes()) : std::unexpected(protocol::MessageError::kInvalidField);
+            const auto message = delivery ? protocol::decodeMessage(delivery->bytes()) : tl::unexpected(protocol::MessageError::kInvalidField);
             require(message && message->sequence() == sequence);
         }
         require(budget->used == 0);
@@ -547,7 +549,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         bool finished = false;
         {
             const auto scopeWorker = worker;
-            ruvia::task_scope scope(scopeWorker);
+            ruvia::task_group scope(scopeWorker);
             bool scopeJoined = false;
             std::exception_ptr scopeFailure;
             try {
@@ -599,7 +601,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         bool finished = false;
         {
             const auto scopeWorker = worker;
-            ruvia::task_scope scope(scopeWorker);
+            ruvia::task_group scope(scopeWorker);
             bool scopeJoined = false;
             std::exception_ptr scopeFailure;
             try {
@@ -615,7 +617,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
                 const std::string expectedFrame(kSimulatedFrameBytes, 'v');
                 for (std::uint64_t index = 1; index <= 30; ++index) {
                     auto delivery = co_await endpoints[2]->receive({});
-                    const auto frame = delivery ? protocol::decodeMessage(delivery->bytes()) : std::unexpected(protocol::MessageError::kInvalidField);
+                    const auto frame = delivery ? protocol::decodeMessage(delivery->bytes()) : tl::unexpected(protocol::MessageError::kInvalidField);
                     require(frame && frame->frame_id() == index && frame->sequence() == index + 2 && frame->video_frame().timestamp_microseconds() == index * 33333 &&
                             frame->video_frame().key_frame() == (index == 1) && frame->video_frame().data() == expectedFrame);
                     require(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10)) == ruvia::sleep_status::elapsed);
@@ -654,7 +656,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         bool finished = false;
         {
             const auto scopeWorker = worker;
-            ruvia::task_scope scope(scopeWorker);
+            ruvia::task_group scope(scopeWorker);
             bool scopeJoined = false;
             std::exception_ptr scopeFailure;
             try {
@@ -698,7 +700,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         std::array<bool, 4> finished{};
         {
             const auto scopeWorker = worker;
-            ruvia::task_scope scope(scopeWorker);
+            ruvia::task_group scope(scopeWorker);
             bool scopeJoined = false;
             std::exception_ptr scopeFailure;
             try {
@@ -976,7 +978,7 @@ ruvia::task<void> drainClosedEndpoint(std::shared_ptr<server::DesktopEndpoint> e
 }
 void exerciseCrossWorker() {
     using namespace ultraterimal;
-    ruvia::event_loop_pool cluster({.loop_count_ = 4});
+    ruvia::worker_pool cluster({.loop_count_ = 4});
     cluster.start();
     const auto loop0 = cluster.loop(0);
     const auto loop1 = cluster.loop(1);
@@ -1011,7 +1013,7 @@ void exerciseCrossWorker() {
 } // namespace
 int main() {
     try {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         pool.start();
         const auto loop0 = pool.loop(0);
         auto task = loop0.submit(exercise(loop0.worker())).take_value();

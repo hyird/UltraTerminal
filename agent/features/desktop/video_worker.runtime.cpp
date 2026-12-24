@@ -99,7 +99,7 @@ DesktopCapture::DirectPixelConsumer DesktopVideoWorker::makeDirectPixelConsumer(
         return yuvCache.convertDirect(yuvSlot, bgra, rowPitch, frameW, frameH, rowBegin, rowEnd, capEpoch, serial, incremental, format);
     };
 }
-std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(std::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
+std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(tl::expected<EncodedVideoFrame, VideoEncodeError> encoded, DesktopVideoUpdate update,
                                                                            const CapturedFrame& cursorSource, bool keyRequired, bool repeated, std::uint64_t changedPixels,
                                                                            DesktopFrameFlow::Rate rate, DesktopVideoStages stages,
                                                                            std::chrono::steady_clock::time_point encodeStarted, bool gpuEncoded) {

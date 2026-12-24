@@ -1,12 +1,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <tl/expected.hpp>
 #include <vector>
 
 #include "video.types.h"
@@ -31,9 +31,9 @@ class VideoEncoderBackend {
     virtual VideoBackendKind kind() const noexcept = 0;
     virtual std::optional<VideoPixelFormat> preferredPixelFormat() const noexcept = 0;
     virtual bool setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) = 0;
-    virtual std::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
-    virtual std::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
-    virtual std::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
+    virtual tl::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
+    virtual tl::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
+    virtual tl::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) = 0;
 };
 using VideoBackendFactory = std::function<std::unique_ptr<VideoEncoderBackend>(const VideoEncoderConfig&, ID3D11Device*)>;
 VideoBackendFactory defaultSoftwareVideoBackendFactory();
@@ -51,9 +51,9 @@ class VideoEncoder {
     bool hardware() const;
     bool gpu() const;
     std::optional<VideoPixelFormat> preferredPixelFormat() const;
-    std::expected<EncodedVideoFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
-    std::expected<EncodedVideoFrame, VideoEncodeError> encodePreconverted(std::span<const std::uint8_t> bgra, std::size_t stride, std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
-    std::expected<EncodedVideoFrame, VideoEncodeError> encode(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
+    tl::expected<EncodedVideoFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
+    tl::expected<EncodedVideoFrame, VideoEncodeError> encodePreconverted(std::span<const std::uint8_t> bgra, std::size_t stride, std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
+    tl::expected<EncodedVideoFrame, VideoEncodeError> encode(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame = false);
 
   private:
     struct State;

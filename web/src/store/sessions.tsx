@@ -10,14 +10,17 @@ import {
   type ReactNode,
 } from "react";
 import { useNavigate } from "react-router";
-import type { DesktopTicket } from "../sessions/desktop/desktop.types";
-import type { TerminalTicket } from "../sessions/terminal/terminal.types";
-import type { Device } from "../pages/devices/device.types";
+import type {
+  DesktopTicket,
+  SessionAuthorization,
+  TerminalTicket,
+} from "../modules/sessions/session.types";
+import type { Device } from "../modules/devices/device.types";
 import {
-  closeDesktop,
-  openDesktop,
-  openTerminal,
-} from "../pages/devices/device.service";
+  closeSession,
+  openDesktopSession,
+  openTerminalSession,
+} from "../modules/sessions/session.service";
 import { useDevices } from "./devices";
 
 export type SessionEntry =
@@ -36,20 +39,18 @@ export type SessionEntry =
       ended?: boolean;
     };
 
-interface DesktopState {
+interface ConnectOptions extends SessionAuthorization {
+  preempt?: boolean;
+}
+
+interface SessionState {
   entries: SessionEntry[];
   active: string;
   connecting: string;
   connect: (
     device: Device,
-    approvalId?: string,
-    preempt?: boolean,
-    verificationCode?: string,
-  ) => Promise<void>;
-  connectTerminal: (
-    device: Device,
-    approvalId?: string,
-    verificationCode?: string,
+    kind: SessionEntry["kind"],
+    options?: ConnectOptions,
   ) => Promise<void>;
   activate: (id: string) => void;
   close: (id: string) => void;
@@ -149,8 +150,8 @@ function sessionReducer(
   }
 }
 
-const Context = createContext<DesktopState | null>(null);
-export function DesktopProvider({ children }: { children: ReactNode }) {
+const Context = createContext<SessionState | null>(null);
+export function SessionProvider({ children }: { children: ReactNode }) {
   const { devices } = useDevices();
   const [state, dispatch] = useReducer(sessionReducer, {
     entries: [],
@@ -194,67 +195,50 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   const connect = useCallback(
     async (
       device: Device,
-      approvalId?: string,
-      preempt = false,
-      verificationCode?: string,
+      kind: SessionEntry["kind"],
+      options: ConnectOptions = {},
     ) => {
       const existing = current.current.find(
-        (entry) => entry.kind === "desktop" && entry.device.id === device.id,
-      );
-      if (existing) {
-        activate(existing.ticket.id);
-        return;
-      }
-      if (pending.current) return;
-      pending.current = true;
-      setConnecting(device.id);
-      try {
-        const ticket = await openDesktop(
-          device.id,
-          device.writeControl,
-          preempt,
-          approvalId,
-          verificationCode,
-        );
-        if (!mounted.current) {
-          await closeDesktop(ticket.id).catch(() => {});
-          return;
-        }
-        dispatch({ type: "add-desktop", device, ticket });
-        navigate("/workbench/sessions");
-      } finally {
-        pending.current = false;
-        if (mounted.current) setConnecting("");
-      }
-    },
-    [activate, navigate],
-  );
-  const connectTerminal = useCallback(
-    async (device: Device, approvalId?: string, verificationCode?: string) => {
-      const existing = current.current.find(
         (entry) =>
-          entry.kind === "terminal" &&
+          entry.kind === kind &&
           entry.device.id === device.id &&
-          !entry.ended,
+          (entry.kind !== "terminal" || !entry.ended),
       );
       if (existing) {
         activate(existing.ticket.id);
         return;
       }
       if (pending.current) return;
+      if (
+        kind === "desktop"
+          ? !device.captureAvailable
+          : !device.terminalAvailable
+      )
+        throw new Error("设备当前不支持此连接方式");
       pending.current = true;
       setConnecting(device.id);
       try {
-        const ticket = await openTerminal(
-          device.id,
-          approvalId,
-          verificationCode,
-        );
+        const action: SessionAction =
+          kind === "desktop"
+            ? {
+                type: "add-desktop",
+                device,
+                ticket: await openDesktopSession(device.id, {
+                  ...options,
+                  writeControl: device.writeControl,
+                  preempt: options.preempt ?? false,
+                }),
+              }
+            : {
+                type: "add-terminal",
+                device,
+                ticket: await openTerminalSession(device.id, options),
+              };
         if (!mounted.current) {
-          await closeDesktop(ticket.id).catch(() => {});
+          await closeSession(action.ticket.id).catch(() => {});
           return;
         }
-        dispatch({ type: "add-terminal", device, ticket });
+        dispatch(action);
         navigate("/workbench/sessions");
       } finally {
         pending.current = false;
@@ -281,7 +265,6 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       active: state.active,
       connecting,
       connect,
-      connectTerminal,
       activate,
       close,
       replace,
@@ -292,7 +275,6 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
       state.active,
       connecting,
       connect,
-      connectTerminal,
       activate,
       close,
       replace,
@@ -301,8 +283,8 @@ export function DesktopProvider({ children }: { children: ReactNode }) {
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
-export function useDesktops() {
+export function useSessions() {
   const state = useContext(Context);
-  if (!state) throw new Error("Desktop context missing");
+  if (!state) throw new Error("Session context missing");
   return state;
 }

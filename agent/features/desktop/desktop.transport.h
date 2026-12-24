@@ -5,7 +5,7 @@
 #include <memory>
 #include <string>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "features/connection/connection.config.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -16,7 +16,7 @@ namespace ultraterimal::agent {
 // and one video disconnect observer; callers join outstanding operations after cancel().
 class DesktopTransport {
   public:
-    DesktopTransport(ruvia::event_loop ownerLoop, ConnectionConfig config, wire::Envelope sessionOpen, ruvia::event_loop inputLoop = {}, ruvia::event_loop videoLoop = {});
+    DesktopTransport(ruvia::event_loop_ref ownerLoop, ConnectionConfig config, wire::Envelope sessionOpen, ruvia::event_loop_ref inputLoop = {}, ruvia::event_loop_ref videoLoop = {});
     ~DesktopTransport();
     DesktopTransport(const DesktopTransport&) = delete;
     DesktopTransport& operator=(const DesktopTransport&) = delete;

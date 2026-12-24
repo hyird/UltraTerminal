@@ -1,13 +1,14 @@
 import { LoadingSkeleton } from "../../components/loading";
 import { useConnectionRequests } from "../../store/connection_requests";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Chip, toast } from "@heroui/react";
 import { Empty } from "../../layout/page";
 import { Dialog, Notice, failureText } from "../../components/form";
 import { useApprovals, useDevices } from "../../store/devices";
-import { useDesktops } from "../../store/desktops";
-import { cancelApproval } from "./identity.service";
-import type { Approval } from "./identity.types";
+import { useSessions } from "../../store/sessions";
+import { cancelApproval } from "../../modules/identity/identity.service";
+import type { Approval } from "../../modules/identity/identity.types";
+const pageSize = 50;
 const labels: Record<string, string> = {
   pending: "待验证",
   approved: "已验证",
@@ -20,7 +21,13 @@ const labels: Record<string, string> = {
 export function RequestsPanel() {
   const { devices, loading, error: feedError } = useDevices();
   const approvals = useApprovals();
-  const desktops = useDesktops();
+  const [visible, setVisible] = useState(pageSize);
+  const history = useRef<HTMLDivElement>(null);
+  const byId = useMemo(
+    () => new Map(devices.map((item) => [item.id, item])),
+    [devices],
+  );
+  const sessions = useSessions();
   const requests = useConnectionRequests();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -30,15 +37,16 @@ export function RequestsPanel() {
     mode: "desktop" | "terminal";
   } | null>(null);
   useEffect(() => {
-    const next = Math.min(
-      ...approvals
-        .filter(
-          (item) =>
-            (item.state === "pending" || item.state === "approved") &&
-            item.expiresAt * 1000 > Date.now(),
-        )
-        .map((item) => item.expiresAt * 1000),
-    );
+    let next = Infinity;
+    const current = Date.now();
+    for (const item of approvals) {
+      const expiry = item.expiresAt * 1000;
+      if (
+        (item.state === "pending" || item.state === "approved") &&
+        expiry > current
+      )
+        next = Math.min(next, expiry);
+    }
     if (!Number.isFinite(next)) return;
     const timeout = setTimeout(
       () => setNow(Date.now()),
@@ -58,20 +66,13 @@ export function RequestsPanel() {
         await cancelApproval(item.id);
         toast.success("申请已取消");
       } else {
-        const device = devices.find((device) => device.id === item.deviceId);
+        const device = byId.get(item.deviceId);
         if (!device) throw new Error("设备授权已撤销");
-        if (mode === "terminal" || !device.captureAvailable) {
-          await desktops.connectTerminal(
-            { ...device, writeControl: item.writeControl },
-            item.id,
-          );
-        } else {
-          await desktops.connect(
-            { ...device, writeControl: item.writeControl },
-            item.id,
-            true,
-          );
-        }
+        await sessions.connect(
+          { ...device, writeControl: item.writeControl },
+          mode,
+          { approvalId: item.id, preempt: true },
+        );
         setConnecting(null);
         requests.setOpen(false);
       }
@@ -87,11 +88,15 @@ export function RequestsPanel() {
       {loading ? (
         <LoadingSkeleton rows={3} />
       ) : approvals.length ? (
-        <div className="max-h-96 space-y-3 overflow-y-auto">
-          {approvals.map((item) => {
-            const device = devices.find(
-              (device) => device.id === item.deviceId,
-            );
+        <div
+          ref={history}
+          role="region"
+          aria-label="连接申请记录"
+          tabIndex={0}
+          className="max-h-96 space-y-3 overflow-y-auto"
+        >
+          {approvals.slice(0, visible).map((item) => {
+            const device = byId.get(item.deviceId);
             const state =
               (item.state === "pending" || item.state === "approved") &&
               item.expiresAt * 1000 <= now
@@ -136,8 +141,7 @@ export function RequestsPanel() {
                         进入桌面
                       </Button>
                     )}
-                    {(device?.terminalAvailable ||
-                      !device?.captureAvailable) && (
+                    {device?.terminalAvailable && (
                       <Button
                         variant="secondary"
                         isDisabled={!device?.online || !!busy}
@@ -161,6 +165,17 @@ export function RequestsPanel() {
               </div>
             );
           })}
+          {visible < approvals.length && (
+            <Button
+              variant="tertiary"
+              onPress={() => {
+                history.current?.focus({ preventScroll: true });
+                setVisible((count) => count + pageSize);
+              }}
+            >
+              显示更早的申请
+            </Button>
+          )}
         </div>
       ) : (
         <Empty

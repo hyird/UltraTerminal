@@ -4,12 +4,14 @@
 #include <exception>
 #include <string_view>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/task.h>
 
 #include "common/log.h"
-#include "common/task_scope.h"
+#include "common/task_group.h"
 #include "config/server.runtime.h"
 #include "features/native/native.transport.h"
+#include "features/status/status_dispatch.runtime.h"
 #include "modules/identity/identity.service.h"
 #include "ultraterimal/protocol/message.protocol.h"
 #include "ultraterimal/protocol/platform.protocol.h"
@@ -39,7 +41,7 @@ std::string_view agentErrorName(std::string_view code) {
     return "unknown";
 }
 template <typename Connection>
-ruvia::task<void> writeControl(Connection& socket, ControlConnection& connection, ruvia::task_scope& scope, std::string_view& closeReason) {
+ruvia::task<void> writeControl(Connection& socket, ControlConnection& connection, ruvia::task_group& scope, std::string_view& closeReason) {
     try {
         while (!scope.stop_requested()) {
             auto bytes = co_await connection.receive(scope.token());
@@ -64,7 +66,7 @@ ruvia::task<void> writeControl(Connection& socket, ControlConnection& connection
     }
 }
 template <typename Context, typename Connection>
-ruvia::task<void> watchControl(Context& context, Connection& socket, ruvia::task_scope& scope, std::chrono::steady_clock::time_point& deadline, std::string_view& closeReason) {
+ruvia::task<void> watchControl(Context& context, Connection& socket, ruvia::task_group& scope, std::chrono::steady_clock::time_point& deadline, std::string_view& closeReason) {
     while (true) {
         const auto target = deadline;
         const auto now = std::chrono::steady_clock::now();
@@ -127,6 +129,25 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             break;
         }
         received = incoming->sequence();
+        if (incoming->has_agent_update_result()) {
+            const auto& result = incoming->agent_update_result();
+            const auto receipt = co_await runtime.updates.record(ruvia::db(context), device, result);
+            if (receipt == UpdateReceipt::kAcknowledge) {
+                wire::Envelope ack;
+                ack.mutable_agent_update_ack()->set_operation_id(result.operation_id());
+                if (!connection.enqueue(std::move(ack))) {
+                    closeReason = "queue_closed";
+                    break;
+                }
+            } else if (receipt == UpdateReceipt::kRejected) {
+                log::warn("agent_update_result_rejected device_id={}", device.id);
+            }
+            continue;
+        }
+        if (incoming->has_file_transfer_rejected()) {
+            (void)runtime.shared->fileTransfers.reject(incoming->file_transfer_rejected(), device.id);
+            continue;
+        }
         if (incoming->has_agent_logs()) {
             const auto now = std::chrono::steady_clock::now();
             if (now - logWindow >= std::chrono::seconds(1)) {
@@ -139,9 +160,6 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             }
             const auto& batch = incoming->agent_logs();
             for (const auto& entry : batch.entries()) {
-                if (entry.event() == wire::AgentLog::UPDATE_FAILED || entry.event() == wire::AgentLog::UPDATE_COMPLETED) {
-                    connection.updatePending = false;
-                }
                 // Identity comes from authenticated transport, never from uploaded log data.
                 log::info("agent_log device_id={} runtime_id={} event_sequence={} agent_unix_ms={} event={} session_id={} exit_code={} forced_exit={} fault_stage={} fault_code={} windows_session={} worker_pid={}",
                           device.id, batch.runtime_id(), entry.sequence(), entry.unix_milliseconds(), wire::AgentLog_Event_Name(entry.event()), entry.session_id(), entry.exit_code(), entry.forced_exit(),
@@ -229,7 +247,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
 template <typename Context, typename Connection>
 ruvia::task<void> runControlConnection(Context& context, Connection& socket, const DeviceIdentity& device) {
     auto& runtime = context.template worker_state<ServerRuntime>();
-    auto& connections = runtime.controlConnections;
+    auto& connections = runtime.live->controlConnections;
     const auto connection = std::make_shared<ControlConnection>(context.worker());
     if (!connections.emplace(device.id, connection).second) {
         socket.abort();
@@ -240,9 +258,9 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket, con
     const auto started = std::chrono::steady_clock::now();
     std::string_view closeReason = "peer_closed";
     std::vector<std::string> dispatchedRestarts;
-    co_await runTaskScope(
+    co_await runTaskGroup(
         context.worker(),
-        [&](ruvia::task_scope& scope) -> ruvia::task<void> {
+        [&](ruvia::task_group& scope) -> ruvia::task<void> {
             scope.spawn(watchControl(context, socket, scope, deadline, closeReason));
             scope.spawn(writeControl(socket, *connection, scope, closeReason));
             try {

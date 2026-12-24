@@ -14,6 +14,7 @@
       ]
     },
     "openssl",
+    "tl-expected",
     "zlib",
     {
       "name": "openh264",
@@ -34,7 +35,6 @@
       "description": "Ruvia gateway and MariaDB storage",
       "dependencies": [
         "brotli",
-        "tl-expected",
         "zstd",
         {
           "name": "libmariadb",

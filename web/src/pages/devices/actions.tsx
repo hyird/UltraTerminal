@@ -18,12 +18,15 @@ import {
   transferDeviceOwner,
   updateAgent,
   windowsLogin,
-} from "./device.service";
-import { onboardingCommand } from "./device.install";
-import { listAccounts } from "../identity/identity.service";
+} from "../../modules/devices/device.service";
+import { onboardingCommand } from "../../modules/devices/device.install";
+import { listAccounts } from "../../modules/identity/identity.service";
 import { ProofFields } from "../identity/proof";
-import type { Account } from "../identity/identity.types";
-import type { Device, DevicePlatform } from "./device.types";
+import type { Account } from "../../modules/identity/identity.types";
+import type {
+  Device,
+  DevicePlatform,
+} from "../../modules/devices/device.types";
 export type DeviceAction =
   | "create"
   | "rename"

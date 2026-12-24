@@ -4,6 +4,7 @@
 
 #include "ultraterimal/protocol/automation.protocol.h"
 #include "ultraterimal/protocol/desktop_session.protocol.h"
+#include "ultraterimal/protocol/file.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
 #include "ultraterimal/protocol/stream.protocol.h"
 
@@ -393,12 +394,56 @@ int main() {
         fileList.set_sequence(2);
         fileList.mutable_file_list_request()->set_request_id(1);
         fileList.mutable_file_list_request()->set_path("C:\\");
+        fileList.mutable_file_list_request()->set_after("d:Pictures");
         auto fileListBytes = protocol::encodeMessage(fileList);
         require(fileListBytes.has_value(), "Device-level FileListRequest rejected");
         auto fileListDecoded = protocol::decodeMessage(*fileListBytes);
-        require(fileListDecoded && fileListDecoded->has_file_list_request() && fileListDecoded->file_list_request().path() == "C:\\", "FileListRequest round trip failed");
+        require(fileListDecoded && fileListDecoded->has_file_list_request() && fileListDecoded->file_list_request().path() == "C:\\" &&
+                    fileListDecoded->file_list_request().after() == "d:Pictures",
+                "FileListRequest round trip failed");
+        fileList.mutable_file_list_request()->set_after("f:../hidden");
+        require(!protocol::decodeMessage(fileList.SerializeAsString()), "Path-like cursor accepted");
+        fileList.mutable_file_list_request()->clear_after();
+        require(protocol::validateMessage(fileList).has_value(), "Initial directory request rejected");
         fileList.set_session_id("session");
         require(!protocol::encodeMessage(fileList), "FileListRequest accepted session_id");
+        fileList.clear_session_id();
+        auto* page = fileList.mutable_file_list_result();
+        page->set_request_id(1);
+        page->set_success(true);
+        require(protocol::validateMessage(fileList).has_value(), "Empty terminal page rejected");
+        page->set_next_cursor("f:a");
+        require(!protocol::validateMessage(fileList), "Empty page advertised a continuation");
+        auto* folder = page->add_entries();
+        folder->set_name("Z");
+        folder->set_directory(true);
+        page->add_entries()->set_name("A");
+        page->add_entries()->set_name("a");
+        const auto pageBytes = protocol::encodeMessage(fileList);
+        require(pageBytes.has_value(), "Ordered case-distinct entries rejected");
+        const auto pageDecoded = protocol::decodeMessageForRelay(*pageBytes);
+        require(pageDecoded && pageDecoded->message.file_list_result().next_cursor() == "f:a", "Directory cursor lost in relay");
+        for (const auto* cursor : {"f:A", "d:a", "f:b", "x:a"}) {
+            page->set_next_cursor(cursor);
+            require(!protocol::decodeMessage(fileList.SerializeAsString()), "Forged continuation accepted");
+        }
+        page->set_next_cursor("f:a");
+        page->set_success(false);
+        page->set_error(wire::FILE_ERROR_IO_FAILED);
+        require(!protocol::validateMessage(fileList), "Failed listing carried a continuation");
+        page->set_success(true);
+        page->set_error(wire::FILE_ERROR_NONE);
+        page->clear_next_cursor();
+        for (const auto* name : {"A", "0", "../x", "a/b"}) {
+            page->mutable_entries(2)->set_name(name);
+            require(!protocol::validateMessage(fileList), "Duplicate, unordered or path-like entry accepted");
+        }
+        page->clear_entries();
+        const std::string padding(protocol::kMaximumFileListNameBytes - 4, 'x');
+        for (int i = 1000; i < 1110; ++i) {
+            page->add_entries()->set_name(std::to_string(i) + padding);
+        }
+        require(!protocol::validateMessage(fileList), "Listing over the control byte budget accepted");
 
         wire::Envelope platformHello;
         platformHello.set_protocol_version(protocol::kVersion);

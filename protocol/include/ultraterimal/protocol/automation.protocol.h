@@ -1,9 +1,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 
 #include "ultraterimal/protocol/file.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -166,46 +166,46 @@ inline bool validDesktopActionResult(const wire::DesktopActionResult& result) no
            result.display_width() <= 16384 && result.display_height() <= 16384;
 }
 
-inline std::expected<wire::DesktopSnapshotResult, MessageError> decodeDesktopSnapshotResult(std::string_view bytes) {
+inline tl::expected<wire::DesktopSnapshotResult, MessageError> decodeDesktopSnapshotResult(std::string_view bytes) {
     auto parsed = parseBoundedProto<wire::DesktopSnapshotResult>(bytes, kMaximumSnapshotBytes + 4096, true);
     if (!parsed) {
-        return std::unexpected(parsed.error());
+        return tl::unexpected(parsed.error());
     }
     if (!validDesktopSnapshotResult(*parsed)) {
-        return std::unexpected(MessageError::kInvalidField);
+        return tl::unexpected(MessageError::kInvalidField);
     }
     return parsed;
 }
 
-inline std::expected<wire::DesktopToolMessage, MessageError> decodeDesktopToolMessage(std::string_view bytes) {
+inline tl::expected<wire::DesktopToolMessage, MessageError> decodeDesktopToolMessage(std::string_view bytes) {
     auto parsed = parseBoundedProto<wire::DesktopToolMessage>(bytes, kMaximumSnapshotBytes + 16384, true);
     if (!parsed) {
-        return std::unexpected(parsed.error());
+        return tl::unexpected(parsed.error());
     }
     const auto& message = *parsed;
     switch (message.body_case()) {
     case wire::DesktopToolMessage::kSnapshotRequest:
         if (!validDesktopSnapshotStart(message.snapshot_request())) {
-            return std::unexpected(MessageError::kInvalidField);
+            return tl::unexpected(MessageError::kInvalidField);
         }
         return parsed;
     case wire::DesktopToolMessage::kSnapshotResult:
         if (!validDesktopSnapshotResult(message.snapshot_result())) {
-            return std::unexpected(MessageError::kInvalidField);
+            return tl::unexpected(MessageError::kInvalidField);
         }
         return parsed;
     case wire::DesktopToolMessage::kActionRequest:
         if (!validDesktopActionRequest(message.action_request())) {
-            return std::unexpected(MessageError::kInvalidField);
+            return tl::unexpected(MessageError::kInvalidField);
         }
         return parsed;
     case wire::DesktopToolMessage::kActionResult:
         if (!validDesktopActionResult(message.action_result())) {
-            return std::unexpected(MessageError::kInvalidField);
+            return tl::unexpected(MessageError::kInvalidField);
         }
         return parsed;
     default:
-        return std::unexpected(MessageError::kMissingBody);
+        return tl::unexpected(MessageError::kMissingBody);
     }
 }
 } // namespace ultraterimal::protocol

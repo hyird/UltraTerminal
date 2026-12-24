@@ -1,24 +1,17 @@
 import { StatusSession } from "../../sessions/status/status.session";
-import { approvalList, telegramInfo } from "../identity/identity.service";
 import type {
   Approval,
   SecurityProof,
   TelegramInfo,
 } from "../identity/identity.types";
-import {
-  boolField,
-  nullableText,
-  numberField,
-  record,
-  text,
-} from "../../lib/http";
+import { boolField, numberField, record, text } from "../../lib/http";
 import { deviceApi } from "./device.api";
+import {
+  devicePlatform,
+  parseDevice,
+  verificationMethod,
+} from "./device.schema";
 import type { Device, DeviceGrant, DevicePlatform } from "./device.types";
-import type {
-  DesktopGrant,
-  DesktopTicket,
-} from "../../sessions/desktop/desktop.types";
-import type { TerminalTicket } from "../../sessions/terminal/terminal.types";
 export async function updateAgent(
   id: string,
 ): Promise<{ status: "requested" | "current"; version: string }> {
@@ -73,61 +66,6 @@ export async function windowsLogin(
     domain: text(result.domain),
   };
 }
-function verificationMethod(value: unknown): "direct" | "telegram" | "totp" {
-  if (value !== "direct" && value !== "telegram" && value !== "totp")
-    throw new Error("连接验证方式错误");
-  return value;
-}
-function devicePlatform(value: unknown): DevicePlatform {
-  if (value === "windows-x64" || value === "linux-x64") return value;
-  throw new Error("设备平台不受支持");
-}
-
-function parseDevice(entry: unknown): Device {
-  const item = record(entry);
-  for (const key of [
-    "online",
-    "can_manage",
-    "enrolled",
-    "desktop",
-    "write_control",
-    "manage_credentials",
-  ]) {
-    boolField(item[key]);
-  }
-  const platform = devicePlatform(item.platform);
-  const captureAvailable =
-    typeof item.capture_available === "boolean"
-      ? item.capture_available
-      : platform !== "linux-x64";
-  const terminalAvailable =
-    typeof item.terminal_available === "boolean"
-      ? item.terminal_available
-      : true;
-  const windowsLoginAvailable =
-    typeof item.windows_login_available === "boolean"
-      ? item.windows_login_available
-      : platform !== "linux-x64";
-  return {
-    id: text(item.id),
-    name: text(item.name),
-    platform,
-    agentVersion: nullableText(item.agent_version),
-    online: item.online === true,
-    canManage: item.can_manage === true,
-    enrolled: item.enrolled === true,
-    desktop: item.desktop === true,
-    writeControl: item.write_control === true,
-    captureAvailable,
-    terminalAvailable,
-    windowsLoginAvailable,
-    verificationMethod: verificationMethod(item.verification_method),
-    manageCredentials: item.manage_credentials === true,
-    ownerUsername:
-      item.owner_username === undefined ? undefined : text(item.owner_username),
-    lastSeen: nullableText(item.last_seen),
-  };
-}
 
 export interface Enrollment {
   code: string;
@@ -180,74 +118,6 @@ export async function createEnrollment(
     nativePort,
   };
 }
-export async function openDesktop(
-  id: string,
-  writeControl: boolean,
-  preempt = true,
-  approvalId?: string,
-  verificationCode?: string,
-  reconnectSessionId?: string,
-): Promise<DesktopTicket> {
-  if (!writeControl) throw new Error("此设备未授予连接权限");
-  const item = record(
-    await deviceApi.desktop(
-      id,
-      writeControl,
-      preempt,
-      approvalId,
-      verificationCode,
-      reconnectSessionId,
-    ),
-  );
-  if (!Array.isArray(item.channels) || item.channels.length !== 2)
-    throw new Error("会话通道格式错误");
-  const channels = item.channels.map((entry: unknown): DesktopGrant => {
-    const grant = record(entry);
-    if (grant.purpose !== 2 && grant.purpose !== 3)
-      throw new Error("桌面通道类型错误");
-    return {
-      id: text(grant.id),
-      purpose: grant.purpose,
-      ticket: text(grant.ticket),
-    };
-  });
-  if (channels[0]?.purpose === channels[1]?.purpose)
-    throw new Error("桌面通道重复");
-  return { id: text(item.id), channels, writeControl };
-}
-export async function openTerminal(
-  id: string,
-  approvalId?: string,
-  verificationCode?: string,
-): Promise<TerminalTicket> {
-  const item = record(
-    await deviceApi.terminal(id, approvalId, verificationCode),
-  );
-  if (!Array.isArray(item.channels) || item.channels.length !== 1) {
-    throw new Error("终端通道格式错误");
-  }
-  const grant = record(item.channels[0]);
-  if (grant.purpose !== 5) {
-    throw new Error("终端通道类型错误");
-  }
-  return {
-    id: text(item.id),
-    channel: {
-      id: text(grant.id),
-      purpose: 5,
-      ticket: text(grant.ticket),
-    },
-  };
-}
-export async function closeDesktop(id: string): Promise<void> {
-  await deviceApi.close(id);
-}
-export async function desktopState(
-  id: string,
-): Promise<{ state: string; reason: string }> {
-  const item = record(await deviceApi.session(id));
-  return { state: text(item.state), reason: text(item.end_reason) };
-}
 
 export async function renameDevice(id: string, name: string): Promise<string> {
   const result = record(await deviceApi.rename(id, name));
@@ -284,16 +154,12 @@ export function observeDevices(
 ): () => void {
   const session = new StatusSession(
     (event) => {
-      if (event.type === "snapshot") {
-        if (!Array.isArray(event.devices)) throw new Error("设备列表格式错误");
-        snapshot(event.devices.map(parseDevice));
-      } else if (event.type === "upsert") upsert(parseDevice(event.device));
-      else if (event.type === "remove") remove(text(event.id));
+      if (event.type === "snapshot") snapshot(event.devices);
+      else if (event.type === "upsert") upsert(event.device);
+      else if (event.type === "remove") remove(event.id);
       else if (event.type === "account") {
-        approvals(approvalList(event.approvals));
-        if (onTelegram && event.telegram !== undefined) {
-          onTelegram(telegramInfo(event.telegram));
-        }
+        approvals(event.approvals);
+        onTelegram?.(event.telegram);
       }
     },
     failed,
@@ -306,12 +172,10 @@ export async function listGrants(id: string): Promise<DeviceGrant[]> {
   if (!Array.isArray(items)) throw new Error("授权列表格式错误");
   return items.map((entry: unknown) => {
     const item = record(entry);
-    for (const key of ["connect"])
-      if (typeof item[key] !== "boolean") throw new Error("授权字段格式错误");
     return {
       userId: text(item.user_id),
       username: text(item.username),
-      connect: item.connect === true,
+      connect: boolField(item.connect),
       verificationMethod: verificationMethod(item.verification_method),
     };
   });

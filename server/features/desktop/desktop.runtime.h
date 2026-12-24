@@ -10,10 +10,9 @@
 #include <string_view>
 #include <utility>
 
-#include <ruvia/channel.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/task.h>
 
+#include "common/mailbox.h"
 #include "desktop_diagnostics.types.h"
 #include "modules/sessions/session.types.h"
 #include "ultraterimal/protocol/desktop.protocol.h"
@@ -98,7 +97,7 @@ class DesktopEndpoint {
     void close();
     std::atomic_bool closed_{false};
     protocol::DesktopChannelValidator validator_;
-    std::pair<ruvia::channel_sender<std::unique_ptr<DesktopDelivery>>, ruvia::channel_receiver<std::unique_ptr<DesktopDelivery>>> queue_;
+    Mailbox<std::unique_ptr<DesktopDelivery>> queue_;
 };
 struct DesktopWriteTiming {
     std::chrono::steady_clock::time_point enqueued{};

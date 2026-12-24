@@ -1,4 +1,11 @@
 import { jsonRequest } from "../../lib/http";
+
+function requestPage(path: string, after?: string) {
+  return jsonRequest(
+    after === undefined ? path : `${path}?${new URLSearchParams({ after })}`,
+  );
+}
+
 export const identityApi = {
   verifyTelegram: () => jsonRequest("/api/telegram/verify", {}),
   me: () => jsonRequest("/api/me"),
@@ -7,7 +14,7 @@ export const identityApi = {
   logout: () => jsonRequest("/api/logout", {}),
   security: () => jsonRequest("/api/security"),
   changeSecurity: (body: unknown) => jsonRequest("/api/security", body),
-  accounts: () => jsonRequest("/api/users"),
+  accounts: (after?: string) => requestPage("/api/users", after),
   create: (body: unknown) => jsonRequest("/api/users/create", body),
   update: (body: unknown) => jsonRequest("/api/users/update", body),
   telegram: () => jsonRequest("/api/telegram"),
@@ -20,7 +27,7 @@ export const identityApi = {
       write_control: writeControl,
     }),
   cancelApproval: (id: string) => jsonRequest("/api/approvals/cancel", { id }),
-  tokens: () => jsonRequest("/api/tokens"),
+  tokens: (after?: string) => requestPage("/api/tokens", after),
   createToken: (body: {
     name: string;
     scopes: string[];

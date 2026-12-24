@@ -7,8 +7,8 @@ import {
   Notice,
   failureText,
 } from "../../components/form";
-import { requestApproval } from "../identity/identity.service";
-import type { Device } from "./device.types";
+import { requestApproval } from "../../modules/identity/identity.service";
+import type { Device } from "../../modules/devices/device.types";
 
 export function ApprovalDialog({
   device,
@@ -52,7 +52,7 @@ export function ApprovalDialog({
         <Notice>{error}</Notice>
         <p className="text-sm leading-7">
           验证消息将发送到你在个人安全中绑定的
-          Telegram。请确认这是本人发起的连接，完成后从右上角连接申请通知中进入桌面。
+          Telegram。请确认这是本人发起的连接，完成后从右上角连接申请通知中进入会话。
         </p>
         <FormActions busy={busy} onCancel={onClose} label="发送验证" />
       </form>

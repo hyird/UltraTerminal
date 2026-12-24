@@ -5,7 +5,7 @@
 #include <memory>
 #include <string>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "connection.config.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -15,7 +15,7 @@ namespace ultraterimal::agent {
 // All operations, including cancel/destruction, belong to the owning Worker.
 class TlsTransport {
   public:
-    TlsTransport(ruvia::event_loop loop, const ConnectionConfig& config, std::size_t maximumMessageBytes = protocol::kMaximumMessageBytes);
+    TlsTransport(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximumMessageBytes = protocol::kMaximumMessageBytes);
     ~TlsTransport();
     TlsTransport(const TlsTransport&) = delete;
     TlsTransport& operator=(const TlsTransport&) = delete;

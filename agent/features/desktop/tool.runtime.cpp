@@ -28,7 +28,7 @@ struct ToolResources {
     std::unique_ptr<DesktopProcess> child;
 };
 
-asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop loop, const std::filesystem::path& desktopExecutable, wire::DesktopToolMessage request) {
+asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop_ref loop, const std::filesystem::path& desktopExecutable, wire::DesktopToolMessage request, ruvia::stop_token token) {
     if (desktopExecutable.empty()) {
         throw std::runtime_error("Desktop tool executable unavailable");
     }
@@ -43,8 +43,21 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
         out.pipe = std::make_unique<NamedPipeTransport>(executor, identity.pipeSid());
         out.child = std::make_unique<DesktopProcess>(executor, identity, executable, out.pipe->name(), DesktopWorkerRole::kTool);
         return out;
+    },
+                                             {.stop_token_ = token});
+    auto owned = std::make_shared<ToolResources>((co_await ruvia::as_awaitable(std::move(launch))).take_value());
+    auto& resources = *owned;
+    auto stop = token.register_callback([loop, weak = std::weak_ptr(owned)]() noexcept {
+        (void)loop.worker().defer_completion([weak] {
+            if (auto current = weak.lock(); current && current->pipe) {
+                current->pipe->cancel();
+                try {
+                    current->child->terminate();
+                } catch (...) {
+                }
+            }
+        });
     });
-    auto resources = (co_await ruvia::as_awaitable(std::move(launch))).take_value();
     bool timedOut = false;
     ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(15), [&resources, &timedOut] {
@@ -60,6 +73,9 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
     std::exception_ptr failure;
     try {
         co_await resources.pipe->accept(resources.child->id(), resources.sessionId);
+        if (token.stop_requested()) {
+            throw std::runtime_error("Desktop tool cancelled");
+        }
         co_await resources.pipe->send(request.SerializeAsString());
         const auto rawReply = co_await resources.pipe->receive();
         auto decoded = protocol::decodeDesktopToolMessage(rawReply);
@@ -72,6 +88,7 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
     }
 
     deadline.disarm();
+    stop.reset();
     resources.pipe->cancel();
     resources.pipe.reset();
     deadline.arm(std::chrono::seconds(2), [&resources] {
@@ -96,7 +113,7 @@ asio::awaitable<wire::DesktopToolMessage> invokeDesktopTool(ruvia::event_loop lo
 }
 } // namespace
 
-asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfig config, std::filesystem::path desktopExecutable, wire::DesktopSnapshotStart request, std::optional<wire::DesktopToolErrorCode> immediateError) {
+asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop_ref loop, ConnectionConfig config, std::filesystem::path desktopExecutable, wire::DesktopSnapshotStart request, ruvia::stop_token token, std::optional<wire::DesktopToolErrorCode> immediateError) {
     if (!loop.worker().is_current()) {
         throw std::logic_error("Desktop tool must run on its bound event loop");
     }
@@ -109,7 +126,7 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
         try {
             wire::DesktopToolMessage toolRequest;
             *toolRequest.mutable_snapshot_request() = request;
-            auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
+            auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest), token);
             if (reply.has_snapshot_result()) {
                 result = std::move(*reply.mutable_snapshot_result());
             } else {
@@ -125,7 +142,13 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
         }
     }
 
+    if (token.stop_requested()) {
+        co_return;
+    }
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumSnapshotBytes + 4096, wire::NativeConnect::DESKTOP_SNAPSHOT);
+    auto stop = token.register_callback([loop, transport]() noexcept {
+        (void)loop.worker().defer_completion([transport] { transport->cancel(); });
+    });
     ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(20), [transport] {
         transport->cancel();
@@ -144,7 +167,7 @@ asio::awaitable<void> runDesktopSnapshot(ruvia::event_loop loop, ConnectionConfi
     }
 }
 
-asio::awaitable<wire::DesktopActionResult> runDesktopAction(ruvia::event_loop loop, std::filesystem::path desktopExecutable, wire::DesktopActionRequest request) {
+asio::awaitable<wire::DesktopActionResult> runDesktopAction(ruvia::event_loop_ref loop, std::filesystem::path desktopExecutable, wire::DesktopActionRequest request, ruvia::stop_token token) {
     if (!loop.worker().is_current()) {
         throw std::logic_error("Desktop tool must run on its bound event loop");
     }
@@ -153,7 +176,7 @@ asio::awaitable<wire::DesktopActionResult> runDesktopAction(ruvia::event_loop lo
     try {
         wire::DesktopToolMessage toolRequest;
         *toolRequest.mutable_action_request() = request;
-        auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest));
+        auto reply = co_await invokeDesktopTool(loop, desktopExecutable, std::move(toolRequest), token);
         if (reply.has_action_result()) {
             co_return std::move(*reply.mutable_action_result());
         }

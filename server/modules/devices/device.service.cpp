@@ -1,5 +1,6 @@
 #include "device.service.h"
 
+#include <algorithm>
 #include <limits>
 
 #include <ruvia/byte_view.h>
@@ -10,26 +11,51 @@
 #include "ultraterimal/protocol/platform.protocol.h"
 #include "ultraterimal/protocol/update.protocol.h"
 namespace ultraterimal::server {
-ruvia::task<std::expected<DeviceInfo, DeviceCreateError>> DeviceService::createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform) const {
+namespace {
+constexpr auto kVisibleDevices =
+    "SELECT d.id,d.name,DATE_FORMAT(d.last_seen_at,'%Y-%m-%dT%H:%i:%s.%fZ'),d.owner_id=u.id,d.enrolled,"
+    "COALESCE(g.desktop,false),COALESCE(g.write_control,false),COALESCE(g.verification_method,'direct'),"
+    "owner.username,d.agent_version,d.platform "
+    "FROM devices d JOIN users owner ON owner.id=d.owner_id JOIN users u ON u.id=? "
+    "LEFT JOIN device_grants g ON g.device_id=d.id AND g.user_id=u.id "
+    "WHERE ((? AND u.role='admin') OR (NOT ? AND g.user_id=u.id)) AND NOT u.disabled AND d.revoked_at IS NULL";
+
+DeviceInfo readDevice(const ruvia::db_row& row) {
+    const bool owner = dbField<bool>(row[3]);
+    return {dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbOptional<std::string>(row[2]),
+            owner, dbField<bool>(row[4]), dbField<bool>(row[5]), dbField<bool>(row[6]),
+            dbField<std::string>(row[7]), owner, dbField<std::string>(row[8]), dbOptional<std::string>(row[9]), dbField<std::string>(row[10])};
+}
+
+void appendDevices(IdPage<DeviceInfo>& page, const ruvia::db_rows& rows) {
+    if (page.items.empty()) {
+        page.items.reserve(std::min(rows.size(), kPageSize));
+    }
+    for (const auto& row : rows) {
+        if (page.items.size() == kPageSize) {
+            page.nextCursor = page.items.back().id;
+            return;
+        }
+        page.items.push_back(readDevice(row));
+    }
+}
+} // namespace
+
+ruvia::task<tl::expected<DeviceInfo, DeviceCreateError>> DeviceService::createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform) const {
     if (name.empty() || name.size() > 128 || name.find_first_not_of(" \t\r\n") == std::string_view::npos || name.find('\0') != std::string_view::npos) {
-        co_return std::unexpected(DeviceCreateError::kInvalidInput);
+        co_return tl::unexpected(DeviceCreateError::kInvalidInput);
     }
     if (platform.empty()) {
         platform = "windows-x64";
     }
     if (!protocol::validPlatform(platform)) {
-        co_return std::unexpected(DeviceCreateError::kInvalidInput);
+        co_return tl::unexpected(DeviceCreateError::kInvalidInput);
     }
-    co_return co_await db.in_transaction([&userId, &name, &platform](ruvia::db_transaction& tx) -> ruvia::task<std::expected<DeviceInfo, DeviceCreateError>> {
+    co_return co_await db.in_transaction([&userId, &name, &platform](ruvia::db_transaction& tx) -> ruvia::task<tl::expected<DeviceInfo, DeviceCreateError>> {
         const auto userRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", userId);
         if (userRows.empty()) {
             co_await tx.rollback();
-            co_return std::unexpected(DeviceCreateError::kUserUnavailable);
-        }
-        const auto countRows = co_await tx.query("SELECT count(*) FROM device_grants g JOIN devices d ON d.id=g.device_id WHERE g.user_id=? AND d.revoked_at IS NULL", userId);
-        if (dbField<int>(countRows[0][0]) >= 1000) {
-            co_await tx.rollback();
-            co_return std::unexpected(DeviceCreateError::kDeviceLimitReached);
+            co_return tl::unexpected(DeviceCreateError::kUserUnavailable);
         }
         DeviceInfo result{"d-" + randomToken(), name, std::nullopt, true, false, true, true, "direct", true, {}, {}, platform};
         (void)co_await tx.execute("INSERT INTO devices(id,name,credential_hash,enrolled,owner_id,platform) VALUES(?,?,?,false,?,?)", result.id, result.name, tokenHash(randomToken()), userId, platform);
@@ -39,24 +65,19 @@ ruvia::task<std::expected<DeviceInfo, DeviceCreateError>> DeviceService::createD
     },
                                          kReadCommitted);
 }
-ruvia::task<std::expected<std::string, EnrollmentCreateError>> DeviceService::createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const {
-    const auto code = randomToken();
-    co_return co_await db.in_transaction([&userId, &deviceId, &code](ruvia::db_transaction& tx) -> ruvia::task<std::expected<std::string, EnrollmentCreateError>> {
+ruvia::task<std::optional<std::string>> DeviceService::createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const {
+    co_return co_await db.in_transaction([&userId, &deviceId](ruvia::db_transaction& tx) -> ruvia::task<std::optional<std::string>> {
         const auto device = co_await tx.query("SELECT d.enrolled FROM devices d JOIN users u ON u.id=? WHERE d.id=? AND d.revoked_at IS NULL AND NOT u.disabled AND d.owner_id=u.id FOR UPDATE", userId, deviceId);
         if (device.empty()) {
             co_await tx.rollback();
-            co_return std::unexpected(EnrollmentCreateError::kForbidden);
+            co_return std::nullopt;
         }
         if (dbField<bool>(device[0][0])) {
             co_await tx.rollback();
             co_return std::string{};
         }
-        const auto activeCodes = co_await tx.query("SELECT count(*) FROM enrollment_codes WHERE user_id=? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)", userId);
-        if (dbField<int>(activeCodes[0][0]) >= 20) {
-            co_await tx.rollback();
-            co_return std::unexpected(EnrollmentCreateError::kLimitReached);
-        }
-        (void)co_await tx.execute("UPDATE enrollment_codes SET expires_at=UTC_TIMESTAMP(6) WHERE device_id=? AND consumed_at IS NULL", deviceId);
+        auto code = randomToken();
+        (void)co_await tx.execute("UPDATE enrollment_codes SET expires_at=UTC_TIMESTAMP(6) WHERE device_id=? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)", deviceId);
         (void)co_await tx.execute("INSERT INTO enrollment_codes(code_hash,user_id,device_id,expires_at) VALUES(?,?,?,UTC_TIMESTAMP(6)+INTERVAL 10 MINUTE)", tokenHash(code), userId, deviceId);
         co_return code;
     },
@@ -79,8 +100,12 @@ ruvia::task<std::optional<DeviceRegistration>> DeviceService::registerDevice(ruv
     const auto codeHash = tokenHash(code);
     co_return co_await db.in_transaction([&codeHash](ruvia::db_transaction& tx) -> ruvia::task<std::optional<DeviceRegistration>> {
         const auto rows = co_await tx.query("SELECT user_id,device_id FROM enrollment_codes WHERE code_hash=? AND device_id IS NOT NULL AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6) AND user_id IN (SELECT id FROM users WHERE NOT disabled) FOR UPDATE", codeHash);
-        (void)co_await tx.execute("UPDATE enrollment_codes SET consumed_at=UTC_TIMESTAMP(6) WHERE code_hash=? AND device_id IS NOT NULL AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6) AND user_id IN (SELECT id FROM users WHERE NOT disabled)", codeHash);
         if (rows.empty()) {
+            co_await tx.rollback();
+            co_return std::nullopt;
+        }
+        const auto consumed = co_await tx.execute("UPDATE enrollment_codes SET consumed_at=UTC_TIMESTAMP(6) WHERE code_hash=? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6) AND user_id IN (SELECT id FROM users WHERE NOT disabled)", codeHash);
+        if (consumed.affected_rows() != 1) {
             co_await tx.rollback();
             co_return std::nullopt;
         }
@@ -137,13 +162,38 @@ ruvia::task<bool> DeviceService::capabilities(ruvia::db_executor db, DeviceIdent
     },
                                          kReadCommitted);
 }
-ruvia::task<std::vector<DeviceInfo>> DeviceService::list(ruvia::db_executor db, std::string userId, bool administration) const {
-    const auto rows = co_await db.query("SELECT d.id,d.name,DATE_FORMAT(d.last_seen_at,'%Y-%m-%dT%H:%i:%s.%fZ'),d.owner_id=u.id,d.enrolled,COALESCE(g.desktop,false),COALESCE(g.write_control,false),COALESCE(g.verification_method,'direct'),d.owner_id=u.id,owner.username,d.agent_version,d.platform FROM devices d JOIN users owner ON owner.id=d.owner_id JOIN users u ON u.id=? LEFT JOIN device_grants g ON g.device_id=d.id AND g.user_id=u.id WHERE ((? AND u.role='admin') OR (NOT ? AND g.user_id=u.id)) AND NOT u.disabled AND d.revoked_at IS NULL ORDER BY d.created_at LIMIT 1000", userId, administration, administration);
-    std::vector<DeviceInfo> result;
-    for (const auto& row : rows) {
-        result.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbOptional<std::string>(row[2]), dbField<bool>(row[3]), dbField<bool>(row[4]), dbField<bool>(row[5]), dbField<bool>(row[6]), dbField<std::string>(row[7]), dbField<bool>(row[8]), dbField<std::string>(row[9]), dbOptional<std::string>(row[10]), dbField<std::string>(row[11])});
+ruvia::task<IdPage<DeviceInfo>> DeviceService::listPage(ruvia::db_executor db, std::string userId, bool administration, std::string afterId, std::span<const std::string> allowedIds) const {
+    IdPage<DeviceInfo> page;
+    if (allowedIds.empty()) {
+        static const auto sql = std::string(kVisibleDevices) + " AND d.id>? ORDER BY d.id LIMIT ?";
+        appendDevices(page, co_await db.query(sql, userId, administration, administration, afterId, kPageSize + 1));
+        co_return page;
     }
-    co_return result;
+
+    // Seek in the token's sorted IDs rather than scanning pages of unrelated
+    // devices. Only a further granted row, not another candidate, warrants a cursor.
+    const auto first = std::upper_bound(allowedIds.begin(), allowedIds.end(), afterId);
+    allowedIds = allowedIds.subspan(first - allowedIds.begin());
+    std::vector<ruvia::db_value> params;
+    std::string sql;
+    while (!allowedIds.empty() && !page.nextCursor) {
+        const auto batch = allowedIds.first(std::min(allowedIds.size(), kPageSize + 1));
+        params.clear();
+        params.reserve(batch.size() + 3);
+        params.emplace_back(std::string_view(userId));
+        params.emplace_back(administration);
+        params.emplace_back(administration);
+        sql.assign(kVisibleDevices).append(" AND d.id IN (");
+        for (const auto& id : batch) {
+            sql.append("?,");
+            params.emplace_back(std::string_view(id));
+        }
+        sql.back() = ')';
+        sql.append(" ORDER BY d.id");
+        appendDevices(page, co_await db.query(sql, std::span<const ruvia::db_value>(params)));
+        allowedIds = allowedIds.subspan(batch.size());
+    }
+    co_return page;
 }
 ruvia::task<bool> DeviceService::rename(ruvia::db_executor db, std::string userId, std::string deviceId, std::string name) const {
     if (name.empty() || name.size() > 128 || name.find_first_not_of(" \t\r\n") == std::string_view::npos || name.find('\0') != std::string_view::npos) {
@@ -326,17 +376,9 @@ ruvia::task<void> DeviceService::updateRestart(ruvia::db_executor db, std::strin
     },
                                kReadCommitted);
 }
-ruvia::task<void> DeviceService::recoverRestarts(ruvia::db_executor db) const {
-    co_await db.in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        const auto rows = co_await tx.query("SELECT user_id,device_id FROM restart_operations WHERE status='PENDING' FOR UPDATE");
-        if (!rows.empty()) {
-            (void)co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE status='PENDING'");
-            for (const auto& row : rows) {
-                (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.system_restart.result',false,'gateway_restarted')", dbField<std::string>(row[0]), dbField<std::string>(row[1]));
-            }
-        }
-    },
-                               kReadCommitted);
+ruvia::task<void> DeviceService::recoverRestarts(ruvia::db_transaction& tx) {
+    (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) SELECT user_id,device_id,'device.system_restart.result',false,'gateway_restarted' FROM restart_operations WHERE status='PENDING' FOR UPDATE");
+    (void)co_await tx.execute("UPDATE restart_operations SET status='UNKNOWN',result_status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE status='PENDING'");
 }
 ruvia::task<bool> DeviceService::canConfigureWindowsLogin(ruvia::db_executor db, std::string userId, std::string deviceId) const {
     const auto rows = co_await db.query("SELECT 1 FROM devices d JOIN device_grants g ON g.device_id=d.id JOIN users u ON u.id=g.user_id WHERE g.user_id=? AND d.id=? AND NOT u.disabled AND d.revoked_at IS NULL AND d.owner_id=u.id", userId, deviceId);
@@ -355,11 +397,12 @@ ruvia::task<void> DeviceService::auditWindowsLogin(ruvia::db_executor db, std::s
     (void)co_await db.repository<AuditEventEntity>().insert(event);
 }
 ruvia::task<std::optional<DeviceInfo>> DeviceService::find(ruvia::db_executor db, std::string userId, std::string deviceId, bool administration) const {
-    const auto rows = co_await db.query("SELECT d.id,d.name,DATE_FORMAT(d.last_seen_at,'%Y-%m-%dT%H:%i:%s.%fZ'),d.owner_id=u.id,d.enrolled,COALESCE(g.desktop,false),COALESCE(g.write_control,false),COALESCE(g.verification_method,'direct'),d.owner_id=u.id,owner.username,d.agent_version,d.platform FROM devices d JOIN users owner ON owner.id=d.owner_id JOIN users u ON u.id=? LEFT JOIN device_grants g ON g.device_id=d.id AND g.user_id=u.id WHERE ((? AND u.role='admin') OR (NOT ? AND g.user_id=u.id)) AND d.id=? AND NOT u.disabled AND d.revoked_at IS NULL", userId, administration, administration, deviceId);
+    static const auto sql = std::string(kVisibleDevices) + " AND d.id=?";
+    const auto rows = co_await db.query(sql, userId, administration, administration, deviceId);
     if (rows.empty()) {
         co_return std::nullopt;
     }
-    co_return DeviceInfo{dbField<std::string>(rows[0][0]), dbField<std::string>(rows[0][1]), dbOptional<std::string>(rows[0][2]), dbField<bool>(rows[0][3]), dbField<bool>(rows[0][4]), dbField<bool>(rows[0][5]), dbField<bool>(rows[0][6]), dbField<std::string>(rows[0][7]), dbField<bool>(rows[0][8]), dbField<std::string>(rows[0][9]), dbOptional<std::string>(rows[0][10]), dbField<std::string>(rows[0][11])};
+    co_return readDevice(rows.front());
 }
 ruvia::task<std::optional<std::vector<DeviceGrant>>> DeviceService::grants(ruvia::db_executor db, std::string actorId, std::string deviceId) const {
     co_return co_await db.in_transaction([&actorId, &deviceId](ruvia::db_transaction& tx) -> ruvia::task<std::optional<std::vector<DeviceGrant>>> {

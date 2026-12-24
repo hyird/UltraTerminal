@@ -1,10 +1,10 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 
 #include "ultraterimal/protocol/file.protocol.h"
 
@@ -17,7 +17,7 @@ wire::FileStatResult statWindowsFile(const wire::FileStatRequest& request);
 // immediately aborts the stream with an explicit FileErrorCode.
 class FileDownloadStream {
   public:
-    static std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> open(std::string_view utf8Path);
+    static tl::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> open(std::string_view utf8Path);
     ~FileDownloadStream();
     FileDownloadStream(const FileDownloadStream&) = delete;
     FileDownloadStream& operator=(const FileDownloadStream&) = delete;
@@ -28,7 +28,7 @@ class FileDownloadStream {
     std::uint64_t bytesProduced() const noexcept;
 
     // Returns an empty string on clean EOF.
-    std::expected<std::string, wire::FileErrorCode> readChunk(std::size_t maxBytes);
+    tl::expected<std::string, wire::FileErrorCode> readChunk(std::size_t maxBytes);
 
   private:
     struct State;
@@ -40,7 +40,7 @@ class FileDownloadStream {
 // into place on commit(). Uncommitted files are deleted automatically.
 class FileUploadSink {
   public:
-    static std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> open(std::string_view utf8Path, bool overwrite);
+    static tl::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> open(std::string_view utf8Path, bool overwrite);
     ~FileUploadSink();
     FileUploadSink(const FileUploadSink&) = delete;
     FileUploadSink& operator=(const FileUploadSink&) = delete;

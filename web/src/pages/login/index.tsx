@@ -3,7 +3,7 @@ import { Button, Card, toast } from "@heroui/react";
 import { useNavigate } from "react-router";
 import { Field, failureText } from "../../components/form";
 import { ApiError } from "../../lib/http";
-import { login } from "../identity/identity.service";
+import { login } from "../../modules/identity/identity.service";
 import { useAuth } from "../../store/auth";
 export function LoginPage() {
   const auth = useAuth();

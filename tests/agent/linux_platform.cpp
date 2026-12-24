@@ -16,7 +16,9 @@
 #include <unordered_set>
 
 #include <ruvia/asio_bridge.h>
+#include <ruvia/worker_pool.h>
 
+#include "platform/file_list.protocol.h"
 #include "platform/platform.transport.h"
 
 namespace {
@@ -24,6 +26,82 @@ void require(bool condition, const char* reason) {
     if (!condition) {
         throw std::runtime_error(reason);
     }
+}
+
+void checkLargeDirectoryPages() {
+    using namespace ultraterimal;
+    // Reverse enumeration places the first directory beyond the former 8000-entry scan limit.
+    constexpr std::size_t files = 8001;
+    constexpr auto numberedDirs = protocol::kMaximumFileListEntries - 1;
+    constexpr auto dirs = numberedDirs + 2;
+    wire::FileListRequest request;
+    request.set_request_id(1);
+    std::size_t seen = 0;
+    do {
+        agent::FileListPage page(request, "/test", "/");
+        for (std::size_t i = files; i > 0; --i) {
+            page.add(std::to_string(10000 + i), false, i, 0);
+        }
+        page.add("a:\\dir", true, 0, 0);
+        page.add("A:\\dir", true, 0, 0);
+        for (std::size_t i = numberedDirs; i > 0; --i) {
+            page.add(std::to_string(20000 + i), true, 0, 0);
+        }
+        const auto result = page.finish();
+        require(result.success() && result.entries_size() > 0 && result.ByteSizeLong() <= protocol::kMaximumFileListControlBytes, "Invalid directory page");
+        if (seen == 0) {
+            require(result.next_cursor() == "d:A:\\dir", "Page did not break at the case-sensitive tie");
+        }
+        for (const auto& entry : result.entries()) {
+            require(seen < dirs + files && entry.directory() == (seen < dirs), "Unexpected directory order or duplicate entry");
+            if (seen < numberedDirs) {
+                require(entry.name() == std::to_string(20001 + seen), "Directory skipped or repeated");
+            } else if (seen < dirs) {
+                require(entry.name() == (seen == numberedDirs ? "A:\\dir" : "a:\\dir"), "Case-distinct entry skipped or repeated");
+            } else {
+                const auto file = seen - dirs + 1;
+                require(entry.name() == std::to_string(10000 + file) && entry.size() == file, "File skipped, repeated or mismatched");
+            }
+            ++seen;
+        }
+        request.set_after(result.next_cursor());
+    } while (!request.after().empty());
+    require(seen == dirs + files, "Listing ended before the last file");
+}
+
+void checkDirectoryBytePages(const std::filesystem::path& root) {
+    using namespace ultraterimal;
+    std::filesystem::create_directory(root);
+    wire::FileListRequest request;
+    request.set_request_id(2);
+    request.set_path(root.string());
+    const auto empty = agent::listPlatformFiles(request);
+    require(empty.success() && !empty.entries_size() && empty.next_cursor().empty(), "Empty directory did not terminate");
+    request.set_after("f:../escape");
+    const auto invalid = agent::listPlatformFiles(request);
+    require(!invalid.success() && invalid.error() == wire::FILE_ERROR_INVALID_PATH && invalid.next_cursor().empty(), "Invalid file cursor accepted");
+    request.clear_after();
+    const auto name = [](int index) { return std::to_string(1000 + index) + ":\\\\" + std::string(220, 'x'); };
+    constexpr int count = 250;
+    for (int i = count - 1; i >= 0; --i) {
+        require(std::ofstream(root / name(i)).good(), "Could not create long listing entry");
+    }
+    const auto first = agent::listPlatformFiles(request);
+    require(first.success() && first.entries_size() > 0 && first.entries_size() < count &&
+                first.ByteSizeLong() <= protocol::kMaximumFileListControlBytes && first.next_cursor() == "f:" + name(first.entries_size() - 1),
+            "Long-name listing did not return a usable continuation");
+    for (int i = 0; i < first.entries_size(); ++i) {
+        require(first.entries(i).name() == name(i), "Unexpected name before page boundary");
+    }
+    // Removing the boundary item must not invalidate a stateless continuation.
+    std::filesystem::remove(root / name(first.entries_size() - 1));
+    request.set_after(first.next_cursor());
+    const auto last = agent::listPlatformFiles(request);
+    require(last.success() && last.next_cursor().empty() && first.entries_size() + last.entries_size() == count, "Incomplete directory continuation");
+    for (int i = 0; i < last.entries_size(); ++i) {
+        require(last.entries(i).name() == name(first.entries_size() + i), "Unexpected name after page boundary");
+    }
+    std::filesystem::remove_all(root);
 }
 
 std::uint16_t readLe16(const std::string& data, std::size_t offset) {
@@ -93,6 +171,8 @@ int main() {
         const auto listed = agent::listPlatformFiles(listReq);
         require(listed.success() && listed.normalized_path() == tempRoot.lexically_normal().string(), "Directory list failed");
         require(listed.entries_size() >= 2, "Missing expected directory entries");
+        checkLargeDirectoryPages();
+        checkDirectoryBytePages(tempRoot / "pages");
 
         wire::FileStatRequest statReq;
         statReq.set_request_id(2);
@@ -161,7 +241,7 @@ int main() {
 
         // 4. Interactive PTY terminal spawn/write/read/resize/exit.
         {
-            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
+            ruvia::worker_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
             auto loop = loopPool.next_loop();
             loopPool.start();
             auto term = agent::PlatformTerminal::spawn(loop);
@@ -202,7 +282,7 @@ int main() {
                 ~MaskGuard() { (void)::pthread_sigmask(SIG_SETMASK, &oldMask, nullptr); }
             } guard{previous};
 
-            ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
+            ruvia::worker_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
             auto loop = loopPool.next_loop();
             loopPool.start();
             auto term = agent::PlatformTerminal::spawn(loop);

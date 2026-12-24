@@ -14,7 +14,7 @@
 #include <vector>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "config/command_line.config.h"
 #include "platform/windows/capture.transport.h"
@@ -25,7 +25,7 @@
 
 namespace {
 using namespace ultraterimal::agent;
-asio::awaitable<void> child(ruvia::event_loop loop, const CommandLine& options) {
+asio::awaitable<void> child(ruvia::event_loop_ref loop, const CommandLine& options) {
     DesktopParent parent(options.windowsSession, options.parentProcess);
     auto pipe = NamedPipeTransport::connect(ruvia::asio_executor(loop), options.pipeName, options.parentProcess);
     std::string result;
@@ -51,7 +51,7 @@ asio::awaitable<void> child(ruvia::event_loop loop, const CommandLine& options) 
     co_await pipe->send(std::move(result));
     (void)co_await pipe->receive();
 }
-asio::awaitable<void> parent(ruvia::event_loop loop, std::filesystem::path executable) {
+asio::awaitable<void> parent(ruvia::event_loop_ref loop, std::filesystem::path executable) {
     DesktopIdentity identity(currentDesktopSession());
     NamedPipeTransport pipe(ruvia::asio_executor(loop), identity.pipeSid());
     DesktopProcess process(ruvia::asio_executor(loop), identity, executable, pipe.name());

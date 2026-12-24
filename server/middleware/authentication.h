@@ -2,7 +2,7 @@
 #include <chrono>
 
 #include <ruvia/context.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/middleware.h>
 #include <ruvia/task.h>
 
@@ -12,7 +12,7 @@ inline ruvia::task<void> discardRejectedBody(ruvia::context& context) {
     try {
         co_await context.discard_body({.timeout_ = std::chrono::milliseconds(500)});
     } catch (...) {
-        context.response_policy().header("Connection", "close");
+        context.response_overrides().header("Connection", "close");
     }
 }
 class BrowserOrigin final {
@@ -21,7 +21,7 @@ class BrowserOrigin final {
         const auto origin = context.request().unique_header("Origin");
         if (origin.status_ != ruvia::unique_lookup_status::found || origin.value_ != context.worker_state<ServerRuntime>().config.origin) {
             co_await discardRejectedBody(context);
-            context.respond(context.error({.status_ = ruvia::http_status::forbidden, .code_ = "origin_rejected", .message_ = "Origin rejected"}));
+            context.respond(context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "origin_rejected", .message_ = "Origin rejected"}));
             co_return;
         }
         co_await next();
@@ -37,7 +37,7 @@ class UserAuthentication final {
         }
         if (!user) {
             co_await discardRejectedBody(context);
-            context.respond(context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Authentication required"}));
+            context.respond(context.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Authentication required"}));
             co_return;
         }
         const auto binding = context.state().bind(*user);
@@ -55,7 +55,7 @@ class ApiTokenAuthentication final {
         }
         if (!auth) {
             co_await discardRejectedBody(context);
-            context.respond(context.error({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid API token required"}));
+            context.respond(context.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "unauthorized", .message_ = "Valid API token required"}));
             co_return;
         }
         const auto binding = context.state().bind(*auth);

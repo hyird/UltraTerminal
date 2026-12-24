@@ -13,7 +13,7 @@
 #include <openssl/evp.h>
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
@@ -21,7 +21,7 @@
 namespace ultraterimal::agent {
 namespace {
 // co_spawn starts this coroutine after the caller's temporary paths are destroyed.
-asio::awaitable<void> download(ruvia::event_loop loop, std::filesystem::path configPath, std::filesystem::path stagePath, wire::AgentUpdate update, std::string& stage) {
+asio::awaitable<void> download(ruvia::event_loop_ref loop, std::filesystem::path configPath, std::filesystem::path stagePath, wire::AgentUpdate update, std::string& stage) {
     stage = "load_config";
     auto config = loadConnectionConfig(configPath);
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes, wire::NativeConnect::AGENT_UPDATE);

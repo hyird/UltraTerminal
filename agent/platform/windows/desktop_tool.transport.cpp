@@ -385,7 +385,7 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
     }
 }
 
-asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop loop, NamedPipeTransport& pipe) {
+asio::awaitable<std::uint32_t> runDesktopToolWorker(ruvia::event_loop_ref loop, NamedPipeTransport& pipe) {
     ScopedDeadline deadline;
     deadline.arm(std::chrono::seconds(10), [&pipe] { pipe.cancel(); });
     try {

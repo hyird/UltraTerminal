@@ -5,7 +5,6 @@ const errorMessages: Record<string, string> = {
     "用户操作未完成，请检查用户名是否重复、身份验证以及管理员保护限制",
   telegram_rejected: "Telegram 操作未完成，请检查 Bot 配置、当前账号绑定状态",
   token_rejected: "令牌参数无效，请检查名称、权限范围或有效期",
-  token_limit: "有效 API 令牌数量已达上限（最多 50 个）",
   device_unavailable: "设备离线或暂不具备桌面采集能力，请检查 Agent 状态",
   agent_unavailable: "Agent 离线或不支持此操作",
   desktop_input_upgrade_required:
@@ -20,7 +19,8 @@ const errorMessages: Record<string, string> = {
   is_directory: "目标路径是目录，无法覆盖为文件",
   not_directory: "目标路径不是目录",
   limit_exceeded: "目录文件数或总大小超过打包上限",
-  too_many_transfers: "当前并发文件传输数已达上限，请稍后再试",
+  transfer_busy: "设备文件传输资源繁忙，请稍后再试",
+  file_busy: "设备文件服务繁忙，请稍后再试",
   transfer_timeout: "等待设备建立文件传输连接超时",
   transfer_aborted: "文件传输已中断",
   io_failed: "文件读写失败",

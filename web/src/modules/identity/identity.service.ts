@@ -7,13 +7,12 @@ import {
   text,
 } from "../../lib/http";
 import { identityApi } from "./identity.api";
+import { telegramInfo } from "./identity.schema";
 import type {
   User,
   Account,
   SecurityInfo,
   TelegramInfo,
-  Approval,
-  ApprovalState,
   SecurityProof,
   ApiToken,
   CreatedApiToken,
@@ -48,48 +47,6 @@ export async function logout(): Promise<void> {
   await identityApi.logout();
 }
 
-export function telegramInfo(value: unknown): TelegramInfo {
-  const item = record(value);
-  return {
-    botUsername: text(item.bot_username),
-    telegramId: text(item.telegram_id),
-  };
-}
-
-const APPROVAL_STATES: ReadonlySet<string> = new Set([
-  "pending",
-  "approved",
-  "denied",
-  "consumed",
-  "cancelled",
-  "failed",
-  "expired",
-]);
-
-function approvalState(value: unknown): ApprovalState {
-  const state = text(value);
-  if (!APPROVAL_STATES.has(state)) throw new Error("验证状态错误");
-  return state as ApprovalState;
-}
-
-export function approvalList(value: unknown): Approval[] {
-  if (!Array.isArray(value)) throw new Error("验证状态格式错误");
-
-  return value.map((entry: unknown) => {
-    const item = record(entry);
-    const writeControl = boolField(item.write_control);
-    const expiresAt = numberField(item.expires_at, true);
-
-    return {
-      id: text(item.id),
-      deviceId: text(item.device_id),
-      state: approvalState(item.state),
-      writeControl,
-      expiresAt,
-    };
-  });
-}
-
 export async function securityInfo(): Promise<SecurityInfo> {
   const item = record(await identityApi.security());
 
@@ -120,19 +77,54 @@ export async function changeSecurity(
   };
 }
 
-export async function listAccounts(): Promise<Account[]> {
-  const list = await identityApi.accounts();
+async function listByCreation<T extends { id: string; createdAt: string }>(
+  fetchPage: (after?: string) => Promise<unknown>,
+  parse: (value: unknown) => T,
+  order: "oldest" | "newest",
+): Promise<T[]> {
+  const items: T[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = record(await fetchPage(after));
+    if (!Array.isArray(page.items)) throw new Error("列表分页格式错误");
 
-  if (!Array.isArray(list)) throw new Error("账号列表格式错误");
+    let lastId: string = after ?? "";
+    for (const value of page.items) {
+      const item = parse(value);
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(item.id) || item.id <= lastId)
+        throw new Error("列表分页标识错误");
+      items.push(item);
+      lastId = item.id;
+    }
+    if (page.next_cursor === undefined) break;
+    if (!page.items.length || page.next_cursor !== lastId)
+      throw new Error("列表分页游标错误");
+    after = lastId;
+  }
 
-  return list.map((value: unknown) => {
-    const item = record(value);
+  // The server emits fixed-width UTC timestamps with microsecond precision.
+  const direction = order === "oldest" ? 1 : -1;
+  return items.sort((a, b) =>
+    a.createdAt === b.createdAt
+      ? 0
+      : a.createdAt < b.createdAt
+        ? -direction
+        : direction,
+  );
+}
 
-    if (typeof item.disabled !== "boolean" || typeof item.totp !== "boolean")
-      throw new Error("账号状态格式错误");
+function parseAccount(value: unknown): Account {
+  const item = record(value);
+  return {
+    ...user(item),
+    disabled: boolField(item.disabled),
+    totp: boolField(item.totp),
+    createdAt: text(item.created_at),
+  };
+}
 
-    return { ...user(item), disabled: item.disabled, totp: item.totp };
-  });
+export function listAccounts(): Promise<Account[]> {
+  return listByCreation(identityApi.accounts, parseAccount, "oldest");
 }
 
 export async function saveAccount(
@@ -239,13 +231,8 @@ function parseApiTokenItem(value: unknown): ApiToken {
   };
 }
 
-export function parseApiTokenList(value: unknown): ApiToken[] {
-  if (!Array.isArray(value)) throw new Error("令牌列表格式错误");
-  return value.map(parseApiTokenItem);
-}
-
-export async function listTokens(): Promise<ApiToken[]> {
-  return parseApiTokenList(await identityApi.tokens());
+export function listTokens(): Promise<ApiToken[]> {
+  return listByCreation(identityApi.tokens, parseApiTokenItem, "newest");
 }
 
 export async function createToken(input: {

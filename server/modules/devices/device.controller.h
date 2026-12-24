@@ -31,7 +31,7 @@ class DeviceController final {
     RUVIA_POST("/install/manifest", installManifest, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<InstallManifestRequest>);
     RUVIA_POST("/install/package", installPackage, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<InstallPackageRequest>);
     RUVIA_POST("/enrollments", enrollment, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceEnrollmentRequest>);
-    RUVIA_GET("/devices", devices, UserAuthentication);
+    RUVIA_GET("/devices", devices, UserAuthentication, ruvia::strict_query_model<IdPageQuery>);
     RUVIA_POST("/devices/create", create, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<20, 60000>, ruvia::strict_json_body<DeviceCreateRequest>);
     RUVIA_POST("/devices/rename", rename, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<DeviceRenameRequest>);
     RUVIA_POST("/devices/transfer-owner", transferOwner, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<DeviceTransferOwnerRequest>);
@@ -52,7 +52,7 @@ class DeviceController final {
     ruvia::task<ruvia::http_response> installManifest(ruvia::context& context, const InstallManifestRequest& body);
     ruvia::task<ruvia::http_response> installPackage(ruvia::context& context, const InstallPackageRequest& body);
     ruvia::task<ruvia::http_response> enrollment(ruvia::context& context, const DeviceEnrollmentRequest& body);
-    ruvia::task<ruvia::http_response> devices(ruvia::context& context);
+    ruvia::task<ruvia::http_response> devices(ruvia::context& context, const IdPageQuery& query);
     ruvia::task<ruvia::http_response> create(ruvia::context& context, const DeviceCreateRequest& body);
     ruvia::task<ruvia::http_response> rename(ruvia::context& context, const DeviceRenameRequest& body);
     ruvia::task<ruvia::http_response> transferOwner(ruvia::context& context, const DeviceTransferOwnerRequest& body);

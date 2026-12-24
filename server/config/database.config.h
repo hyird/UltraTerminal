@@ -13,5 +13,5 @@ struct DatabaseConfig {
     std::string username, password, database, tlsCa;
 };
 DatabaseConfig parseDatabaseConfig(std::string_view json);
-ruvia::db_config toRuviaDbConfig(const DatabaseConfig& config, std::size_t poolSizePerWorker = 4);
+ruvia::db_config toRuviaDbConfig(const DatabaseConfig& config, std::size_t poolSizePerWorker);
 } // namespace ultraterimal::server

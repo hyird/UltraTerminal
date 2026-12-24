@@ -6,7 +6,7 @@
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "continuity.protocol.h"
 #include "desktop.transport.h"
@@ -19,10 +19,10 @@ struct DesktopWorkerChannel::State {
     DesktopRelay::State& relay;
     DesktopSendQueue input;
     bool cancelled = false;
-    State(DesktopRelay::State& owner, ruvia::event_loop worker) : relay(owner), input(worker.worker(), 64, 2 * 1024 * 1024) {}
+    State(DesktopRelay::State& owner, ruvia::event_loop_ref worker) : relay(owner), input(worker.worker(), 64, 2 * 1024 * 1024) {}
 };
 struct DesktopRelay::State {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     DesktopTransport& transport;
     DesktopSendQueue control, video;
     DesktopContinuity continuity;
@@ -33,7 +33,7 @@ struct DesktopRelay::State {
     wire::Envelope terminal;
     bool stopped = false;
     bool audioEnabled = false;
-    State(ruvia::event_loop owner, DesktopTransport& remote)
+    State(ruvia::event_loop_ref owner, DesktopTransport& remote)
         : loop(owner), transport(remote), control(owner.worker(), 32, 2 * 1024 * 1024), video(owner.worker(), 2, 8 * 1024 * 1024) {}
     void detach() {
         if (worker) {
@@ -144,7 +144,7 @@ struct DesktopRelay::State {
         }
     }
 };
-DesktopRelay::DesktopRelay(ruvia::event_loop loop, DesktopTransport& transport) : state_(std::make_unique<State>(std::move(loop), transport)) {}
+DesktopRelay::DesktopRelay(ruvia::event_loop_ref loop, DesktopTransport& transport) : state_(std::make_unique<State>(std::move(loop), transport)) {}
 DesktopRelay::~DesktopRelay() { stop(); }
 asio::awaitable<void> DesktopRelay::run() {
     using namespace asio::experimental::awaitable_operators;

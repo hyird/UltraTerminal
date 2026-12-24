@@ -14,7 +14,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "bridge.runtime.h"
 #include "desktop.transport.h"
@@ -37,7 +37,7 @@ struct Resources {
 bool validSession(std::uint32_t session) { return session && session != 0xffffffff; }
 } // namespace
 struct DesktopSession::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     DesktopTransport remote;
     DesktopRelay relay;
     ScopedDeadline grace;
@@ -55,8 +55,8 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
     DesktopHandoffBudget handoffs;
     std::exception_ptr bridgeFailure;
 
-    State(ruvia::event_loop owner, ConnectionConfig config, wire::Envelope grant,
-          std::filesystem::path path, std::uint32_t selected, ConsoleSessionEvents* events, ruvia::event_loop_pool* loopPool)
+    State(ruvia::event_loop_ref owner, ConnectionConfig config, wire::Envelope grant,
+          std::filesystem::path path, std::uint32_t selected, ConsoleSessionEvents* events, ruvia::worker_pool* loopPool)
         : loop(owner),
           remote(owner, config, grant, loopPool ? loopPool->next_loop() : owner, loopPool ? loopPool->next_loop() : owner),
           relay(owner, remote), transition(ruvia::asio_executor(owner)),
@@ -353,9 +353,9 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
         co_return std::move(self->result);
     }
 };
-DesktopSession::DesktopSession(ruvia::event_loop loop, ConnectionConfig config, wire::Envelope grant,
+DesktopSession::DesktopSession(ruvia::event_loop_ref loop, ConnectionConfig config, wire::Envelope grant,
                                std::filesystem::path executable, std::uint32_t windowsSession, ConsoleSessionEvents* consoleEvents,
-                               ruvia::event_loop_pool* loopPool)
+                               ruvia::worker_pool* loopPool)
     : state_(std::make_shared<State>(std::move(loop), std::move(config), std::move(grant), std::move(executable), windowsSession, consoleEvents, loopPool)) {}
 DesktopSession::~DesktopSession() { stop(); }
 asio::awaitable<DesktopSessionResult> DesktopSession::run(std::string credential) { return State::runOwned(state_, std::move(credential)); }

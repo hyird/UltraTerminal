@@ -114,21 +114,21 @@ void MediaEvents::stop() noexcept {
     }
     SetEvent(state_->ready.get());
 }
-std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(std::chrono::milliseconds timeout) {
+tl::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(std::chrono::milliseconds timeout) {
     {
         const std::lock_guard lock(state_->mutex);
         if (state_->stopped) {
-            return std::unexpected(MF_E_SHUTDOWN);
+            return tl::unexpected(MF_E_SHUTDOWN);
         }
     }
     if (timeout.count() < 0 || timeout.count() >= std::numeric_limits<DWORD>::max()) {
-        return std::unexpected(E_INVALIDARG);
+        return tl::unexpected(E_INVALIDARG);
     }
     const auto wait = WaitForSingleObject(state_->ready.get(), static_cast<DWORD>(timeout.count()));
     if (wait != WAIT_OBJECT_0) {
         const auto error = wait == WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : HRESULT_FROM_WIN32(GetLastError());
         stop();
-        return std::unexpected(error);
+        return tl::unexpected(error);
     }
     Microsoft::WRL::ComPtr<IMFMediaEvent> event;
     Microsoft::WRL::ComPtr<IMFMediaEventGenerator> localSource;
@@ -136,7 +136,7 @@ std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(
     {
         const std::lock_guard lock(state_->mutex);
         if (state_->stopped) {
-            return std::unexpected(MF_E_SHUTDOWN);
+            return tl::unexpected(MF_E_SHUTDOWN);
         }
         result = state_->result;
         event = std::move(state_->event);
@@ -144,12 +144,12 @@ std::expected<Microsoft::WRL::ComPtr<IMFMediaEvent>, HRESULT> MediaEvents::next(
     }
     if (FAILED(result) || !event || !localSource) {
         stop();
-        return std::unexpected(FAILED(result) ? result : E_UNEXPECTED);
+        return tl::unexpected(FAILED(result) ? result : E_UNEXPECTED);
     }
     result = localSource->BeginGetEvent(state_, nullptr);
     if (FAILED(result)) {
         stop();
-        return std::unexpected(result);
+        return tl::unexpected(result);
     }
     return event;
 }

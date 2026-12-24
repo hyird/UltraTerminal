@@ -3,6 +3,7 @@
 #include <array>
 
 #include "common/database.h"
+#include "common/log.h"
 #include "modules/devices/device.entity.h"
 #include "modules/identity/identity.service.h"
 #include "modules/telegram/telegram.service.h"
@@ -100,45 +101,31 @@ std::string endReason(SessionEnd reason) {
     return "session_failed";
 }
 } // namespace
-ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create(ruvia::db_executor db, SessionRequest request) const {
+ruvia::task<tl::expected<IssuedSession, SessionFailure>> SessionService::create(ruvia::db_executor db, SessionRequest request) const {
     if (!validRequest(request)) {
-        co_return std::unexpected(SessionFailure::kInvalid);
+        co_return tl::unexpected(SessionFailure::kInvalid);
     }
-    co_return co_await db.in_transaction([this, &request](ruvia::db_transaction& tx) -> ruvia::task<std::expected<IssuedSession, SessionFailure>> {
+    co_return co_await db.in_transaction([this, &request](ruvia::db_transaction& tx) -> ruvia::task<tl::expected<IssuedSession, SessionFailure>> {
         if (!(co_await permission(tx, request))) {
             co_await auditDenied(tx, request, "permission_denied");
-            co_return std::unexpected(SessionFailure::kDenied);
+            co_return tl::unexpected(SessionFailure::kDenied);
         }
         if (!request.agentRequestedSupported) {
             co_await auditDenied(tx, request, "capability_unavailable");
-            co_return std::unexpected(SessionFailure::kUnavailable);
+            co_return tl::unexpected(SessionFailure::kUnavailable);
         }
         if (request.kind == wire::DESKTOP && request.writeControl && !request.agentInputContractSupported) {
             co_await auditDenied(tx, request, "desktop_input_upgrade_required");
-            co_return std::unexpected(SessionFailure::kIncompatible);
+            co_return tl::unexpected(SessionFailure::kIncompatible);
         }
         const auto grant = co_await tx.query("SELECT revision,verification_method FROM device_grants WHERE device_id=? AND user_id=?", request.deviceId, request.userId);
         const auto grantRevision = dbField<std::int64_t>(grant[0][0]);
         const auto method = dbField<std::string>(grant[0][1]);
         co_await expirePending(tx, request.deviceId);
-        const auto count = request.kind == wire::SSH
-                               ? co_await tx.query("SELECT count(*) FROM remote_sessions WHERE user_id=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.userId)
-                               : co_await tx.query("SELECT count(*) FROM remote_sessions WHERE user_id=? AND device_id<>? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.userId, request.deviceId);
-        if (dbField<int>(count[0][0]) >= 16) {
-            co_await auditDenied(tx, request, "session_limit");
-            co_return std::unexpected(SessionFailure::kLimit);
-        }
-        if (request.kind == wire::SSH) {
-            const auto deviceSshCount = co_await tx.query("SELECT count(*) FROM remote_sessions WHERE device_id=? AND kind=? AND (state='active' OR (state='pending' AND setup_expires_at>UTC_TIMESTAMP(6)))", request.deviceId, static_cast<int>(wire::SSH));
-            if (dbField<int>(deviceSshCount[0][0]) >= 8) {
-                co_await auditDenied(tx, request, "session_limit");
-                co_return std::unexpected(SessionFailure::kLimit);
-            }
-        }
         if (request.kind != wire::SSH && !request.preempt) {
             if (co_await tx.repository<RemoteSessionEntity>().exists({.where_ = RemoteSessionEntity::column<"device_id">() == request.deviceId && RemoteSessionEntity::column<"kind">() != static_cast<int>(wire::SSH) && RemoteSessionEntity::column<"state">() != "closed"})) {
                 co_await auditDenied(tx, request, "device_busy");
-                co_return std::unexpected(SessionFailure::kBusy);
+                co_return tl::unexpected(SessionFailure::kBusy);
             }
         }
         std::optional<std::string> reconnectUntil;
@@ -151,16 +138,16 @@ ruvia::task<std::expected<IssuedSession, SessionFailure>> SessionService::create
         const bool resumed = reconnectUntil.has_value();
         if (!resumed && method == "telegram" && !(co_await TelegramService::consumeApproval(tx, request, grantRevision))) {
             co_await auditDenied(tx, request, "approval_required");
-            co_return std::unexpected(SessionFailure::kApprovalRequired);
+            co_return tl::unexpected(SessionFailure::kApprovalRequired);
         }
         if (!resumed && method == "totp") {
             if (request.verificationCode.empty()) {
                 co_await tx.rollback();
-                co_return std::unexpected(SessionFailure::kVerificationRequired);
+                co_return tl::unexpected(SessionFailure::kVerificationRequired);
             }
             if (!(co_await IdentityService(key_).verifyConnectionFactor(tx, UserIdentity{request.userId, {}, "user", request.loginHash}, request.verificationCode))) {
                 co_await auditDenied(tx, request, "verification_failed");
-                co_return std::unexpected(SessionFailure::kVerificationFailed);
+                co_return tl::unexpected(SessionFailure::kVerificationFailed);
             }
         }
         IssuedSession result{"s-" + randomToken(), {}, {}};
@@ -296,20 +283,21 @@ ruvia::task<bool> SessionService::authorizeDesktopFileTransfer(ruvia::db_executo
 }
 ruvia::task<void> SessionService::auditFileTransfer(ruvia::db_executor db, std::string userId, std::string deviceId, std::string sessionId, std::string eventType, bool success, std::string reason) const {
     try {
-        if (reason.empty()) {
-            (void)co_await db.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success) VALUES(?,?,?,?,?)", userId, deviceId, sessionId, eventType, success);
-        } else {
-            (void)co_await db.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success,reason) VALUES(?,?,?,?,?,?)", userId, deviceId, sessionId, eventType, success, reason);
-        }
-    } catch (...) {
+        // A VALUES insert checks the user FK first. Lock the device in the
+        // same statement before that check, matching session admission.
+        (void)co_await db.execute(
+            "INSERT INTO audit_events(user_id,device_id,session_id,event_type,success,reason) "
+            "SELECT ?,d.id,?,?,?,NULLIF(?,'') FROM devices d WHERE d.id=? LOCK IN SHARE MODE",
+            userId, sessionId, eventType, success, reason, deviceId);
+    } catch (const std::exception&) {
+        log::warn("file_audit_failed session_id={}", sessionId);
     }
 }
-ruvia::task<void> SessionService::recoverAfterRestart(ruvia::db_executor db) const {
-    return db.in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        auto rows = co_await tx.query("SELECT id,user_id,device_id FROM remote_sessions WHERE state<>'closed' FOR UPDATE");
-        (void)co_await endSessions(tx, std::move(rows), "gateway_restarted");
-    },
-                             kReadCommitted);
+ruvia::task<void> SessionService::recoverAfterRestart(ruvia::db_transaction& tx) {
+    // Recovery holds the gateway row: avoid per-session round trips while a
+    // renewal cannot acquire it.
+    (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,session_id,event_type,success,reason) SELECT user_id,device_id,id,'session.end',false,'gateway_restarted' FROM remote_sessions WHERE state<>'closed' FOR UPDATE");
+    (void)co_await tx.execute("UPDATE remote_sessions SET state='closed',ended_at=UTC_TIMESTAMP(6),end_reason='gateway_restarted' WHERE state<>'closed'");
 }
 ruvia::task<std::optional<SessionInfo>> SessionService::get(ruvia::db_executor db, std::string userId, std::string sessionId) const {
     const auto found = co_await db.repository<RemoteSessionEntity>().find_first({.where_ = RemoteSessionEntity::column<"id">() == sessionId && RemoteSessionEntity::column<"user_id">() == userId});

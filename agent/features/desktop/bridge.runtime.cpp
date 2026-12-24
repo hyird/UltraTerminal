@@ -11,7 +11,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "features/connection/deadline.runtime.h"
 #include "optimization.runtime.h"
@@ -26,7 +26,7 @@ namespace ultraterimal::agent {
 namespace {
 class Bridge {
   public:
-    Bridge(ruvia::event_loop loop, DesktopWorkerChannel& remote, NamedPipeTransport& pipe,
+    Bridge(ruvia::event_loop_ref loop, DesktopWorkerChannel& remote, NamedPipeTransport& pipe,
            std::string session, std::uint32_t windowsSession, bool writeControl)
         : loop_(std::move(loop)), windowsSession_(windowsSession), remote_(remote), pipe_(pipe), session_(std::move(session)),
           incoming_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kDesktop}),
@@ -198,7 +198,7 @@ class Bridge {
     }
     bool stopped_ = false, startupTimedOut_ = false;
     std::optional<std::pair<wire::DesktopFault::Stage, wire::DesktopFault::Code>> failure_;
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     std::uint32_t windowsSession_;
     std::chrono::steady_clock::time_point nextSecureAttention_{};
     DesktopWorkerChannel& remote_;
@@ -211,7 +211,7 @@ class Bridge {
     std::optional<wire::Envelope> terminal_;
 };
 } // namespace
-asio::awaitable<wire::Envelope> bridgeDesktop(ruvia::event_loop loop, DesktopWorkerChannel& remote,
+asio::awaitable<wire::Envelope> bridgeDesktop(ruvia::event_loop_ref loop, DesktopWorkerChannel& remote,
                                               NamedPipeTransport& pipe, std::string sessionId, std::uint32_t windowsSession,
                                               std::uint32_t displayIndex, bool writeControl, std::uint32_t desktopInputContract) {
     Bridge bridge(std::move(loop), remote, pipe, std::move(sessionId), windowsSession, writeControl);

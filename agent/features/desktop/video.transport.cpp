@@ -30,31 +30,31 @@ class MediaVideoBackend final : public VideoEncoderBackend {
     bool setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) override {
         return encoder_.setRate(framesPerSecond, bitrate).has_value();
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
         auto encoded = encoder_.encodeTexture(bgra, timestampMicroseconds, forceKeyFrame);
         if (!encoded) {
-            return std::unexpected(VideoEncodeError::kGpuUnavailable);
+            return tl::unexpected(VideoEncodeError::kGpuUnavailable);
         }
         return VideoBackendFrame{std::move(encoded->bytes), {}, encoded->timestampMicroseconds, encoded->keyFrame};
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
         if (encoder_.gpu() || format != VideoPixelFormat::kNv12) {
-            return std::unexpected(VideoEncodeError::kInvalidPixels);
+            return tl::unexpected(VideoEncodeError::kInvalidPixels);
         }
         auto encoded = encoder_.encode(yuv, timestampMicroseconds, forceKeyFrame);
         if (!encoded) {
-            return std::unexpected(VideoEncodeError::kCodecFailure);
+            return tl::unexpected(VideoEncodeError::kCodecFailure);
         }
         return VideoBackendFrame{std::move(encoded->bytes), {}, encoded->timestampMicroseconds, encoded->keyFrame};
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
         if (encoder_.gpu()) {
-            return std::unexpected(VideoEncodeError::kGpuUnavailable);
+            return tl::unexpected(VideoEncodeError::kGpuUnavailable);
         }
         const auto yuvBytes = static_cast<std::size_t>(config_.width) * config_.height * 3 / 2;
         nv12_.resize(yuvBytes);
         if (!convertVideoPixels(bgra, stride, config_.width, config_.height, VideoPixelFormat::kNv12, nv12_)) {
-            return std::unexpected(VideoEncodeError::kInvalidPixels);
+            return tl::unexpected(VideoEncodeError::kInvalidPixels);
         }
         return encodeYuv(nv12_, VideoPixelFormat::kNv12, timestampMicroseconds, forceKeyFrame);
     }
@@ -78,18 +78,18 @@ class SoftwareVideoBackend final : public VideoEncoderBackend {
         encoder_.setRate(framesPerSecond, bitrate);
         return true;
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D*, std::uint64_t, bool) override {
-        return std::unexpected(VideoEncodeError::kGpuUnavailable);
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D*, std::uint64_t, bool) override {
+        return tl::unexpected(VideoEncodeError::kGpuUnavailable);
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
-        std::expected<EncodedVideoFrame, VideoEncodeError> encoded = std::unexpected(VideoEncodeError::kInvalidPixels);
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
+        tl::expected<EncodedVideoFrame, VideoEncodeError> encoded = tl::unexpected(VideoEncodeError::kInvalidPixels);
         if (format == VideoPixelFormat::kI420) {
             encoded = encoder_.encodeI420(yuv, timestampMicroseconds, forceKeyFrame);
         } else if (format == VideoPixelFormat::kNv12) {
             const auto pixels = static_cast<std::size_t>(config_.width) * config_.height;
             const auto yuvBytes = pixels * 3 / 2;
             if (yuv.size() < yuvBytes) {
-                return std::unexpected(VideoEncodeError::kInvalidPixels);
+                return tl::unexpected(VideoEncodeError::kInvalidPixels);
             }
             i420_.resize(yuvBytes);
             std::memcpy(i420_.data(), yuv.data(), pixels);
@@ -103,17 +103,17 @@ class SoftwareVideoBackend final : public VideoEncoderBackend {
             }
             encoded = encoder_.encodeI420(i420_, timestampMicroseconds, forceKeyFrame);
         } else {
-            return std::unexpected(VideoEncodeError::kInvalidPixels);
+            return tl::unexpected(VideoEncodeError::kInvalidPixels);
         }
         if (!encoded) {
-            return std::unexpected(encoded.error());
+            return tl::unexpected(encoded.error());
         }
         return VideoBackendFrame{std::move(encoded->annexB), std::move(encoded->codec), encoded->timestampMicroseconds, encoded->keyFrame};
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
+    tl::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) override {
         auto encoded = encoder_.encode(bgra, stride, timestampMicroseconds, forceKeyFrame);
         if (!encoded) {
-            return std::unexpected(encoded.error());
+            return tl::unexpected(encoded.error());
         }
         return VideoBackendFrame{std::move(encoded->annexB), std::move(encoded->codec), encoded->timestampMicroseconds, encoded->keyFrame};
     }
@@ -211,7 +211,7 @@ struct VideoEncoder::State {
         baselinePending = !codec.empty();
     }
 
-    std::optional<EncodedVideoFrame> acceptHardware(std::expected<VideoBackendFrame, VideoEncodeError> result, std::uint64_t timestamp, bool keyRequired) {
+    std::optional<EncodedVideoFrame> acceptHardware(tl::expected<VideoBackendFrame, VideoEncodeError> result, std::uint64_t timestamp, bool keyRequired) {
         if (result && result->timestampMicroseconds == timestamp) {
             auto description = describeAvcFrame(result->bytes, codec);
             const bool needsValidation = !hardwareValidated || keyRequired || (description && codec != description->codec);
@@ -258,13 +258,13 @@ bool VideoEncoder::gpu() const { return state_->gpu(); }
 std::optional<VideoPixelFormat> VideoEncoder::preferredPixelFormat() const {
     return state_->active ? state_->active->preferredPixelFormat() : std::nullopt;
 }
-std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestamp, bool forceKeyFrame) {
+tl::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestamp, bool forceKeyFrame) {
     auto& state = *state_;
     if (!state.gpu()) {
-        return std::unexpected(VideoEncodeError::kGpuUnavailable);
+        return tl::unexpected(VideoEncodeError::kGpuUnavailable);
     }
     if (timestamp > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 || (state.lastTimestamp && timestamp <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
+        return tl::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     const bool keyRequired = forceKeyFrame || state.codec.empty() || state.baselinePending;
     auto encoded = state.active->encodeTexture(bgra, timestamp, keyRequired);
@@ -283,7 +283,7 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodeTexture(I
         }
     }
     state.fallbackToSoftware();
-    return std::unexpected(VideoEncodeError::kGpuUnavailable); // Caller reads back and re-encodes this same snapshot.
+    return tl::unexpected(VideoEncodeError::kGpuUnavailable); // Caller reads back and re-encodes this same snapshot.
 }
 void VideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
     if (!framesPerSecond || framesPerSecond > 120 || bitrate < 64000 || bitrate > 100000000) {
@@ -302,7 +302,7 @@ void VideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate)
         (void)state_->active->setRate(framesPerSecond, bitrate);
     }
 }
-std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconverted(std::span<const std::uint8_t> bgra, std::size_t stride, std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
+tl::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconverted(std::span<const std::uint8_t> bgra, std::size_t stride, std::span<const std::uint8_t> yuv, VideoPixelFormat format, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
     auto& state = *state_;
     const auto pixels = static_cast<std::size_t>(state.config.width) * state.config.height;
     const auto yuvBytes = pixels * 3 / 2;
@@ -310,11 +310,11 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
                                                                  : (format == VideoPixelFormat::kI420 || format == VideoPixelFormat::kNv12));
     if (yuv.size() < yuvBytes ||
         (!directYuvOnly && (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height))) {
-        return std::unexpected(VideoEncodeError::kInvalidPixels);
+        return tl::unexpected(VideoEncodeError::kInvalidPixels);
     }
     if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 ||
         (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
+        return tl::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     if (state.hardware()) {
         const auto targetFormat = state.active->preferredPixelFormat().value_or(VideoPixelFormat::kNv12);
@@ -322,7 +322,7 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
         if (format != targetFormat) {
             state.scratch.resize(yuvBytes);
             if (!convertVideoPixels(bgra, stride, state.config.width, state.config.height, targetFormat, state.scratch)) {
-                return std::unexpected(VideoEncodeError::kInvalidPixels);
+                return tl::unexpected(VideoEncodeError::kInvalidPixels);
             }
             hardwareYuv = state.scratch;
         }
@@ -334,7 +334,7 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
         state.fallbackToSoftware();
         forceKeyFrame = true;
     }
-    std::expected<VideoBackendFrame, VideoEncodeError> backendResult = std::unexpected(VideoEncodeError::kInvalidPixels);
+    tl::expected<VideoBackendFrame, VideoEncodeError> backendResult = tl::unexpected(VideoEncodeError::kInvalidPixels);
     const bool key = forceKeyFrame || state.baselinePending;
     if (format == VideoPixelFormat::kI420 || (bgra.empty() && format == VideoPixelFormat::kNv12)) {
         backendResult = state.active->encodeYuv(yuv, format, timestampMicroseconds, key);
@@ -342,7 +342,7 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
         backendResult = state.active->encodeBgra(bgra, stride, timestampMicroseconds, key);
     }
     if (!backendResult) {
-        return std::unexpected(backendResult.error());
+        return tl::unexpected(backendResult.error());
     }
     const bool reset = state.baselinePending;
     state.baselinePending = false;
@@ -350,26 +350,26 @@ std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encodePreconver
     state.lastTimestamp = backendResult->timestampMicroseconds;
     return EncodedVideoFrame{std::move(backendResult->bytes), std::move(backendResult->codec), backendResult->timestampMicroseconds, backendResult->keyFrame, reset};
 }
-std::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encode(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
+tl::expected<EncodedVideoFrame, VideoEncodeError> VideoEncoder::encode(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
     auto& state = *state_;
     if (stride < static_cast<std::size_t>(state.config.width) * 4 || stride > 64 * 1024 * 1024 / state.config.height || bgra.size() < stride * state.config.height) {
-        return std::unexpected(VideoEncodeError::kInvalidPixels);
+        return tl::unexpected(VideoEncodeError::kInvalidPixels);
     }
     if (state.hardware()) {
         const auto targetFormat = state.active->preferredPixelFormat().value_or(VideoPixelFormat::kNv12);
         state.scratch.resize(static_cast<std::size_t>(state.config.width) * state.config.height * 3 / 2);
         if (!convertVideoPixels(bgra, stride, state.config.width, state.config.height, targetFormat, state.scratch)) {
-            return std::unexpected(VideoEncodeError::kInvalidPixels);
+            return tl::unexpected(VideoEncodeError::kInvalidPixels);
         }
         return encodePreconverted(bgra, stride, state.scratch, targetFormat, timestampMicroseconds, forceKeyFrame);
     }
     if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) / 10 ||
         (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
+        return tl::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     auto backendResult = state.active->encodeBgra(bgra, stride, timestampMicroseconds, forceKeyFrame || state.baselinePending);
     if (!backendResult) {
-        return std::unexpected(backendResult.error());
+        return tl::unexpected(backendResult.error());
     }
     const bool reset = state.baselinePending;
     state.baselinePending = false;

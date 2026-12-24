@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <optional>
 
 #include "ultraterimal/protocol/update.protocol.h"
 
@@ -23,5 +22,4 @@ class WindowsAgentUpdate {
     struct State;
     std::unique_ptr<State> state_;
 };
-std::optional<std::uint32_t> takeAgentUpdateResult(const std::filesystem::path& root);
 } // namespace ultraterimal::agent

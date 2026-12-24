@@ -14,26 +14,19 @@ TerminalDelivery::~TerminalDelivery() {
 }
 
 TerminalEndpoint::TerminalEndpoint(ruvia::worker_ref ioWorker, protocol::ChannelSource source)
-    : source_(source), queue_(ruvia::make_channel<std::unique_ptr<TerminalDelivery>>(std::move(ioWorker), {.capacity_ = 64})) {}
+    : source_(source), queue_(std::move(ioWorker), 64) {}
 
 ruvia::task<std::unique_ptr<TerminalDelivery>> TerminalEndpoint::receive(ruvia::stop_token stop) {
-    auto result = co_await queue_.second.receive({.stop_token_ = std::move(stop)});
-    if (!result.has_value()) {
+    auto result = co_await queue_.receive({.stop_token_ = std::move(stop)});
+    if (!result.has_value() || closed_.load(std::memory_order_acquire)) {
         co_return nullptr;
     }
-    auto delivery = std::move(result).take_value();
-    if (closed_.load(std::memory_order_acquire)) {
-        delivery.reset();
-        while ((co_await queue_.second.receive()).has_value()) {
-        }
-        co_return nullptr;
-    }
-    co_return delivery;
+    co_return std::move(result).take_value();
 }
 
 void TerminalEndpoint::close() {
     closed_.store(true, std::memory_order_release);
-    queue_.first.close();
+    queue_.discard();
 }
 
 TerminalSession::TerminalSession(ruvia::worker_ref worker) : worker_(std::move(worker)) {}
@@ -66,7 +59,7 @@ std::shared_ptr<TerminalEndpoint> TerminalSession::attach(const ChannelAuthoriza
     endpoints_[slot] = endpoint;
     if (endpoints_[0] && endpoints_[1]) {
         for (auto& item : endpoints_) {
-            if (!item->queue_.first.send(std::unique_ptr<TerminalDelivery>(new TerminalDelivery())).accepted()) {
+            if (!item->queue_.push(std::unique_ptr<TerminalDelivery>(new TerminalDelivery()))) {
                 close(TerminalCloseReason::kReadyQueueClosed);
                 return {};
             }
@@ -130,8 +123,8 @@ ruvia::task<bool> TerminalSession::forward(std::shared_ptr<TerminalEndpoint> sen
         co_return false;
     }
 
-    const auto sent = co_await endpoints_[targetSlot]->queue_.first.send_wait(std::move(delivery), {.timeout_ = std::chrono::seconds(10), .stop_token_ = std::move(stop)});
-    if (!sent.accepted()) {
+    const auto sent = co_await endpoints_[targetSlot]->queue_.send(std::move(delivery), {.timeout_ = std::chrono::seconds(10), .stop_token_ = std::move(stop)});
+    if (!sent) {
         close(TerminalCloseReason::kQueueClosed);
         co_return false;
     }

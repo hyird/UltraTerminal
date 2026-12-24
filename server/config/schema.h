@@ -230,5 +230,26 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     created_at DATETIME(6) NOT NULL DEFAULT UTC_TIMESTAMP(6),
     INDEX api_tokens_user(user_id, created_at DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin)SQL"}),
+    ruvia::db_migration({.id_ = "004_agent_update_operations", .sql_ = R"SQL(
+CREATE TABLE IF NOT EXISTS agent_update_operations (
+    operation_id CHAR(64) PRIMARY KEY CHECK(operation_id REGEXP '^[0-9a-f]{64}$'),
+    user_id VARCHAR(128) NOT NULL REFERENCES users(id),
+    device_id VARCHAR(128) NOT NULL REFERENCES devices(id),
+    version VARCHAR(17) NOT NULL,
+    sha256 CHAR(64) NOT NULL,
+    package_size BIGINT UNSIGNED NOT NULL,
+    status VARCHAR(16) NOT NULL CHECK(status IN ('PENDING','STARTED','COMPLETED','FAILED','BUSY','UNKNOWN','REJECTED')),
+    exit_code INT UNSIGNED,
+    created_at DATETIME(6) NOT NULL DEFAULT UTC_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT UTC_TIMESTAMP(6),
+    expires_at DATETIME(6) NOT NULL,
+    active_device VARCHAR(128) GENERATED ALWAYS AS (CASE WHEN status IN ('PENDING','STARTED') THEN device_id ELSE NULL END) PERSISTENT,
+    UNIQUE KEY agent_updates_active(active_device),
+    INDEX agent_updates_expiry(status,expires_at),
+    INDEX agent_updates_history(updated_at),
+    CHECK ((status IN ('COMPLETED','FAILED','BUSY'))=(exit_code IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin)SQL"}),
+    ruvia::db_migration({.id_ = "005_api_token_pages", .sql_ = "CREATE INDEX IF NOT EXISTS api_tokens_user_page ON api_tokens(user_id,revoked_at,id)"}),
+    ruvia::db_migration({.id_ = "006_approval_pages", .sql_ = "CREATE INDEX IF NOT EXISTS connection_verifications_page ON connection_verifications(user_id,login_token_hash,id)"}),
 };
 } // namespace ultraterimal::server

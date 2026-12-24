@@ -7,13 +7,14 @@ import {
   SessionFilesButton,
   SessionRestartControl,
 } from "../../components/session_actions";
-import { closeDesktop, restartPermission } from "../devices/device.service";
-import { DesktopFilesPanel } from "../desktop/files.panel";
+import { restartPermission } from "../../modules/devices/device.service";
+import { closeSession } from "../../modules/sessions/session.service";
+import { SessionFilesPanel } from "../desktop/files.panel";
 import { TerminalSession } from "../../sessions/terminal/terminal.session";
 import { copyText, readClipboardText } from "../../lib/clipboard";
 import { resolveTerminalKeyAction } from "../../sessions/terminal/terminal_input.protocol";
 import type { TerminalStatus } from "../../sessions/terminal/terminal.types";
-import { useDesktops, type SessionEntry } from "../../store/desktops";
+import { useSessions, type SessionEntry } from "../../store/sessions";
 
 type TerminalEntry = Extract<SessionEntry, { kind: "terminal" }>;
 
@@ -36,7 +37,7 @@ export function TerminalPanel({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionRef = useRef<TerminalSession | null>(null);
-  const { markTerminalEnded } = useDesktops();
+  const { markTerminalEnded } = useSessions();
 
   const [statusKind, setStatusKind] = useState<TerminalStatus>("connecting");
   const [statusText, setStatusText] = useState("正在建立加密终端…");
@@ -222,7 +223,7 @@ export function TerminalPanel({
       fitRef.current = null;
       terminalRef.current = null;
       terminal.dispose();
-      void closeDesktop(entry.ticket.id).catch(() => {});
+      void closeSession(entry.ticket.id).catch(() => {});
     };
   }, [entry.ticket, entry.device.id]);
 
@@ -303,7 +304,7 @@ export function TerminalPanel({
           清屏
         </Button>
         <SessionFilesButton disabled={ended} resetKey={entry.ticket.id}>
-          <DesktopFilesPanel
+          <SessionFilesPanel
             deviceId={entry.device.id}
             sessionId={entry.ticket.id}
             writeControl={entry.device.writeControl}

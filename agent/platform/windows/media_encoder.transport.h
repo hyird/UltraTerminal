@@ -1,9 +1,9 @@
 #pragma once
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <span>
 #include <string>
+#include <tl/expected.hpp>
 
 #include <windows.h>
 
@@ -41,14 +41,14 @@ class MediaEncoder {
     ~MediaEncoder();
     MediaEncoder(const MediaEncoder&) = delete;
     MediaEncoder& operator=(const MediaEncoder&) = delete;
-    std::expected<MediaEncodedFrame, HRESULT> encode(std::span<const std::uint8_t> nv12, std::uint64_t timestampMicroseconds, bool forceKeyFrame);
-    std::expected<MediaEncodedFrame, HRESULT> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame);
+    tl::expected<MediaEncodedFrame, HRESULT> encode(std::span<const std::uint8_t> nv12, std::uint64_t timestampMicroseconds, bool forceKeyFrame);
+    tl::expected<MediaEncodedFrame, HRESULT> encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame);
     bool gpu() const;
-    std::expected<void, HRESULT> setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
+    tl::expected<void, HRESULT> setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
 
   private:
     struct State;
     std::unique_ptr<State> state_;
-    std::expected<MediaEncodedFrame, HRESULT> encodeBuffer(IMFMediaBuffer* buffer, std::uint64_t timestampMicroseconds, bool forceKeyFrame, IMFAsyncCallback* released = nullptr);
+    tl::expected<MediaEncodedFrame, HRESULT> encodeBuffer(IMFMediaBuffer* buffer, std::uint64_t timestampMicroseconds, bool forceKeyFrame, IMFAsyncCallback* released = nullptr);
 };
 } // namespace ultraterimal::agent

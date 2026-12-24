@@ -21,9 +21,8 @@ constexpr std::size_t kTerminalChunkBytes = 32 * 1024;
 } // namespace
 
 struct TerminalSession::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     ConnectionConfig config;
-    wire::Envelope sessionOpen;
     std::string sessionId;
     std::string channelId;
     std::string ticket;
@@ -36,13 +35,13 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     bool stopped = false;
     bool eofSent = false;
 
-    State(ruvia::event_loop owner, ConnectionConfig settings, wire::Envelope grant)
-        : loop(std::move(owner)), config(std::move(settings)), sessionOpen(std::move(grant)), sessionId(sessionOpen.session_id()) {
-        if (sessionOpen.session_open().kind() != wire::SSH || sessionOpen.session_open().channels_size() != 1 ||
-            !sessionOpen.session_open().write_control()) {
+    State(ruvia::event_loop_ref owner, ConnectionConfig settings, const wire::Envelope& grant)
+        : loop(std::move(owner)), config(std::move(settings)), sessionId(grant.session_id()) {
+        const auto& open = grant.session_open();
+        if (open.kind() != wire::SSH || open.channels_size() != 1 || !open.write_control()) {
             throw std::invalid_argument("Invalid terminal session grant");
         }
-        const auto& channel = sessionOpen.session_open().channels(0);
+        const auto& channel = open.channels(0);
         if (channel.purpose() != wire::SSH_STREAM || channel.channel_id().empty() || channel.ticket().empty()) {
             throw std::invalid_argument("Invalid terminal channel grant");
         }
@@ -181,19 +180,20 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
             ScopedDeadline connectDeadline;
             connectDeadline.arm(std::chrono::seconds(15), [self] { self->stop(); });
             co_await self->transport->connect(std::move(credential));
-            wire::Envelope open;
-            open.set_protocol_version(protocol::kVersion);
-            open.set_sequence(1);
-            open.set_session_id(self->sessionId);
-            open.set_channel_id(self->channelId);
-            open.mutable_channel_open()->set_purpose(wire::SSH_STREAM);
-            open.mutable_channel_open()->set_ticket(self->ticket);
-            auto openBytes = protocol::encodeFramedMessageValidated(open, protocol::kMaximumControlBytes);
-            self->ticket.clear();
-            if (!openBytes) {
-                throw std::runtime_error("Cannot encode terminal channel open");
+            {
+                wire::Envelope open;
+                open.set_protocol_version(protocol::kVersion);
+                open.set_sequence(1);
+                open.set_session_id(self->sessionId);
+                open.set_channel_id(self->channelId);
+                open.mutable_channel_open()->set_purpose(wire::SSH_STREAM);
+                open.mutable_channel_open()->set_ticket(std::move(self->ticket));
+                auto openBytes = protocol::encodeFramedMessageValidated(open, protocol::kMaximumControlBytes);
+                if (!openBytes) {
+                    throw std::runtime_error("Cannot encode terminal channel open");
+                }
+                co_await self->transport->sendFramed(std::move(*openBytes));
             }
-            co_await self->transport->sendFramed(std::move(*openBytes));
             const auto readyRaw = co_await self->transport->receive();
             const auto ready = protocol::decodeMessage(readyRaw);
             if (!ready || !ready->has_channel_ready() || ready->session_id() != self->sessionId ||
@@ -239,8 +239,8 @@ struct TerminalSession::State : std::enable_shared_from_this<State> {
     }
 };
 
-TerminalSession::TerminalSession(ruvia::event_loop loop, ConnectionConfig config, wire::Envelope sessionOpen)
-    : state_(std::make_shared<State>(std::move(loop), std::move(config), std::move(sessionOpen))) {}
+TerminalSession::TerminalSession(ruvia::event_loop_ref loop, ConnectionConfig config, const wire::Envelope& grant)
+    : state_(std::make_shared<State>(std::move(loop), std::move(config), grant)) {}
 
 TerminalSession::~TerminalSession() { stop(); }
 

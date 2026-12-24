@@ -1,5 +1,10 @@
 import { ultraterimal } from "../../generated/session";
-import type { DesktopTicket, DesktopPerformance } from "./desktop.types";
+import {
+  sessionProtocolVersion,
+  type DesktopGrant,
+  type DesktopTicket,
+} from "../../modules/sessions/session.types";
+import type { DesktopPerformance } from "./desktop.types";
 import { DesktopCursorController } from "./desktop_cursor.session";
 import {
   DesktopMetricsTracker,
@@ -39,7 +44,7 @@ type Outbound = ultraterimal.wire.IEnvelope;
 interface Channel {
   socket: WebSocket;
   id: string;
-  purpose: 2 | 3;
+  purpose: DesktopGrant["purpose"];
   ready: boolean;
   received: number;
   sent: number;
@@ -54,7 +59,7 @@ export class DesktopSession {
   private readonly videoDecoder = new DesktopVideoDecoder();
   private generation = 0;
   private displayedContentFrame = 0;
-  private readonly continuousReadiness = new Set<number>();
+  private readonly continuousReadiness = new Set<DesktopGrant["purpose"]>();
   private videoChannel: DesktopVideoReceiveChannel | null = null;
   private deadline: ReturnType<typeof setTimeout> | undefined;
   private livenessDeadline: ReturnType<typeof setTimeout> | undefined;
@@ -149,7 +154,9 @@ export class DesktopSession {
       );
       for (const grant of ticket.channels) {
         const url = new URL(
-          grant.purpose === 2 ? "/api/desktop/control" : "/api/desktop/video",
+          grant.purpose === wire.ChannelPurpose.DESKTOP_INPUT
+            ? "/api/desktop/control"
+            : "/api/desktop/video",
           location.href,
         );
         url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
@@ -161,9 +168,12 @@ export class DesktopSession {
           ready: false,
           received: 0,
           sent: 0,
-          receive: new DesktopVideoReceiveChannel(grant.purpose === 3),
+          receive: new DesktopVideoReceiveChannel(
+            grant.purpose === wire.ChannelPurpose.DESKTOP_VIDEO,
+          ),
         };
-        if (grant.purpose === 3) this.videoChannel = channel.receive;
+        if (grant.purpose === wire.ChannelPurpose.DESKTOP_VIDEO)
+          this.videoChannel = channel.receive;
         this.channels.push(channel);
         socket.binaryType = "arraybuffer";
         socket.onopen = () =>
@@ -202,7 +212,7 @@ export class DesktopSession {
                 ),
               () => {
                 if (
-                  channel.purpose !== 3 ||
+                  channel.purpose !== wire.ChannelPurpose.DESKTOP_VIDEO ||
                   (channel.receive.decodeWaiterCount === 0 &&
                     !this.videoDecoder.isProbing)
                 )
@@ -252,7 +262,7 @@ export class DesktopSession {
           new Uint8Array(
             wire.Envelope.encode({
               ...message,
-              protocolVersion: 1,
+              protocolVersion: sessionProtocolVersion,
               sessionId: this.ticket.id,
               channelId: channel.id,
               sequence: wireInteger(++channel.sent, 1),
@@ -273,7 +283,10 @@ export class DesktopSession {
     );
   }
   private readyControlChannel(): Channel | undefined {
-    return this.channels.find((entry) => entry.purpose === 2 && entry.ready);
+    return this.channels.find(
+      (entry) =>
+        entry.purpose === wire.ChannelPurpose.DESKTOP_INPUT && entry.ready,
+    );
   }
   private canSendResize(): boolean {
     return (
@@ -370,9 +383,7 @@ export class DesktopSession {
     renderReport?: ultraterimal.wire.IVisibleFrameTiming,
   ): void {
     if (this.stopped || !this.displayedFrame) return;
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
+    const channel = this.readyControlChannel();
     if (channel)
       this.send(channel, {
         qualityFeedback: {
@@ -392,9 +403,7 @@ export class DesktopSession {
       });
   }
   private reportCapabilities(): void {
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
+    const channel = this.readyControlChannel();
     if (this.stopped || !channel || !this.capabilitiesAccepted) return;
     const contract = this.optimization.request();
     this.send(channel, {
@@ -436,7 +445,7 @@ export class DesktopSession {
     const frameId = wireInteger(message.frameId);
     const baseFrameId = wireInteger(message.baseFrameId);
     if (
-      message.protocolVersion !== 1 ||
+      message.protocolVersion !== sessionProtocolVersion ||
       message.sessionId !== this.ticket.id ||
       message.channelId !== channel.id ||
       wireInteger(sequence, 1) <= channel.received
@@ -454,7 +463,7 @@ export class DesktopSession {
       );
       return;
     }
-    if (channel.purpose === 2) {
+    if (channel.purpose === wire.ChannelPurpose.DESKTOP_INPUT) {
       this.handleControlMessage(
         channel,
         message,
@@ -512,7 +521,7 @@ export class DesktopSession {
     this.reportCapabilities();
     if (this.channels.every((entry) => entry.ready) && !this.generation)
       this.status("通道已配对，等待远端采集与视频首帧…");
-    if (channel.purpose === 2) {
+    if (channel.purpose === wire.ChannelPurpose.DESKTOP_INPUT) {
       this.serverDesktopAudio = !!message.channelReady.desktopAudio;
       this.syncAudioControl();
       // The video socket may display a frame before this input socket pairs.
@@ -949,7 +958,7 @@ export class DesktopSession {
       this.stopped ||
       this.deadline === undefined ||
       !this.displayedFrame ||
-      !this.channels.some((entry) => entry.purpose === 2 && entry.ready)
+      !this.readyControlChannel()
     )
       return;
     clearTimeout(this.deadline);
@@ -966,9 +975,7 @@ export class DesktopSession {
       this.input
     )
       return;
-    const channel = this.channels.find(
-      (entry) => entry.purpose === 2 && entry.ready,
-    );
+    const channel = this.readyControlChannel();
     if (!channel) return;
     // Capture this binding, not the later generation when a congested writer flushes.
     const generation = this.generation;

@@ -1,6 +1,6 @@
 #pragma once
 #include <ruvia/controller.h>
-#include <ruvia/security_middleware.h>
+#include <ruvia/rate_limiting.h>
 #include <ruvia/task.h>
 
 #include "middleware/authentication.h"

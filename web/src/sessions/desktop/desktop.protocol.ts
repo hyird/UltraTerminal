@@ -1,4 +1,5 @@
-import type { ultraterimal } from "../../generated/session";
+import { ultraterimal } from "../../generated/session";
+import type { DesktopGrant } from "../../modules/sessions/session.types";
 import type { DesktopAudioConfiguration } from "./audio.session";
 
 export const maximumAudioFrameBytes = 65536;
@@ -164,8 +165,9 @@ export class DesktopVideoContract {
   private agent = 0;
   private requested = false;
 
-  ready(purpose: 2 | 3, contract: number): void {
-    if (purpose === 2) this.control = contract;
+  ready(purpose: DesktopGrant["purpose"], contract: number): void {
+    if (purpose === ultraterimal.wire.ChannelPurpose.DESKTOP_INPUT)
+      this.control = contract;
     else this.video = contract;
   }
 

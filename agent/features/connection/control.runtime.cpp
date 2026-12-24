@@ -1,40 +1,35 @@
 #include "control.runtime.h"
 
-#include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
+#include <algorithm>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <chrono>
-#include <deque>
 #include <exception>
-#include <limits>
-#include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
-#include <ruvia/worker_signal.h>
+#include <ruvia/worker_pool.h>
 #include <ruvia/worker_timer.h>
 
 #include "config/version.config.h"
 #include "connection.transport.h"
+#include "control_actions.runtime.h"
+#include "control_queue.runtime.h"
+#include "control_sessions.runtime.h"
+#include "control_tasks.runtime.h"
 #include "deadline.runtime.h"
-#include "features/file/file.runtime.h"
 #include "features/logging/log.runtime.h"
-#include "features/terminal/terminal.runtime.h"
+#include "features/update/delivery.runtime.h"
 #include "platform/platform.transport.h"
 #ifdef _WIN32
-#include "features/desktop/session.runtime.h"
-#include "features/desktop/tool.runtime.h"
 #include "platform/windows/desktop_launch.transport.h"
-#include "platform/windows/windows_login.transport.h"
 #endif
-#include "ultraterimal/protocol/automation.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::agent {
@@ -49,8 +44,9 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     reported->set_platform(std::string(platformName()));
     reported->set_file_transfer(true);
     reported->set_exec_command(true);
-    reported->set_agent_update(canManageSystemPower());
-    reported->set_system_restart(canManageSystemPower());
+    const bool systemPower = canManageSystemPower();
+    reported->set_agent_update(desktop && systemPower);
+    reported->set_system_restart(systemPower);
     reported->set_boot_time_unix_seconds(systemBootTimeUnixSeconds());
 #ifdef _WIN32
     reported->set_terminal(capabilities.conpty || capabilities.winpty);
@@ -64,7 +60,6 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     reported->set_desktop_input_contract(2);
 #else
     (void)capabilities;
-    (void)desktop;
     reported->set_terminal(true);
     reported->set_windows_login_settings(false);
     reported->set_capture_available(false);
@@ -72,76 +67,9 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
 #endif
     return hello;
 }
-std::string encodeControl(const wire::Envelope& message) {
-    auto bytes = protocol::encodeMessage(message);
-    if (!bytes || bytes->size() > protocol::kMaximumControlBytes) {
-        throw std::runtime_error("Cannot encode control message");
-    }
-    return std::move(*bytes);
-}
-
-template <typename Fn>
-void runOnOwnerLoop(ruvia::event_loop ownerLoop, Fn&& fn) {
-    if (ownerLoop.worker().is_current()) {
-        fn();
-    } else {
-        (void)ownerLoop.defer_cleanup(std::forward<Fn>(fn));
-    }
-}
-
-class ControlSendQueue {
-  public:
-    explicit ControlSendQueue(const ruvia::worker_ref& worker) : writeReady_(worker) {}
-
-    void resetConnection() noexcept { outgoingSequence_ = 1; }
-    void clear() noexcept {
-        outbound_.clear();
-        queuedBytes_ = 0;
-    }
-    void cancel() noexcept { writeReady_.notify(); }
-    bool empty() const noexcept { return outbound_.empty(); }
-
-    void enqueue(wire::Envelope message) {
-        if (outgoingSequence_ == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::runtime_error("Control sequence exhausted");
-        }
-        message.set_protocol_version(protocol::kVersion);
-        message.set_sequence(++outgoingSequence_);
-        auto bytes = encodeControl(message);
-        // Bound queued control traffic while allowing concurrent RPC responses.
-        if (outbound_.size() >= 64 || queuedBytes_ + bytes.size() > 1024 * 1024) {
-            throw std::runtime_error("Control send queue exhausted");
-        }
-        outbound_.push_back(std::move(bytes));
-        queuedBytes_ += outbound_.back().size();
-        if (outbound_.size() == 1) {
-            writeReady_.notify();
-        }
-    }
-
-    ruvia::task<std::optional<std::string>> next(const bool& ended) {
-        while (!ended) {
-            if (outbound_.empty()) {
-                co_await writeReady_.wait();
-                continue;
-            }
-            auto bytes = std::move(outbound_.front());
-            outbound_.pop_front();
-            queuedBytes_ -= bytes.size();
-            co_return bytes;
-        }
-        co_return std::nullopt;
-    }
-
-  private:
-    ruvia::worker_signal writeReady_;
-    std::deque<std::string> outbound_;
-    std::size_t queuedBytes_ = 0;
-    std::uint64_t outgoingSequence_ = 1;
-};
 } // namespace
 
-asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, ConnectionConfig config) {
+asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop_ref loop, ConnectionConfig config) {
     auto transport = std::make_shared<DeviceTransport>(loop, config, protocol::kMaximumControlBytes);
     ScopedDeadline deadline;
     deadline.arm(config.connectTimeout * 2, [transport] { transport->cancel(); });
@@ -189,76 +117,70 @@ asio::awaitable<ControlCheck> checkControlConnection(ruvia::event_loop loop, Con
     }
 }
 struct ControlRuntime::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
-    ruvia::event_loop_pool* loopPool = nullptr;
+    ruvia::event_loop_ref loop;
+    ruvia::worker_pool* loopPool = nullptr;
     ruvia::stop_source stopSource;
     ConnectionConfig config;
-    ControlSendQueue sendQueue;
     ScopedDeadline deadline;
-    ruvia::worker_signal sessionsDone{loop.worker()};
-    std::optional<ruvia::stop_source> connectionStop;
     asio::steady_timer backoff{ruvia::asio_executor(loop)};
-    std::filesystem::path desktopExecutable;
+    std::filesystem::path executable;
     ConsoleSessionEvents* consoleEvents;
-    struct SessionEntry {
-#ifdef _WIN32
-        std::shared_ptr<DesktopSession> runtime;
-#endif
-        bool writable = false;
-    };
-#ifdef _WIN32
-    std::map<std::string, SessionEntry> sessions;
-#endif
-    std::map<std::string, std::shared_ptr<TerminalSession>> terminalSessions;
     std::string credential;
     std::unique_ptr<DeviceTransport> transport;
-    std::uint64_t incomingSequence = 0, connectionGeneration = 0;
-    unsigned activeExecCommands = 0, activeDesktopTools = 0, activeDesktopToolRejections = 0, activeFileOps = 0, activeFileTransfers = 0, activeSystemOps = 0, activeSessionTasks = 0;
+    std::uint64_t incomingSequence = 0;
     ControlStatistics statistics;
     std::mt19937 random{std::random_device{}()};
     AgentLogBuffer logs{std::to_string(random()) + "-" + std::to_string(random())};
     bool logsSupported = false, logPending = false, connectionFailureLogged = false;
-    bool updating = false, startupUpdateChecked = false;
-    std::chrono::steady_clock::time_point updatingSince{};
     bool started = false, stopping = false, ended = false, heartbeatPending = false;
     unsigned heartbeatSeconds = 0;
 
-    State(ruvia::event_loop owner, ConnectionConfig settings, std::filesystem::path executable, ConsoleSessionEvents* events, ruvia::event_loop_pool* pool)
-        : loop(owner), loopPool(pool), config(std::move(settings)), sendQueue(loop.worker()), desktopExecutable(std::move(executable)), consoleEvents(events) {
-        if (!desktopExecutable.empty() && !desktopExecutable.is_absolute()) {
-            throw std::invalid_argument("Desktop executable must be absolute");
+    struct Connection {
+        ControlSendQueue replies;
+        ControlTasks tasks;
+        ControlActions actions;
+        ControlSessions sessions;
+        UpdateDelivery updates;
+
+        explicit Connection(State& state)
+            : replies(state.loop.worker()), tasks(state.loop, state.loopPool, [&state] { state.disconnect(); }),
+              actions{tasks, replies, state.config, state.executable}, sessions(tasks, replies, state.statistics, state.logs),
+              updates(state.loop.worker(), state.executable, replies, state.logs) {}
+        void cancel() {
+            replies.close();
+            tasks.cancel();
+            sessions.cancel();
+            updates.cancel();
+        }
+    };
+    std::optional<Connection> connection;
+
+    State(ruvia::event_loop_ref owner, ConnectionConfig settings, std::filesystem::path path, ConsoleSessionEvents* events, ruvia::worker_pool* pool)
+        : loop(owner), loopPool(pool), config(std::move(settings)), executable(std::move(path)), consoleEvents(events) {
+        if (!executable.empty() && !executable.is_absolute()) {
+            throw std::invalid_argument("Agent executable must be absolute");
         }
     }
 
-    void log(wire::AgentLog::Event event, std::string sessionId = {}, std::uint32_t exitCode = 0, bool forcedExit = false, const wire::DesktopFault* fault = nullptr) {
-        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        logs.append(event, static_cast<std::uint64_t>(std::max<std::int64_t>(1, now)), std::move(sessionId), exitCode, forcedExit, fault);
-    }
     void connectionFailure(wire::AgentLog::Event event) {
         if (!stopping && !connectionFailureLogged) {
-            log(event);
+            logs.record(event);
             connectionFailureLogged = true;
         }
     }
 
     void disconnect() {
+        if (ended) {
+            return;
+        }
         ended = true;
         statistics.connected = false;
         deadline.disarm();
-        sendQueue.cancel();
-        if (connectionStop) {
-            connectionStop->request_stop();
+        if (connection) {
+            connection->cancel();
         }
         if (transport) {
             transport->cancel();
-        }
-#ifdef _WIN32
-        for (auto& [id, session] : sessions) {
-            session.runtime->stop();
-        }
-#endif
-        for (auto& [id, session] : terminalSessions) {
-            session->stop();
         }
     }
     void stop() {
@@ -267,77 +189,6 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         disconnect();
         backoff.cancel();
     }
-    template <typename TaskFactory>
-    void spawnTrackedTask(unsigned State::* activeCounter, ruvia::event_loop targetLoop, TaskFactory&& factory) {
-        ++(this->*activeCounter);
-        auto self = shared_from_this();
-        try {
-            asio::co_spawn(
-                ruvia::asio_executor(targetLoop),
-                std::forward<TaskFactory>(factory),
-                [self, ownerLoop = loop, activeCounter](std::exception_ptr) mutable {
-                    runOnOwnerLoop(ownerLoop, [self = std::move(self), activeCounter] {
-                        if (self.get()->*activeCounter > 0) {
-                            --(self.get()->*activeCounter);
-                        }
-                        self->sessionsDone.notify();
-                    });
-                });
-        } catch (...) {
-            if (this->*activeCounter > 0) {
-                --(this->*activeCounter);
-            }
-            throw;
-        }
-    }
-    template <typename Work, typename BuildResponse, typename BuildError>
-    void dispatchBlockingRpc(unsigned State::* activeCounter, unsigned limit, Work&& work, BuildResponse&& buildResponse, BuildError&& buildError) {
-        if (this->*activeCounter >= limit) {
-            enqueue(buildError(true));
-            return;
-        }
-        ++(this->*activeCounter);
-        const auto generation = connectionGeneration;
-        auto self = shared_from_this();
-        try {
-            asio::co_spawn(
-                ruvia::asio_executor(loop),
-                [self, activeCounter, generation, work = std::forward<Work>(work), buildResponse = std::forward<BuildResponse>(buildResponse), buildError = std::forward<BuildError>(buildError)]() mutable -> asio::awaitable<void> {
-                    struct OpGuard {
-                        std::shared_ptr<State> state;
-                        unsigned State::* counter;
-                        ~OpGuard() {
-                            if (state.get()->*counter > 0) {
-                                --(state.get()->*counter);
-                            }
-                            state->sessionsDone.notify();
-                        }
-                    } guard{self, activeCounter};
-                    wire::Envelope response;
-                    try {
-                        auto result = ((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), std::move(work)))).take_value());
-                        response = buildResponse(std::move(result));
-                    } catch (...) {
-                        response = buildError(false);
-                    }
-                    if (!self->ended && self->connectionGeneration == generation) {
-                        try {
-                            self->enqueue(std::move(response));
-                        } catch (...) {
-                            self->disconnect();
-                        }
-                    }
-                },
-                asio::detached);
-        } catch (...) {
-            if (this->*activeCounter > 0) {
-                --(this->*activeCounter);
-            }
-            sessionsDone.notify();
-            throw;
-        }
-    }
-
     void armDeadline(std::chrono::seconds duration) {
         deadline.arm(duration, [weak = weak_from_this()] {
             if (const auto self = weak.lock()) {
@@ -346,10 +197,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             }
         });
     }
-    void enqueue(wire::Envelope message) { sendQueue.enqueue(std::move(message)); }
     asio::awaitable<void> writeLoop() {
         try {
-            while (auto bytes = co_await ruvia::as_awaitable(sendQueue.next(ended))) {
+            while (auto bytes = co_await ruvia::as_awaitable(connection->replies.next())) {
                 co_await transport->send(std::move(*bytes));
             }
         } catch (...) {
@@ -358,37 +208,27 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
+    ruvia::task<void> updateLoop() {
+        try {
+            co_await connection->updates.run();
+        } catch (...) {
+            disconnect();
+            throw;
+        }
+    }
     ruvia::task<void> logLoop() {
         try {
-            while (!ended) {
-                // The durable update result is a recovery record, not a local log.
-                if (!startupUpdateChecked || updating) {
-                    try {
-                        const auto result = (co_await ruvia::run_blocking(loop.worker(), [root = desktopExecutable.parent_path()] { return takeAgentUpdateResult(root); })).take_value();
-                        if (ended) {
-                            co_return;
-                        }
-                        startupUpdateChecked = true;
-                        if (result) {
-                            updating = false;
-                            log(*result == 0 || *result == 3010 ? wire::AgentLog::UPDATE_COMPLETED : wire::AgentLog::UPDATE_FAILED, {}, *result);
-                        } else if (updating && std::chrono::steady_clock::now() - updatingSince >= std::chrono::minutes(20)) {
-                            updating = false;
-                            log(wire::AgentLog::UPDATE_FAILED);
-                        }
-                    } catch (const std::exception&) { /* Retry if the bounded settings pool is busy. */
-                    }
-                }
+            while (!ended && logsSupported) {
                 // Never fill the control queue with diagnostics. One acknowledged batch at a time.
-                if (logsSupported && !logPending && sendQueue.empty()) {
+                if (!logPending && connection->replies.empty()) {
                     if (const auto* batch = logs.next()) {
                         wire::Envelope message;
                         *message.mutable_agent_logs() = *batch;
-                        enqueue(std::move(message));
+                        connection->replies.enqueue(std::move(message));
                         logPending = true;
                     }
                 }
-                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(1), connectionStop->token()) != ruvia::sleep_status::elapsed) {
+                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(1), connection->tasks.token()) != ruvia::sleep_status::elapsed) {
                     co_return;
                 }
             }
@@ -404,11 +244,11 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                     wire::Envelope message;
                     message.mutable_heartbeat()->set_monotonic_milliseconds(static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
-                    enqueue(std::move(message));
+                    connection->replies.enqueue(std::move(message));
                     heartbeatPending = true;
                     armDeadline(std::chrono::seconds(heartbeatSeconds * 2));
                 }
-                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(heartbeatSeconds), connectionStop->token()) != ruvia::sleep_status::elapsed) {
+                if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(heartbeatSeconds), connection->tasks.token()) != ruvia::sleep_status::elapsed) {
                     co_return;
                 }
             }
@@ -417,443 +257,56 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
-    bool handleUpdateAndLogs(wire::Envelope& message) {
-        if (message.has_agent_update()) {
-            if (!updating && !desktopExecutable.empty()) {
-                updating = true;
-                updatingSince = std::chrono::steady_clock::now();
-                auto self = shared_from_this();
-                auto update = std::move(*message.mutable_agent_update());
-                spawnTrackedTask(&State::activeSystemOps, loop, [self, update = std::move(update)]() mutable -> asio::awaitable<void> {
-                    bool launched = false;
-                    try {
-                        launched = ((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), [path = self->desktopExecutable, update = std::move(update)] {
-                                        return launchAgentUpdate(path, update);
-                                    }))).take_value());
-                    } catch (const std::exception&) {
-                    }
-                    if (!launched) {
-                        self->updating = false;
-                    }
-                    self->log(launched ? wire::AgentLog::UPDATE_STARTED : wire::AgentLog::UPDATE_FAILED);
-                });
-            }
-            return true;
-        }
-        if (message.has_agent_log_ack()) {
-            if (!logsSupported || !logPending || !logs.acknowledge(message.agent_log_ack().sequence())) {
-                throw std::runtime_error("Unexpected log acknowledgment");
-            }
-            logPending = false;
-            return true;
-        }
-        return false;
-    }
-    bool handleSystemRpc(wire::Envelope& message) {
-        if (message.has_windows_login_request()) {
-#ifdef _WIN32
-            auto req = std::move(*message.mutable_windows_login_request());
-            const auto requestId = req.request_id();
-            dispatchBlockingRpc(
-                &State::activeSystemOps, 4,
-                [path = config.credentialFile.parent_path() / "windows_login.credential", req = std::move(req)]() mutable {
-                    return windowsLoginSettings(path, std::move(req));
-                },
-                [](wire::WindowsLoginResult result) {
-                    wire::Envelope response;
-                    *response.mutable_windows_login_result() = std::move(result);
-                    return response;
-                },
-                [requestId](bool) {
-                    wire::Envelope response;
-                    response.mutable_windows_login_result()->set_request_id(requestId);
-                    response.mutable_windows_login_result()->set_success(false);
-                    return response;
-                });
-#else
-            wire::Envelope response;
-            response.mutable_windows_login_result()->set_request_id(message.windows_login_request().request_id());
-            response.mutable_windows_login_result()->set_success(false);
-            enqueue(std::move(response));
-#endif
-            return true;
-        }
-        if (message.has_windows_restart_request()) {
-            if (!message.session_id().empty() || !message.channel_id().empty()) {
-                throw std::runtime_error("Restart request is not permitted on a session channel");
-            }
-            auto req = std::move(*message.mutable_windows_restart_request());
-            const auto opId = req.operation_id();
-            dispatchBlockingRpc(
-                &State::activeSystemOps, 4,
-                [deviceId = config.deviceId, req = std::move(req)]() mutable {
-                    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                                                                    std::chrono::system_clock::now().time_since_epoch())
-                                                                    .count());
-                    return handleSystemRestart(deviceId, req, nativeSystemRestartPlatform(), now);
-                },
-                [](wire::WindowsRestartResult result) {
-                    wire::Envelope response;
-                    *response.mutable_windows_restart_result() = std::move(result);
-                    return response;
-                },
-                [opId](bool) {
-                    wire::Envelope response;
-                    response.mutable_windows_restart_result()->set_operation_id(opId);
-                    response.mutable_windows_restart_result()->set_status(wire::WindowsRestartResult::FAILED);
-                    return response;
-                });
-            return true;
-        }
-        return false;
-    }
-    bool handleFileMessage(wire::Envelope& message) {
-        if (message.has_file_list_request()) {
-            auto req = std::move(*message.mutable_file_list_request());
-            const auto requestId = req.request_id();
-            dispatchBlockingRpc(
-                &State::activeFileOps, 8,
-                [req = std::move(req)]() mutable { return listPlatformFiles(req); },
-                [](wire::FileListResult result) {
-                    wire::Envelope response;
-                    *response.mutable_file_list_result() = std::move(result);
-                    return response;
-                },
-                [requestId](bool limited) {
-                    wire::Envelope response;
-                    response.mutable_file_list_result()->set_request_id(requestId);
-                    response.mutable_file_list_result()->set_success(false);
-                    response.mutable_file_list_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
-                    return response;
-                });
-            return true;
-        }
-        if (message.has_file_stat_request()) {
-            auto req = std::move(*message.mutable_file_stat_request());
-            const auto requestId = req.request_id();
-            dispatchBlockingRpc(
-                &State::activeFileOps, 8,
-                [req = std::move(req)]() mutable { return statPlatformFile(req); },
-                [](wire::FileStatResult result) {
-                    wire::Envelope response;
-                    *response.mutable_file_stat_result() = std::move(result);
-                    return response;
-                },
-                [requestId](bool limited) {
-                    wire::Envelope response;
-                    response.mutable_file_stat_result()->set_request_id(requestId);
-                    response.mutable_file_stat_result()->set_success(false);
-                    response.mutable_file_stat_result()->set_error(limited ? wire::FILE_ERROR_LIMIT_EXCEEDED : wire::FILE_ERROR_IO_FAILED);
-                    return response;
-                });
-            return true;
-        }
-        if (message.has_file_transfer_start()) {
-            if (activeFileTransfers < 8) {
-                auto transferLoop = loopPool ? loopPool->next_loop() : loop;
-                spawnTrackedTask(&State::activeFileTransfers, transferLoop, [transferLoop, cfg = config, req = std::move(*message.mutable_file_transfer_start()), token = stopSource.token()]() mutable {
-                    return runFileTransfer(transferLoop, cfg, std::move(req), std::move(token));
-                });
-            }
-            return true;
-        }
-        return false;
-    }
-    bool handleExecAndDesktopTool(wire::Envelope& message) {
-        if (message.has_exec_command_request()) {
-            auto req = std::move(*message.mutable_exec_command_request());
-            const auto requestId = req.request_id();
-            dispatchBlockingRpc(
-                &State::activeExecCommands, 3,
-                [req = std::move(req), cancelToken = stopSource.token()]() mutable { return runPlatformExec(req, std::move(cancelToken)); },
-                [](wire::ExecCommandResult result) {
-                    wire::Envelope response;
-                    *response.mutable_exec_command_result() = std::move(result);
-                    return response;
-                },
-                [requestId](bool limited) {
-                    wire::Envelope response;
-                    response.mutable_exec_command_result()->set_request_id(requestId);
-                    response.mutable_exec_command_result()->set_success(false);
-                    response.mutable_exec_command_result()->set_error(limited ? wire::EXEC_ERROR_CANCELLED : wire::EXEC_ERROR_SPAWN_FAILED);
-                    response.mutable_exec_command_result()->set_exit_code(-1);
-                    return response;
-                });
-            return true;
-        }
-        if (message.has_desktop_snapshot_start()) {
-#ifdef _WIN32
-            auto req = std::move(*message.mutable_desktop_snapshot_start());
-            if (!desktopExecutable.empty() && activeDesktopTools < 2) {
-                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                spawnTrackedTask(&State::activeDesktopTools, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req)]() mutable {
-                    return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req));
-                });
-            } else if (activeDesktopToolRejections < 4) {
-                const auto error = desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY;
-                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                spawnTrackedTask(&State::activeDesktopToolRejections, toolLoop, [toolLoop, cfg = config, exe = desktopExecutable, req = std::move(req), error]() mutable {
-                    return runDesktopSnapshot(toolLoop, cfg, exe, std::move(req), error);
-                });
-            }
-#endif
-            return true;
-        }
-        if (message.has_desktop_action_request()) {
-            auto req = std::move(*message.mutable_desktop_action_request());
-#ifdef _WIN32
-            if (desktopExecutable.empty() || activeDesktopTools >= 2) {
-                wire::Envelope response;
-                response.mutable_desktop_action_result()->set_request_id(req.request_id());
-                response.mutable_desktop_action_result()->set_success(false);
-                response.mutable_desktop_action_result()->set_error(desktopExecutable.empty() ? wire::DESKTOP_TOOL_ERROR_UNAVAILABLE : wire::DESKTOP_TOOL_ERROR_BUSY);
-                enqueue(std::move(response));
-            } else {
-                ++activeDesktopTools;
-                const auto generation = connectionGeneration;
-                const auto requestId = req.request_id();
-                auto toolLoop = loopPool ? loopPool->next_loop() : loop;
-                try {
-                    asio::co_spawn(
-                        ruvia::asio_executor(toolLoop),
-                        runDesktopAction(toolLoop, desktopExecutable, std::move(req)),
-                        [self = shared_from_this(), ownerLoop = loop, generation, requestId](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
-                            runOnOwnerLoop(ownerLoop, [self = std::move(self), generation, requestId, failure = std::move(failure), result = std::move(result)]() mutable {
-                                if (self->activeDesktopTools > 0) {
-                                    --self->activeDesktopTools;
-                                }
-                                self->sessionsDone.notify();
-                                if (!self->ended && self->connectionGeneration == generation) {
-                                    try {
-                                        if (failure) {
-                                            result.Clear();
-                                            result.set_request_id(requestId ? requestId : 1);
-                                            result.set_success(false);
-                                            result.set_error(wire::DESKTOP_TOOL_ERROR_UNAVAILABLE);
-                                        }
-                                        wire::Envelope response;
-                                        *response.mutable_desktop_action_result() = std::move(result);
-                                        self->enqueue(std::move(response));
-                                    } catch (...) {
-                                        self->disconnect();
-                                    }
-                                }
-                            });
-                        });
-                } catch (...) {
-                    if (activeDesktopTools > 0) {
-                        --activeDesktopTools;
-                    }
-                    throw;
-                }
-            }
-#else
-            wire::Envelope response;
-            response.mutable_desktop_action_result()->set_request_id(req.request_id());
-            response.mutable_desktop_action_result()->set_success(false);
-            response.mutable_desktop_action_result()->set_error(wire::DESKTOP_TOOL_ERROR_UNSUPPORTED);
-            enqueue(std::move(response));
-#endif
-            return true;
-        }
-        return false;
-    }
-    bool handleSessionControl(const wire::Envelope& message) {
-        if (message.has_heartbeat()) {
+    void route(wire::Envelope& message) {
+        switch (message.body_case()) {
+        case wire::Envelope::kHeartbeat:
             if (!heartbeatPending || !message.session_id().empty() || !message.channel_id().empty()) {
                 throw std::runtime_error("Unexpected heartbeat acknowledgment");
             }
             heartbeatPending = false;
             deadline.disarm();
             ++statistics.acknowledgments;
-            return true;
-        }
-        if (message.has_session_open()) {
-            openSession(message);
-            return true;
-        }
-        if (message.has_session_close()) {
-#ifdef _WIN32
-            if (auto found = sessions.find(message.session_id()); found != sessions.end()) {
-                found->second.runtime->stop();
+            break;
+        case wire::Envelope::kAgentLogAck:
+            if (!logsSupported || !logPending || !logs.acknowledge(message.agent_log_ack().sequence())) {
+                throw std::runtime_error("Unexpected log acknowledgment");
             }
-#endif
-            if (auto found = terminalSessions.find(message.session_id()); found != terminalSessions.end()) {
-                found->second->stop();
+            logPending = false;
+            break;
+        case wire::Envelope::kAgentUpdate:
+        case wire::Envelope::kAgentUpdateAck:
+            connection->updates.receive(std::move(message));
+            break;
+        case wire::Envelope::kSessionOpen:
+            connection->sessions.open(message, config, credential, executable, consoleEvents);
+            break;
+        case wire::Envelope::kSessionClose:
+            connection->sessions.close(message.session_id());
+            break;
+        default:
+            if (!connection->actions.handle(message)) {
+                throw std::runtime_error("Unexpected control message type");
             }
-            return true;
         }
-        return false;
     }
     asio::awaitable<void> readLoop() {
         try {
             while (!ended) {
                 const auto bytes = co_await transport->receive();
+                if (ended) {
+                    co_return;
+                }
                 auto message = protocol::decodeMessage(bytes);
                 if (!message || message->sequence() <= incomingSequence) {
                     throw std::runtime_error("Invalid or replayed control message");
                 }
                 incomingSequence = message->sequence();
-                if (!handleUpdateAndLogs(*message) &&
-                    !handleSystemRpc(*message) &&
-                    !handleFileMessage(*message) &&
-                    !handleExecAndDesktopTool(*message) &&
-                    !handleSessionControl(*message)) {
-                    throw std::runtime_error("Unexpected control message type");
-                }
+                route(*message);
             }
         } catch (...) {
             connectionFailure(wire::AgentLog::READ_FAILED);
             disconnect();
             throw;
-        }
-    }
-    void openSession(const wire::Envelope& message) {
-        if (message.session_open().kind() == wire::SSH) {
-            if (terminalSessions.contains(message.session_id()) || terminalSessions.size() >= 16) {
-                wire::Envelope response;
-                response.set_session_id(message.session_id());
-                response.mutable_session_error()->set_code("session_limit");
-                response.mutable_session_error()->set_message("Terminal session limit reached");
-                enqueue(std::move(response));
-                ++statistics.rejectedSessions;
-                return;
-            }
-            auto sessionLoop = loopPool ? loopPool->loop_for(message.session_id()) : loop;
-            std::shared_ptr<TerminalSession> runtime;
-            try {
-                runtime = std::make_shared<TerminalSession>(sessionLoop, config, message);
-            } catch (const std::invalid_argument&) {
-                wire::Envelope response;
-                response.set_session_id(message.session_id());
-                response.mutable_session_error()->set_code("invalid_session");
-                response.mutable_session_error()->set_message("Invalid terminal session grant");
-                enqueue(std::move(response));
-                ++statistics.rejectedSessions;
-                return;
-            }
-            terminalSessions.emplace(message.session_id(), runtime);
-            ++activeSessionTasks;
-            ++statistics.startedSessions;
-            try {
-                asio::co_spawn(ruvia::asio_executor(sessionLoop), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, TerminalSessionResult result) mutable {
-                    runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
-                        self->terminalSessions.erase(id);
-                        if (self->activeSessionTasks > 0) {
-                            --self->activeSessionTasks;
-                        }
-                        ++self->statistics.completedSessions;
-                        self->sessionsDone.notify();
-                        if (!self->ended) {
-                            try {
-                                if (failure) {
-                                    result.terminal.Clear();
-                                    result.terminal.set_session_id(id);
-                                    result.terminal.mutable_session_error()->set_code("terminal_failed");
-                                    result.terminal.mutable_session_error()->set_message("Terminal session failed");
-                                }
-                                self->enqueue(std::move(result.terminal));
-                            } catch (...) {
-                                self->disconnect();
-                            }
-                        }
-                    });
-                });
-            } catch (...) {
-                terminalSessions.erase(message.session_id());
-                if (activeSessionTasks > 0) {
-                    --activeSessionTasks;
-                }
-                runtime->stop();
-                throw;
-            }
-            return;
-        }
-#ifdef _WIN32
-        if (sessions.contains(message.session_id())) {
-            throw std::runtime_error("Duplicate active desktop session");
-        }
-        const auto selected = currentDesktopSession();
-        const bool writable = message.session_open().write_control();
-        const char* rejection = desktopExecutable.empty() || message.session_open().kind() != wire::DESKTOP
-                                    ? "capability_unavailable"
-                                : !selected || selected == 0xffffffff ? "desktop_unavailable"
-                                                                      : nullptr;
-        if (rejection) {
-            log(wire::AgentLog::DESKTOP_REJECTED, message.session_id());
-            wire::Envelope response;
-            response.set_session_id(message.session_id());
-            response.mutable_session_error()->set_code(rejection);
-            response.mutable_session_error()->set_message("Requested session cannot be started");
-            enqueue(std::move(response));
-            ++statistics.rejectedSessions;
-            return;
-        }
-        for (auto& [id, session] : sessions) {
-            session.runtime->stop();
-        }
-        sessions.clear();
-        auto sessionLoop = loopPool ? loopPool->loop_for(message.session_id()) : loop;
-        auto runtime = std::make_shared<DesktopSession>(sessionLoop, config, message, desktopExecutable, selected, consoleEvents, loopPool);
-        sessions.emplace(message.session_id(), SessionEntry{runtime, writable});
-        ++activeSessionTasks;
-        ++statistics.startedSessions;
-        log(wire::AgentLog::DESKTOP_STARTED, message.session_id());
-        try {
-            asio::co_spawn(ruvia::asio_executor(sessionLoop), runtime->run(credential), [self = shared_from_this(), ownerLoop = loop, runtime, id = message.session_id()](std::exception_ptr failure, DesktopSessionResult result) mutable {
-                runOnOwnerLoop(ownerLoop, [self = std::move(self), id = std::move(id), failure = std::move(failure), result = std::move(result)]() mutable {
-                    self->sessions.erase(id);
-                    if (self->activeSessionTasks > 0) {
-                        --self->activeSessionTasks;
-                    }
-                    ++self->statistics.completedSessions;
-                    self->sessionsDone.notify();
-                    if (self->sessions.empty()) {
-                        (void)SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-                    }
-                    self->log(failure || result.terminal.has_session_error() ? wire::AgentLog::DESKTOP_FAILED : wire::AgentLog::DESKTOP_ENDED, id, result.exitCode, result.forcedExit, result.fault ? &*result.fault : nullptr);
-                    if (!self->ended) {
-                        try {
-                            if (failure) {
-                                result.terminal.Clear();
-                                result.terminal.set_session_id(id);
-                                result.terminal.mutable_session_error()->set_code("desktop_failed");
-                                result.terminal.mutable_session_error()->set_message("Desktop session failed");
-                            }
-                            self->enqueue(std::move(result.terminal));
-                        } catch (...) {
-                            self->disconnect();
-                        }
-                    }
-                });
-            });
-        } catch (...) {
-            sessions.erase(message.session_id());
-            if (activeSessionTasks > 0) {
-                --activeSessionTasks;
-            }
-            runtime->stop();
-            throw;
-        }
-#else
-        log(wire::AgentLog::DESKTOP_REJECTED, message.session_id());
-        wire::Envelope response;
-        response.set_session_id(message.session_id());
-        response.mutable_session_error()->set_code("capability_unavailable");
-        response.mutable_session_error()->set_message("Requested session cannot be started");
-        enqueue(std::move(response));
-        ++statistics.rejectedSessions;
-#endif
-    }
-    ruvia::task<void> joinSessions() {
-        while (
-#ifdef _WIN32
-            !sessions.empty() ||
-#endif
-            !terminalSessions.empty() || activeSessionTasks > 0 ||
-            (stopping && (activeExecCommands > 0 || activeFileOps > 0 || activeSystemOps > 0 ||
-                          activeFileTransfers > 0 || activeDesktopTools > 0 || activeDesktopToolRejections > 0))) {
-            co_await sessionsDone.wait();
         }
     }
     asio::awaitable<void> connect() {
@@ -864,7 +317,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         credential = std::move(startup.first);
         co_await transport->connect(credential);
         armDeadline(config.connectTimeout);
-        co_await transport->send(encodeControl(makeHello(config, startup.second, !desktopExecutable.empty())));
+        co_await transport->send(encodeControl(makeHello(config, startup.second, !executable.empty())));
         const auto bytes = co_await transport->receive();
         const auto welcome = protocol::decodeMessage(bytes);
         if (!welcome || !welcome->has_welcome() || !welcome->session_id().empty() || !welcome->channel_id().empty()) {
@@ -879,14 +332,14 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         logsSupported = welcome->welcome().agent_logs();
         statistics.connected = true;
         ++statistics.connections;
-        log(wire::AgentLog::CONNECTED);
+        logs.record(wire::AgentLog::CONNECTED);
     }
     static asio::awaitable<void> runConnections(std::shared_ptr<State> self) {
         if (self->started) {
             throw std::logic_error("Control runtime can only run once");
         }
         self->started = true;
-        self->log(wire::AgentLog::STARTED);
+        self->logs.record(wire::AgentLog::STARTED);
         // Missing or unreadable local identity is a startup error, not a retry loop.
         (void)((co_await ruvia::as_awaitable(ruvia::run_blocking(self->loop.worker(), [file = self->config.credentialFile] {
                    return loadCredential(file);
@@ -894,8 +347,6 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         auto retry = std::chrono::milliseconds(500);
         while (!self->stopping) {
             self->ended = false;
-            ++self->connectionGeneration;
-            self->sendQueue.resetConnection();
             self->incomingSequence = 0;
             self->heartbeatPending = false;
             self->logPending = false;
@@ -906,8 +357,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             try {
                 co_await self->connect();
                 using namespace asio::experimental::awaitable_operators;
-                self->connectionStop.emplace();
-                co_await (self->writeLoop() && self->readLoop() && ruvia::as_awaitable(self->heartbeatLoop()) && ruvia::as_awaitable(self->logLoop()));
+                self->connection.emplace(*self);
+                co_await (self->writeLoop() && self->readLoop() && ruvia::as_awaitable(self->heartbeatLoop()) &&
+                          ruvia::as_awaitable(self->updateLoop()) && ruvia::as_awaitable(self->logLoop()));
             } catch (const std::bad_alloc&) {
                 fatal = std::current_exception();
                 self->disconnect();
@@ -918,11 +370,11 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 self->disconnect();
             }
             self->disconnect();
-            co_await ruvia::as_awaitable(self->joinSessions());
-            // All child tasks have joined before resetting transport and queued storage.
-            self->connectionStop.reset();
+            if (self->connection) {
+                co_await ruvia::as_awaitable(self->connection->tasks.join());
+                self->connection.reset();
+            }
             self->transport.reset();
-            self->sendQueue.clear();
             self->credential.clear();
             if (fatal) {
                 std::rethrow_exception(fatal);
@@ -961,7 +413,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         co_await (runAndStop(self) && ruvia::as_awaitable(self->watchStop()));
     }
 };
-ControlRuntime::ControlRuntime(ruvia::event_loop loop, ConnectionConfig config, std::filesystem::path desktopExecutable, ConsoleSessionEvents* consoleEvents, ruvia::event_loop_pool* loopPool)
+ControlRuntime::ControlRuntime(ruvia::event_loop_ref loop, ConnectionConfig config, std::filesystem::path desktopExecutable, ConsoleSessionEvents* consoleEvents, ruvia::worker_pool* loopPool)
     : state_(std::make_shared<State>(std::move(loop), std::move(config), std::move(desktopExecutable), consoleEvents, loopPool)) {}
 ControlRuntime::~ControlRuntime() { stop(); }
 asio::awaitable<void> ControlRuntime::run() { return State::runOwned(state_); }

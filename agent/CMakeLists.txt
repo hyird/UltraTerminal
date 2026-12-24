@@ -1,9 +1,23 @@
 find_package(ZLIB REQUIRED)
 
-set(agent_common_sources
+set(version_file "${CMAKE_CURRENT_SOURCE_DIR}/config/version.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
+file(READ "${version_file}" agent_version)
+string(STRIP "${agent_version}" agent_version)
+# Both platforms must be able to use this version as an MSI ProductVersion.
+if(NOT agent_version MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+   OR CMAKE_MATCH_1 GREATER 255 OR CMAKE_MATCH_2 GREATER 255 OR CMAKE_MATCH_3 GREATER 65535)
+    message(FATAL_ERROR "Invalid Agent version in ${version_file}: expected major.minor.patch up to 255.255.65535")
+endif()
+configure_file(config/version.config.cpp.in version.config.cpp @ONLY)
+
+add_library(ultraterimal-agent-core STATIC
+    "${CMAKE_CURRENT_BINARY_DIR}/version.config.cpp"
     config/command_line.config.cpp
     features/connection/connection.config.cpp
     features/connection/control.runtime.cpp
+    features/connection/control_actions.runtime.cpp
+    features/connection/control_sessions.runtime.cpp
     features/connection/tls.transport.cpp
     features/connection/quic.transport.cpp
     features/connection/native.transport.cpp
@@ -13,10 +27,29 @@ set(agent_common_sources
     features/file/file.runtime.cpp
     platform/zip.protocol.cpp
     features/terminal/terminal.runtime.cpp
+    features/update/delivery.runtime.cpp
+    platform/update_journal.transport.cpp
     features/update/update.runtime.cpp
 )
+target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_20)
+target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ultraterimal-agent-core
+    PUBLIC ultraterimal::protocol ruvia::core
+    PRIVATE ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto)
+
+add_executable(ultraterimal-agent main.cpp)
+target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
+set_target_properties(ultraterimal-agent ultraterimal-agent-core PROPERTIES CXX_EXTENSIONS OFF)
+set_target_properties(ultraterimal-agent PROPERTIES OUTPUT_NAME agent)
 
 if(WIN32)
+    function(agent_version_resource target file_type file_subtype description)
+        string(REPLACE "." "," version_numbers "${agent_version}")
+        set(resource "${CMAKE_CURRENT_BINARY_DIR}/${target}.rc")
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/platform/windows/version.rc.in" "${resource}" @ONLY)
+        target_sources(${target} PRIVATE "${resource}")
+    endfunction()
+
     find_package(Opus CONFIG REQUIRED)
     find_path(WINPTY_INCLUDE_DIR winpty.h PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include" NO_DEFAULT_PATH REQUIRED)
     find_library(WINPTY_LIBRARY_RELEASE NAMES winpty PATHS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib" NO_DEFAULT_PATH REQUIRED)
@@ -30,7 +63,7 @@ if(WIN32)
         platform/windows/login_peer.transport.cpp
         platform/windows/login_inbox.transport.cpp
         platform/windows/login_credential.transport.cpp)
-    target_compile_features(ultraterimal-login-serialization PUBLIC cxx_std_23)
+    target_compile_features(ultraterimal-login-serialization PUBLIC cxx_std_20)
     target_include_directories(ultraterimal-login-serialization PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(ultraterimal-login-serialization PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_compile_options(ultraterimal-login-serialization PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
@@ -38,7 +71,8 @@ if(WIN32)
     target_link_options(ultraterimal-login-serialization INTERFACE "$<$<CONFIG:Release>:/LTCG>")
     target_link_libraries(ultraterimal-login-serialization PUBLIC ultraterimal::protocol PRIVATE advapi32 secur32 ole32 user32)
     add_library(ultraterimal-login-provider SHARED platform/windows/login_module.runtime.cpp platform/windows/login_module.def)
-    target_compile_features(ultraterimal-login-provider PRIVATE cxx_std_23)
+    agent_version_resource(ultraterimal-login-provider VFT_DLL VFT2_UNKNOWN "Ultraterimal Windows Login")
+    target_compile_features(ultraterimal-login-provider PRIVATE cxx_std_20)
     target_compile_options(ultraterimal-login-provider PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
     target_link_options(ultraterimal-login-provider PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>")
     target_link_libraries(ultraterimal-login-provider PRIVATE ultraterimal-login-serialization)
@@ -50,25 +84,18 @@ if(WIN32)
     find_library(OPENH264_RELEASE openh264 PATHS "${openh264_root}/lib" NO_DEFAULT_PATH REQUIRED)
     find_library(OPENH264_DEBUG openh264 PATHS "${openh264_root}/debug/lib" NO_DEFAULT_PATH)
     add_library(OpenH264::OpenH264 STATIC IMPORTED GLOBAL)
+    set_target_properties(OpenH264::OpenH264 PROPERTIES
+        IMPORTED_CONFIGURATIONS RELEASE
+        IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+        MAP_IMPORTED_CONFIG_MINSIZEREL Release
+        INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
     if(OPENH264_DEBUG)
-        set_target_properties(OpenH264::OpenH264 PROPERTIES
-            IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
-            IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
-            IMPORTED_LOCATION_DEBUG "${OPENH264_DEBUG}"
-            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
-            MAP_IMPORTED_CONFIG_MINSIZEREL Release
-            INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
-    else()
-        set_target_properties(OpenH264::OpenH264 PROPERTIES
-            IMPORTED_CONFIGURATIONS "RELEASE"
-            IMPORTED_LOCATION_RELEASE "${OPENH264_RELEASE}"
-            MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
-            MAP_IMPORTED_CONFIG_MINSIZEREL Release
-            INTERFACE_INCLUDE_DIRECTORIES "${OPENH264_INCLUDE_DIR}")
+        set_property(TARGET OpenH264::OpenH264 APPEND PROPERTY IMPORTED_CONFIGURATIONS DEBUG)
+        set_property(TARGET OpenH264::OpenH264 PROPERTY IMPORTED_LOCATION_DEBUG "${OPENH264_DEBUG}")
     endif()
 
-    add_library(ultraterimal-agent-core STATIC
-        ${agent_common_sources}
+    target_sources(ultraterimal-agent-core PRIVATE
         features/desktop/audio.protocol.cpp
         features/desktop/audio_codec.transport.cpp
         features/desktop/audio.runtime.cpp
@@ -120,27 +147,21 @@ if(WIN32)
     # feature detection and the SSE2 fallback at the baseline x64 instruction set.
     # Disable /GL on this TU so LTCG cannot inline AVX2 instructions into baseline callers.
     set_source_files_properties(features/desktop/video_color_avx2.protocol.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/GL-")
-    set_target_properties(ultraterimal-agent-core PROPERTIES
-        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
-        CXX_EXTENSIONS OFF)
+    set_target_properties(ultraterimal-agent-core PROPERTIES STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>")
     target_link_options(ultraterimal-agent-core INTERFACE "$<$<CONFIG:Release>:/LTCG>")
-    target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_23)
-    target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PRIVATE "${WINPTY_INCLUDE_DIR}")
+    target_include_directories(ultraterimal-agent-core PRIVATE "${WINPTY_INCLUDE_DIR}")
     target_compile_definitions(ultraterimal-agent-core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 PRIVATE BUILD_STATIC)
     target_compile_options(ultraterimal-agent-core PRIVATE /bigobj /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
-    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization OpenSSL::SSL OpenSSL::Crypto advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus ZLIB::ZLIB optimized "${WINPTY_LIBRARY_RELEASE}" debug "${WINPTY_LIBRARY_DEBUG}"
-        PUBLIC ultraterimal::protocol ruvia::core)
+    target_link_libraries(ultraterimal-agent-core PRIVATE ultraterimal-login-serialization advapi32 wtsapi32 userenv dxgi d3d11 gdi32 crypt32 bcrypt ole32 mfuuid strmiids msi setupapi cfgmgr32 OpenH264::OpenH264 Opus::opus optimized "${WINPTY_LIBRARY_RELEASE}" debug "${WINPTY_LIBRARY_DEBUG}")
     add_subdirectory(platform/windows/idd)
-    add_executable(ultraterimal-agent main.cpp platform/windows/agent.manifest)
-    set_target_properties(ultraterimal-agent PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME agent)
+    target_sources(ultraterimal-agent PRIVATE platform/windows/agent.manifest)
+    agent_version_resource(ultraterimal-agent VFT_APP VFT2_UNKNOWN "Ultraterimal Windows Agent")
     target_compile_options(ultraterimal-agent PRIVATE /W4 /WX /permissive- /utf-8 /EHsc "$<$<CONFIG:Release>:/Gy;/Gw;/GF;/GL>")
-    target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
     target_link_options(ultraterimal-agent PRIVATE "$<$<CONFIG:Release>:/LTCG;/OPT:REF;/OPT:ICF>")
     add_custom_command(TARGET ultraterimal-agent POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WINPTY_AGENT_EXE}" "$<TARGET_FILE_DIR:ultraterimal-agent>/winpty-agent.exe")
 else()
-    add_library(ultraterimal-agent-core STATIC
-        ${agent_common_sources}
+    target_sources(ultraterimal-agent-core PRIVATE
         platform/linux/posix.transport.cpp
         platform/linux/credential.transport.cpp
         platform/linux/capability.transport.cpp
@@ -151,21 +172,14 @@ else()
         platform/linux/terminal.transport.cpp
         platform/linux/service.runtime.cpp
     )
-    target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_23)
-    set_target_properties(ultraterimal-agent-core PROPERTIES CXX_EXTENSIONS OFF)
-    target_include_directories(ultraterimal-agent-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_options(ultraterimal-agent-core PRIVATE -Wall -Wextra -Wpedantic -Werror
-        "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
-    target_link_libraries(ultraterimal-agent-core PRIVATE ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto Threads::Threads
-        PUBLIC ultraterimal::protocol ruvia::core)
-    add_executable(ultraterimal-agent main.cpp)
-    set_target_properties(ultraterimal-agent PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME agent)
-    target_compile_options(ultraterimal-agent PRIVATE -Wall -Wextra -Wpedantic -Werror
-        "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
+    target_link_libraries(ultraterimal-agent-core PRIVATE Threads::Threads)
+    foreach(target IN ITEMS ultraterimal-agent-core ultraterimal-agent)
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror
+            "$<$<CONFIG:Release>:-ffunction-sections;-fdata-sections>")
+    endforeach()
     include(CheckLinkerFlag)
     check_linker_flag(CXX "-Wl,--icf=safe" ULTRATERIMAL_AGENT_LINKER_SUPPORTS_ICF)
     target_link_options(ultraterimal-agent PRIVATE
         "$<$<CONFIG:Release>:-Wl,--gc-sections,-s>"
         "$<$<AND:$<CONFIG:Release>,$<BOOL:${ULTRATERIMAL_AGENT_LINKER_SUPPORTS_ICF}>>:-Wl,--icf=safe>")
-    target_link_libraries(ultraterimal-agent PRIVATE ultraterimal-agent-core)
 endif()

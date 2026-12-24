@@ -6,7 +6,7 @@
 #include <utility>
 
 namespace ultraterimal::server {
-ControlConnection::ControlConnection(ruvia::worker_ref worker) : worker_(worker), queue_(ruvia::make_channel<std::string>(std::move(worker), {.capacity_ = 32})) {}
+ControlConnection::ControlConnection(ruvia::worker_ref worker) : worker_(std::move(worker)), queue_(worker_, 32) {}
 ruvia::task<std::optional<wire::WindowsLoginResult>> ControlConnection::windowsLogin(wire::WindowsLoginRequest request) {
     if (!ready || !capabilities.windows_login_settings()) {
         co_return std::nullopt;
@@ -144,11 +144,11 @@ bool ControlConnection::enqueue(wire::Envelope message) {
     message.set_protocol_version(protocol::kVersion);
     message.set_sequence(sequence_ + 1);
     auto bytes = protocol::encodeMessage(message);
-    if (!bytes || bytes->size() > protocol::kMaximumControlBytes || queuedBytes_ + bytes->size() > 256 * 1024) {
+    if (!bytes || bytes->size() > protocol::kMaximumControlBytes || queuedBytes_ + bytes->size() > kQueueBytes) {
         return false;
     }
     const auto size = bytes->size();
-    if (!queue_.first.send(std::move(*bytes)).accepted()) {
+    if (!queue_.push(std::move(*bytes))) {
         return false;
     }
     queuedBytes_ += size;
@@ -156,7 +156,7 @@ bool ControlConnection::enqueue(wire::Envelope message) {
     return true;
 }
 ruvia::task<std::optional<std::string>> ControlConnection::receive(ruvia::stop_token stop) {
-    auto result = co_await queue_.second.receive({.stop_token_ = std::move(stop)});
+    auto result = co_await queue_.receive({.stop_token_ = std::move(stop)});
     if (!result.has_value()) {
         co_return std::nullopt;
     }
@@ -166,7 +166,8 @@ ruvia::task<std::optional<std::string>> ControlConnection::receive(ruvia::stop_t
 }
 void ControlConnection::close() {
     ready = false;
-    queue_.first.close();
+    queue_.discard();
+    queuedBytes_ = 0;
     loginPending_.closeAll([](std::uint64_t id) {
         wire::WindowsLoginResult result;
         result.set_request_id(id);

@@ -1,0 +1,22 @@
+syntax = "proto3";
+package ultraterimal.wire;
+option optimize_for = LITE_RUNTIME;
+
+// Update packages travel over an independent authenticated native connection.
+message AgentUpdate {
+  string version = 1;
+  string sha256 = 2;
+  uint64 size = 3;
+  // Required on control commands; optional on release and download descriptors.
+  string operation_id = 4;
+}
+message AgentUpdateChunk { uint64 offset = 1; bytes data = 2; }
+message AgentUpdateResult {
+  enum Status { UNSPECIFIED = 0; STARTED = 1; FAILED = 2; COMPLETED = 3; BUSY = 4; }
+  string operation_id = 1;
+  Status status = 2;
+  // Zero for STARTED and BUSY. COMPLETED also allows MSI reboot required (3010).
+  uint32 exit_code = 3;
+}
+// Acknowledges a final result, never STARTED.
+message AgentUpdateAck { string operation_id = 1; }

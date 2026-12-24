@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -7,6 +8,7 @@
 #include "config/database.config.h"
 namespace ultraterimal::server {
 struct ServerConfig {
+    std::size_t workers = 1;
     std::string address = "127.0.0.1";
     std::uint16_t port = 8080;
     std::string nativeAddress = "0.0.0.0";

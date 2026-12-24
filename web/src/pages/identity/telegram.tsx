@@ -9,7 +9,10 @@ import {
   Notice,
   failureText,
 } from "../../components/form";
-import { configureTelegram, loadTelegram } from "./identity.service";
+import {
+  configureTelegram,
+  loadTelegram,
+} from "../../modules/identity/identity.service";
 import { ProofFields } from "./proof";
 export function SettingsPage() {
   const [bot, setBot] = useState("");

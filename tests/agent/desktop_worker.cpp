@@ -20,7 +20,7 @@
 #include <windows.h>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "desktop_process.fixture.h"
 #include "features/desktop/optimization.runtime.h"

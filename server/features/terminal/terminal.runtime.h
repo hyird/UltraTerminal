@@ -5,9 +5,9 @@
 #include <memory>
 #include <string>
 
-#include <ruvia/channel.h>
 #include <ruvia/task.h>
 
+#include "common/mailbox.h"
 #include "modules/sessions/session.types.h"
 #include "ultraterimal/protocol/desktop.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -62,7 +62,7 @@ class TerminalEndpoint {
     void close();
     protocol::ChannelSource source_;
     std::atomic_bool closed_{false};
-    std::pair<ruvia::channel_sender<std::unique_ptr<TerminalDelivery>>, ruvia::channel_receiver<std::unique_ptr<TerminalDelivery>>> queue_;
+    Mailbox<std::unique_ptr<TerminalDelivery>> queue_;
 };
 
 class TerminalSession {

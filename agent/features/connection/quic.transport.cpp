@@ -55,7 +55,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     bool reading = false, writing = false;
     bool eventArmed = false, scheduledWrite = false;
 
-    State(ruvia::event_loop loop, ConnectionConfig settings, std::size_t limit)
+    State(ruvia::event_loop_ref loop, ConnectionConfig settings, std::size_t limit)
         : config(std::move(settings)), maximum(limit), resolver(ruvia::asio_executor(loop)), socket(ruvia::asio_executor(loop)), eventTimer(ruvia::asio_executor(loop)), readWaitTimer(ruvia::asio_executor(loop)), writeWaitTimer(ruvia::asio_executor(loop)) {
         if (config.host.empty() || config.host.find('\0') != std::string::npos || maximum == 0 || maximum > protocol::kMaximumMessageBytes || config.connectTimeout <= std::chrono::seconds::zero()) {
             throw std::invalid_argument("Invalid QUIC configuration");
@@ -496,8 +496,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             if (!length) {
                 throw std::runtime_error("Invalid QUIC record length");
             }
-            std::string bytes;
-            bytes.resize_and_overwrite(*length, [](char*, std::size_t n) noexcept { return n; });
+            std::string bytes(*length, '\0');
             // A lossy link may still make steady progress on a large record.
             // Bound stalls separately from total assembly time and byte limits.
             co_await self->transfer(bytes.data(), bytes.size(), false, Clock::now() + std::chrono::seconds(60));
@@ -510,7 +509,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
     }
 };
-QuicTransport::QuicTransport(ruvia::event_loop loop, const ConnectionConfig& config, std::size_t maximum) : state_(std::make_shared<State>(loop, config, maximum)) {}
+QuicTransport::QuicTransport(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximum) : state_(std::make_shared<State>(loop, config, maximum)) {}
 QuicTransport::~QuicTransport() { state_->cancel(); }
 asio::awaitable<bool> QuicTransport::connect() { return State::connect(state_); }
 asio::awaitable<void> QuicTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }

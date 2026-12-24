@@ -1,6 +1,17 @@
 import { expect, test } from "bun:test";
-import { DesktopReconnect } from "../../web/src/pages/desktop/reconnect.service";
-import type { DesktopTicket } from "../../web/src/sessions/desktop/desktop.types";
+import { DesktopReconnect } from "../../web/src/modules/desktop/reconnect.service";
+import { ultraterimal } from "../../web/src/generated/session";
+import {
+  desktopInputContract,
+  type DesktopTicket,
+  type TerminalTicket,
+} from "../../web/src/modules/sessions/session.types";
+import {
+  openDesktopSession,
+  openTerminalSession,
+} from "../../web/src/modules/sessions/session.service";
+
+const { ChannelPurpose } = ultraterimal.wire;
 
 function reconnectHarness() {
   const globals = new Map<string, PropertyDescriptor | undefined>();
@@ -44,14 +55,20 @@ function reconnectHarness() {
   };
   replace("document", documentMock);
 
+  const requests: { url: string; body: unknown }[] = [];
   const responses: (() => Promise<Response>)[] = [];
-  replace("fetch", () => {
+  replace("fetch", (url: string, init: RequestInit) => {
+    requests.push({
+      url,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
+    });
     const next = responses.shift();
     if (!next) throw new Error("Unexpected fetch call");
     return next();
   });
 
   return {
+    requests,
     timers,
     documentMock,
     visibilityListeners,
@@ -116,8 +133,8 @@ test("DesktopReconnect pauses while hidden, resumes on visibility, and connects 
     h.pushJson(200, {
       id: "new-session",
       channels: [
-        { id: "c1", purpose: 2, ticket: "t1" },
-        { id: "c2", purpose: 3, ticket: "t2" },
+        { id: "c1", purpose: ChannelPurpose.DESKTOP_INPUT, ticket: "t1" },
+        { id: "c2", purpose: ChannelPurpose.DESKTOP_VIDEO, ticket: "t2" },
       ],
     });
     h.fireNextTimer();
@@ -126,7 +143,64 @@ test("DesktopReconnect pauses while hidden, resumes on visibility, and connects 
 
     expect(connected).toHaveLength(1);
     expect(connected[0]!.id).toBe("new-session");
+    expect(h.requests[1]).toEqual({
+      url: "/api/sessions",
+      body: {
+        device_id: "dev-1",
+        kind: "desktop",
+        write_control: true,
+        desktop_input_contract: desktopInputContract,
+        preempt: false,
+        reconnect_session_id: "old-session",
+      },
+    });
     expect(h.visibilityListeners.size).toBe(0);
+  } finally {
+    h.restore();
+  }
+});
+
+test("opening a session rejects duplicate or cross-purpose grants", async () => {
+  const h = reconnectHarness();
+  const input = {
+    id: "input",
+    purpose: ChannelPurpose.DESKTOP_INPUT,
+    ticket: "t1",
+  };
+  const video = {
+    id: "video",
+    purpose: ChannelPurpose.DESKTOP_VIDEO,
+    ticket: "t2",
+  };
+  const terminal: TerminalTicket["channel"] = {
+    id: "ssh",
+    purpose: ChannelPurpose.SSH_STREAM,
+    ticket: "t3",
+  };
+  try {
+    for (const channels of [
+      [input, { ...input, id: "other" }],
+      [input, { ...video, id: input.id }],
+      [input, terminal],
+      [input, { ...video, ticket: "" }],
+    ]) {
+      h.pushJson(200, { id: "session", channels });
+      await expect(
+        openDesktopSession("dev", { writeControl: true, preempt: false }),
+      ).rejects.toThrow();
+    }
+    h.pushJson(200, { id: "session", channels: [input] });
+    await expect(openTerminalSession("dev", {})).rejects.toThrow();
+    h.pushJson(200, { id: "session", channels: [terminal] });
+    const ticket = await openTerminalSession("dev", { approvalId: "approved" });
+    expect(ticket).toEqual({ id: "session", channel: terminal });
+    expect(h.requests.at(-1)?.body).toEqual({
+      device_id: "dev",
+      kind: "ssh",
+      write_control: true,
+      preempt: false,
+      approval_id: "approved",
+    });
   } finally {
     h.restore();
   }

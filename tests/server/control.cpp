@@ -4,8 +4,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/event_loop.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_pool.h>
 
 #include "features/control/control.runtime.h"
 
@@ -107,7 +107,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     require(connection.enqueue(heartbeat));
     for (std::uint64_t sequence = 3; sequence <= 34; ++sequence) {
         bytes = co_await connection.receive({});
-        const auto message = bytes ? protocol::decodeMessage(*bytes) : std::unexpected(protocol::MessageError::kInvalidField);
+        const auto message = bytes ? protocol::decodeMessage(*bytes) : tl::unexpected(protocol::MessageError::kInvalidField);
         require(message && message->sequence() == sequence);
     }
     wire::Envelope open;
@@ -170,7 +170,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     bool lateAccepted = false;
     {
         const auto lateRepliesWorker = worker;
-        ruvia::task_scope lateReplies(lateRepliesWorker);
+        ruvia::task_group lateReplies(lateRepliesWorker);
         bool lateRepliesJoined = false;
         std::exception_ptr lateRepliesFailure;
         try {
@@ -202,7 +202,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             require(!connection.windowsLoginReply(late)); // Unsolicited future correlation.
             {
                 const auto repliesWorker = worker;
-                ruvia::task_scope replies(repliesWorker);
+                ruvia::task_group replies(repliesWorker);
                 bool repliesJoined = false;
                 std::exception_ptr repliesFailure;
                 try {
@@ -216,7 +216,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
                     wire::ExecCommandRequest execReq;
                     execReq.set_command("echo hi");
                     {
-                        ruvia::task_scope execScope(worker);
+                        ruvia::task_group execScope(worker);
                         bool execJoined = false;
                         std::exception_ptr execFailure;
                         try {
@@ -248,7 +248,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
                     actionReq.set_x(100);
                     actionReq.set_y(200);
                     {
-                        ruvia::task_scope actionScope(worker);
+                        ruvia::task_group actionScope(worker);
                         bool actionJoined = false;
                         std::exception_ptr actionFailure;
                         try {
@@ -276,7 +276,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
                     }
                     {
                         const auto disconnectReplyWorker = worker;
-                        ruvia::task_scope disconnectReply(disconnectReplyWorker);
+                        ruvia::task_group disconnectReply(disconnectReplyWorker);
                         bool disconnectReplyJoined = false;
                         std::exception_ptr disconnectReplyFailure;
                         try {
@@ -348,7 +348,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
 } // namespace
 int main() {
     try {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker())).take_value();

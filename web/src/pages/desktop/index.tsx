@@ -3,18 +3,19 @@ import { ToggleButton, ToggleButtonGroup, toast } from "@heroui/react";
 import { useLocation } from "react-router";
 import { failureText } from "../../components/form";
 import { Icon } from "../../components/icon";
-import { useDesktops, type SessionEntry } from "../../store/desktops";
+import { useSessions, type SessionEntry } from "../../store/sessions";
 import { useAuth } from "../../store/auth";
 import {
   loadDesktopPreferences,
   saveDesktopPreferences,
   type DesktopPreferences,
-} from "./preferences.service";
+} from "../../modules/desktop/preferences.service";
 import { DesktopSession } from "../../sessions/desktop/desktop.session";
 import type { DesktopAudioState } from "../../sessions/desktop/audio.session";
-import { closeDesktop, restartPermission } from "../devices/device.service";
-import { DesktopReconnect } from "./reconnect.service";
-import { requestApproval } from "../identity/identity.service";
+import { restartPermission } from "../../modules/devices/device.service";
+import { closeSession } from "../../modules/sessions/session.service";
+import { DesktopReconnect } from "../../modules/desktop/reconnect.service";
+import { requestApproval } from "../../modules/identity/identity.service";
 import { useApprovals } from "../../store/devices";
 import { TerminalPanel } from "../terminal";
 import { DesktopReconnectDialog } from "./reconnect_dialog";
@@ -22,9 +23,9 @@ import { DesktopTelemetryStore, DesktopToolbar } from "./toolbar";
 
 type DesktopOnlyEntry = Extract<SessionEntry, { kind: "desktop" }>;
 
-export function DesktopWorkspace() {
+export function SessionWorkspace() {
   const { pathname } = useLocation();
-  const { entries, active, close } = useDesktops();
+  const { entries, active, close } = useSessions();
   const visible = pathname === "/workbench/sessions";
   return (
     <section
@@ -52,8 +53,8 @@ export function DesktopWorkspace() {
     </section>
   );
 }
-export function DesktopTabs() {
-  const { entries, active, activate } = useDesktops();
+export function SessionTabs() {
+  const { entries, active, activate } = useSessions();
   return (
     <ToggleButtonGroup
       aria-label="远程会话"
@@ -182,9 +183,9 @@ function DesktopPanel({
   }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const desktops = useDesktops();
-  const desktopsRef = useRef(desktops);
-  desktopsRef.current = desktops;
+  const sessions = useSessions();
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const reconnect = useRef<DesktopReconnect | null>(null);
   const [verification, setVerification] = useState<"totp" | "telegram" | null>(
     null,
@@ -312,7 +313,7 @@ function DesktopPanel({
             currentTicket.writeControl,
             hadFrame ? 0 : reconnectFailuresRef.current,
             (ticket, failures) =>
-              desktopsRef.current.replace(currentTicket.id, ticket, failures),
+              sessionsRef.current.replace(currentTicket.id, ticket, failures),
             (message) => {
               if (live) setStatus(message);
             },
@@ -389,7 +390,7 @@ function DesktopPanel({
       session.current?.stop();
       session.current = null;
       telemetry.reset();
-      void closeDesktop(currentTicket.id).catch(() => {});
+      void closeSession(currentTicket.id).catch(() => {});
     };
   }, [entry.ticket, entry.device.id, telemetry]);
   useEffect(() => {

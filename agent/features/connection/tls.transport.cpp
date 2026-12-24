@@ -41,7 +41,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
     bool reading = false;
     bool writing = false;
 
-    State(ruvia::event_loop loop, ConnectionConfig settings, std::size_t limit)
+    State(ruvia::event_loop_ref loop, ConnectionConfig settings, std::size_t limit)
         : config(std::move(settings)), maximum(limit), resolver(ruvia::asio_executor(loop)), stream(ruvia::asio_executor(loop), context) {
         unsigned port = 0;
         const auto parsed = std::from_chars(config.port.data(), config.port.data() + config.port.size(), port);
@@ -219,8 +219,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
             if (!length) {
                 throw std::runtime_error("Invalid native TLS record length");
             }
-            std::string bytes;
-            bytes.resize_and_overwrite(*length, [](char*, std::size_t n) noexcept { return n; });
+            std::string bytes(*length, '\0');
             co_await readPart(self, asio::buffer(bytes), false);
             self->reading = false;
             co_return bytes;
@@ -250,7 +249,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
         }
     }
 };
-TlsTransport::TlsTransport(ruvia::event_loop loop, const ConnectionConfig& config, std::size_t maximum) : state_(std::make_shared<State>(loop, config, maximum)) {}
+TlsTransport::TlsTransport(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximum) : state_(std::make_shared<State>(loop, config, maximum)) {}
 TlsTransport::~TlsTransport() { state_->cancel(); }
 asio::awaitable<void> TlsTransport::connect() { return State::connect(state_); }
 asio::awaitable<void> TlsTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }

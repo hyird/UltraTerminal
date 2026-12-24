@@ -4,7 +4,7 @@ Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%ManufacturerName%
 CatalogFile=ultraterimal_idd.cat
-DriverVer=11/30/2026,1.0.77.0
+DriverVer=@_idd_driver_date@,@agent_version@.0
 PnpLockdown=1
 
 [Manufacturer]

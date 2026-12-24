@@ -30,7 +30,8 @@ inline std::optional<std::array<unsigned, 3>> updateVersion(std::string_view tex
 }
 inline bool validUpdate(const wire::AgentUpdate& update) {
     return updateVersion(update.version()).has_value() && validHexToken64(update.sha256()) &&
-           update.size() > 0 && update.size() <= kMaximumUpdateBytes;
+           update.size() > 0 && update.size() <= kMaximumUpdateBytes &&
+           (update.operation_id().empty() || validHexToken64(update.operation_id()));
 }
 inline bool newerUpdate(const wire::AgentUpdate& update, std::string_view current) {
     const auto target = updateVersion(update.version()), installed = updateVersion(current);

@@ -1,5 +1,9 @@
 import { ultraterimal } from "../../generated/session";
-import type { TerminalCallbacks, TerminalTicket } from "./terminal.types";
+import {
+  sessionProtocolVersion,
+  type TerminalTicket,
+} from "../../modules/sessions/session.types";
+import type { TerminalCallbacks } from "./terminal.types";
 
 const wire = ultraterimal.wire;
 const kMaxTerminalChunkBytes = 64 * 1024;
@@ -123,7 +127,7 @@ export class TerminalSession {
         ? message.baseFrameId
         : Number(message.baseFrameId?.toString() ?? "0");
     if (
-      message.protocolVersion !== 1 ||
+      message.protocolVersion !== sessionProtocolVersion ||
       message.sessionId !== this.ticket.id ||
       message.channelId !== this.ticket.channel.id ||
       !Number.isSafeInteger(seq) ||
@@ -193,7 +197,7 @@ export class TerminalSession {
       const payload = new Uint8Array(
         wire.Envelope.encode({
           ...body,
-          protocolVersion: 1,
+          protocolVersion: sessionProtocolVersion,
           sessionId: this.ticket.id,
           channelId: this.ticket.channel.id,
           sequence: ++this.sequence,

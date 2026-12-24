@@ -1,5 +1,9 @@
 import { Button } from "@heroui/react";
-import { loadTelegram, securityInfo, verifyTelegram } from "./identity.service";
+import {
+  loadTelegram,
+  securityInfo,
+  verifyTelegram,
+} from "../../modules/identity/identity.service";
 import { useEffect, useRef, useState } from "react";
 import { LoadingSkeleton } from "../../components/loading";
 import { Choice, Field, Notice, failureText } from "../../components/form";

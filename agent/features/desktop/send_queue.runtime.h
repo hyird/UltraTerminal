@@ -3,13 +3,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/channel.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
+#include <ruvia/worker_signal.h>
 
 #include "ultraterimal/protocol/message.protocol.h"
 
@@ -39,8 +40,7 @@ class DesktopSendQueue {
         std::size_t bytes_;
     };
     DesktopSendQueue(ruvia::worker_ref worker, std::size_t capacity, std::size_t maximumBytes)
-        : queue_(ruvia::make_channel<Entry>(worker, {.capacity_ = capacity})),
-          space_(ruvia::make_channel<bool>(std::move(worker), {.capacity_ = 1})), capacity_(capacity), maximumBytes_(maximumBytes) {}
+        : worker_(std::move(worker)), ready_(worker_), space_(worker_), capacity_(capacity), maximumBytes_(maximumBytes) {}
     // Best effort diagnostics never suspend a video writer for control space.
     bool trySend(wire::Envelope message, bool samplePipeline = false, std::uint32_t optimizationContract = 0) {
         const auto bytes = message.ByteSizeLong();
@@ -53,18 +53,20 @@ class DesktopSendQueue {
             co_return false;
         }
         while (!closed_ && (count_ >= capacity_ || bytes > maximumBytes_ - bytes_)) {
-            if (!(co_await space_.second.receive()).has_value()) {
-                co_return false;
-            }
+            co_await space_.wait();
         }
         co_return enqueueWithBytes(std::move(message), bytes, samplePipeline, receivedAt, optimizationContract);
     }
     ruvia::task<std::optional<Entry>> receive() {
-        auto received = co_await queue_.second.receive();
-        if (!received.has_value() || closed_) {
+        while (!closed_ && queue_.empty()) {
+            co_await ready_.wait();
+        }
+        if (closed_) {
             co_return std::nullopt;
         }
-        co_return std::move(received).take_value();
+        auto entry = std::move(queue_.front());
+        queue_.pop_front();
+        co_return std::move(entry);
     }
     void complete(Entry& entry) {
         if (entry.owner_ != this) {
@@ -73,14 +75,22 @@ class DesktopSendQueue {
         entry.owner_ = nullptr;
         --count_;
         bytes_ -= entry.bytes_;
-        (void)space_.first.send(true);
+        space_.notify();
     }
     std::size_t pendingBytes() const { return bytes_; }
     std::size_t pendingCount() const { return count_; }
     void close() {
+        if (closed_) {
+            return;
+        }
         closed_ = true;
-        queue_.first.close();
-        space_.first.close();
+        for (const auto& entry : queue_) {
+            --count_;
+            bytes_ -= entry.bytes_;
+        }
+        queue_.clear();
+        ready_.notify();
+        space_.notify();
     }
 
   private:
@@ -88,15 +98,17 @@ class DesktopSendQueue {
         if (closed_ || count_ >= capacity_ || bytes > maximumBytes_ - bytes_) {
             return false;
         }
-        if (!queue_.first.send(Entry(std::move(message), this, bytes, samplePipeline, receivedAt, optimizationContract)).accepted()) {
-            return false;
-        }
+        queue_.push_back(Entry(std::move(message), this, bytes, samplePipeline, receivedAt, optimizationContract));
         ++count_;
         bytes_ += bytes;
+        if (queue_.size() == 1) {
+            ready_.notify();
+        }
         return true;
     }
-    std::pair<ruvia::channel_sender<Entry>, ruvia::channel_receiver<Entry>> queue_;
-    std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> space_;
+    ruvia::worker_ref worker_;
+    ruvia::worker_signal ready_, space_;
+    std::deque<Entry> queue_;
     std::size_t capacity_, maximumBytes_, count_ = 0, bytes_ = 0;
     bool closed_ = false;
 };

@@ -14,7 +14,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <sddl.h>
 
 #include "features/connection/deadline.runtime.h"
@@ -37,7 +37,7 @@ struct ProtectedRecord {
 };
 } // namespace
 struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     std::filesystem::path credentialFile;
     DWORD session;
     asio::windows::object_handle ready;
@@ -46,7 +46,7 @@ struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
     UniqueHandle peer;
     bool stopped = false, started = false;
 
-    State(ruvia::event_loop owner, std::filesystem::path path, DWORD selected)
+    State(ruvia::event_loop_ref owner, std::filesystem::path path, DWORD selected)
         : loop(owner), credentialFile(std::move(path)), session(selected), ready(ruvia::asio_executor(owner)), pipe(ruvia::asio_executor(owner)) {
         PSECURITY_DESCRIPTOR descriptor = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -170,7 +170,7 @@ struct WindowsLoginBroker::State : std::enable_shared_from_this<State> {
 };
 WindowsLoginBroker::WindowsLoginBroker(std::shared_ptr<State> state) : state_(std::move(state)) {}
 WindowsLoginBroker::~WindowsLoginBroker() { stop(); }
-std::unique_ptr<WindowsLoginBroker> WindowsLoginBroker::create(ruvia::event_loop loop, std::filesystem::path credentialFile, std::uint32_t session) noexcept {
+std::unique_ptr<WindowsLoginBroker> WindowsLoginBroker::create(ruvia::event_loop_ref loop, std::filesystem::path credentialFile, std::uint32_t session) noexcept {
     if (!session || session == 0xffffffffUL || !credentialFile.is_absolute() || !openWindowsLoginServicePeer(GetCurrentProcessId())) {
         return nullptr;
     }

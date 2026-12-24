@@ -321,16 +321,16 @@ class GpuSurfacePool {
 
     IMFDXGIDeviceManager* deviceManager() const noexcept { return deviceManager_.Get(); }
 
-    std::expected<AcquiredSurface, HRESULT> acquire(MediaRuntime& runtime, ID3D11Texture2D* bgra) {
+    tl::expected<AcquiredSurface, HRESULT> acquire(MediaRuntime& runtime, ID3D11Texture2D* bgra) {
         if (!bgra) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         D3D11_TEXTURE2D_DESC description{};
         bgra->GetDesc(&description);
         ComPtr<ID3D11Device> sourceDevice;
         bgra->GetDevice(&sourceDevice);
         if (description.Width != config_.width || description.Height != config_.height || description.Format != DXGI_FORMAT_B8G8R8A8_UNORM || sourceDevice.Get() != device_.Get()) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         for (auto& surface : surfaces_) {
             if (!surface.available->exchange(false, std::memory_order_acquire)) {
@@ -355,11 +355,11 @@ class GpuSurfacePool {
             }
             if (FAILED(status)) {
                 surface.available->store(true, std::memory_order_release);
-                return std::unexpected(status);
+                return tl::unexpected(status);
             }
             return AcquiredSurface(surface.available, std::move(buffer), surface.released.Get());
         }
-        return std::unexpected(MF_E_NOTACCEPTING); // Bounded pool, never overwrite a live MFT input.
+        return tl::unexpected(MF_E_NOTACCEPTING); // Bounded pool, never overwrite a live MFT input.
     }
 
   private:
@@ -465,9 +465,9 @@ class MftPipeline {
 
     bool gpu() const noexcept { return gpuPool_ != nullptr; }
 
-    std::expected<void, HRESULT> setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
+    tl::expected<void, HRESULT> setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
         if (failed_ || !framesPerSecond || framesPerSecond > 120 || bitrate < 64000 || bitrate > 100000000) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         const auto nextTargets = computeMediaRateTargets(bitrate, nominalFramesPerSecond_, framesPerSecond);
         const auto previousTargets = computeMediaRateTargets(config_.bitrate, nominalFramesPerSecond_, config_.framesPerSecond);
@@ -475,7 +475,7 @@ class MftPipeline {
             const auto result = codecValue(*codec_.Get(), CODECAPI_AVEncCommonMeanBitRate, nextTargets.meanBitrate);
             if (FAILED(result)) {
                 failed_ = true;
-                return std::unexpected(result);
+                return tl::unexpected(result);
             }
             tryCodecValue(*codec_.Get(), CODECAPI_AVEncCommonMaxBitRate, nextTargets.maxBitrate);
             tryCodecValue(*codec_.Get(), CODECAPI_AVEncCommonBufferSize, nextTargets.bufferSizeBytes);
@@ -485,10 +485,10 @@ class MftPipeline {
         return {};
     }
 
-    std::expected<MediaEncodedFrame, HRESULT> encodeBuffer(MediaRuntime& runtime, IMFMediaBuffer* buffer, std::uint64_t timestampMicroseconds, bool forceKeyFrame, GpuSurfacePool::AcquiredSurface* surface = nullptr) {
+    tl::expected<MediaEncodedFrame, HRESULT> encodeBuffer(MediaRuntime& runtime, IMFMediaBuffer* buffer, std::uint64_t timestampMicroseconds, bool forceKeyFrame, GpuSurfacePool::AcquiredSurface* surface = nullptr) {
         if (failed_ || !buffer || timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) / 10 ||
             (lastTimestamp_ && timestampMicroseconds <= *lastTimestamp_)) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         try {
             forceKeyFrame = forceKeyFrame || refreshRequired_;
@@ -599,10 +599,7 @@ class MftPipeline {
                     }
                 }
             } unlockGuard{encoded.Get()};
-            frame.bytes.resize_and_overwrite(length, [data, length](char* dst, std::size_t) noexcept {
-                std::memcpy(dst, data, length);
-                return length;
-            });
+            frame.bytes.assign(reinterpret_cast<const char*>(data), length);
             unlockGuard.buffer = nullptr;
             require(encoded->Unlock());
             UINT32 clean = 0;
@@ -618,24 +615,24 @@ class MftPipeline {
             if (events_) {
                 events_->stop();
             }
-            return std::unexpected(static_cast<HRESULT>(error.code().value()));
+            return tl::unexpected(static_cast<HRESULT>(error.code().value()));
         } catch (const std::exception&) {
             failed_ = true;
             if (events_) {
                 events_->stop();
             }
-            return std::unexpected(E_FAIL);
+            return tl::unexpected(E_FAIL);
         }
     }
 
-    std::expected<MediaEncodedFrame, HRESULT> encodeTexture(MediaRuntime& runtime, ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
+    tl::expected<MediaEncodedFrame, HRESULT> encodeTexture(MediaRuntime& runtime, ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
         if (!gpuPool_ || failed_ || timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()) / 10 ||
             (lastTimestamp_ && timestampMicroseconds <= *lastTimestamp_)) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         auto acquired = gpuPool_->acquire(runtime, bgra);
         if (!acquired) {
-            return std::unexpected(acquired.error());
+            return tl::unexpected(acquired.error());
         }
         return encodeBuffer(runtime, acquired->buffer(), timestampMicroseconds, forceKeyFrame, &*acquired);
     }
@@ -746,16 +743,16 @@ MediaEncoder::MediaEncoder(MediaEncoderConfig config, ID3D11Device* device) : st
 }
 MediaEncoder::~MediaEncoder() = default;
 bool MediaEncoder::gpu() const { return state_->gpuActive; }
-std::expected<void, HRESULT> MediaEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
-    return state_->thread.invoke([this, framesPerSecond, bitrate](MediaRuntime&) -> std::expected<void, HRESULT> {
+tl::expected<void, HRESULT> MediaEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate) {
+    return state_->thread.invoke([this, framesPerSecond, bitrate](MediaRuntime&) -> tl::expected<void, HRESULT> {
         return state_->pipeline->setRate(framesPerSecond, bitrate);
     });
 }
-std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encode(std::span<const std::uint8_t> nv12, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
-    return state_->thread.invoke([this, nv12, timestampMicroseconds, forceKeyFrame](MediaRuntime& runtime) -> std::expected<MediaEncodedFrame, HRESULT> {
+tl::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encode(std::span<const std::uint8_t> nv12, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
+    return state_->thread.invoke([this, nv12, timestampMicroseconds, forceKeyFrame](MediaRuntime& runtime) -> tl::expected<MediaEncodedFrame, HRESULT> {
         auto& state = *state_;
         if (nv12.size() != static_cast<std::size_t>(state.config.width) * state.config.height * 3 / 2 || state.gpuActive) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         const auto size = static_cast<DWORD>(nv12.size());
         bool reusable = false;
@@ -777,7 +774,7 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encode(std::span<const s
             status = state.cpuInputBuffer->Lock(&data, nullptr, nullptr);
         }
         if (FAILED(status)) {
-            return std::unexpected(status);
+            return tl::unexpected(status);
         }
         std::memcpy(data, nv12.data(), size);
         status = state.cpuInputBuffer->Unlock();
@@ -785,13 +782,13 @@ std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encode(std::span<const s
             status = state.cpuInputBuffer->SetCurrentLength(size);
         }
         if (FAILED(status)) {
-            return std::unexpected(status);
+            return tl::unexpected(status);
         }
         return state.pipeline->encodeBuffer(runtime, state.cpuInputBuffer.Get(), timestampMicroseconds, forceKeyFrame);
     });
 }
-std::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
-    return state_->thread.invoke([this, bgra, timestampMicroseconds, forceKeyFrame](MediaRuntime& runtime) -> std::expected<MediaEncodedFrame, HRESULT> {
+tl::expected<MediaEncodedFrame, HRESULT> MediaEncoder::encodeTexture(ID3D11Texture2D* bgra, std::uint64_t timestampMicroseconds, bool forceKeyFrame) {
+    return state_->thread.invoke([this, bgra, timestampMicroseconds, forceKeyFrame](MediaRuntime& runtime) -> tl::expected<MediaEncodedFrame, HRESULT> {
         return state_->pipeline->encodeTexture(runtime, bgra, timestampMicroseconds, forceKeyFrame);
     });
 }

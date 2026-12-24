@@ -1,8 +1,8 @@
 #pragma once
 
-#include <expected>
 #include <span>
 #include <string_view>
+#include <tl/expected.hpp>
 
 #include <windows.h>
 
@@ -31,8 +31,8 @@ class WindowsLogonBuffer {
 };
 
 // CPUS_CREDUI (including UAC) and password-change scenarios are rejected.
-std::expected<WindowsLogonBuffer, HRESULT> serializeWindowsLogon(std::wstring_view domain, std::wstring_view username,
-                                                                 std::wstring_view password, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
-std::expected<WindowsLogonBuffer, HRESULT> importWindowsLogon(std::span<const BYTE> bytes, ULONG package,
-                                                              CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
+tl::expected<WindowsLogonBuffer, HRESULT> serializeWindowsLogon(std::wstring_view domain, std::wstring_view username,
+                                                                std::wstring_view password, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
+tl::expected<WindowsLogonBuffer, HRESULT> importWindowsLogon(std::span<const BYTE> bytes, ULONG package,
+                                                             CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
 } // namespace ultraterimal::agent

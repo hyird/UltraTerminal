@@ -9,8 +9,8 @@ import {
 import type { DesktopAudioState } from "../../sessions/desktop/audio.session";
 import type { DesktopPerformance } from "../../sessions/desktop/desktop.types";
 import { desktopShortcuts } from "../../sessions/desktop/shortcuts.protocol";
-import type { DevicePlatform } from "../devices/device.types";
-import { DesktopFilesPanel } from "./files.panel";
+import type { DevicePlatform } from "../../modules/devices/device.types";
+import { SessionFilesPanel } from "./files.panel";
 
 export interface DesktopTelemetrySnapshot {
   sample: DesktopPerformance | null;
@@ -226,7 +226,7 @@ export const DesktopToolbar = memo(function DesktopToolbar({
         </Button>
       )}
       <SessionFilesButton disabled={ended} resetKey={sessionId}>
-        <DesktopFilesPanel
+        <SessionFilesPanel
           deviceId={deviceId}
           sessionId={sessionId}
           writeControl={writeControl}

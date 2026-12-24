@@ -10,7 +10,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool_options.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "features/desktop/tool.runtime.h"
 
@@ -36,7 +36,7 @@ int main() {
     using namespace ultraterimal;
     try {
         // Launch creates independent native I/O objects on the blocking pool.
-        ruvia::event_loop_pool loopPool{{.loop_count_ = 2, .queue_capacity_ = 64, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 2, .queue_capacity_ = 16}}};
+        ruvia::worker_pool loopPool{{.loop_count_ = 2, .queue_capacity_ = 64, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 2, .queue_capacity_ = 16}}};
         const auto controlLoop = loopPool.loop(0);
         const auto otherLoop = loopPool.loop(1);
 
@@ -55,7 +55,7 @@ int main() {
             auto future = done.get_future();
             asio::co_spawn(
                 ruvia::asio_executor(controlLoop),
-                agent::runDesktopAction(otherLoop, nonexistentExe, req),
+                agent::runDesktopAction(otherLoop, nonexistentExe, req, {}),
                 [&done](std::exception_ptr failure, wire::DesktopActionResult) {
                     done.set_value(std::move(failure));
                 });
@@ -72,7 +72,7 @@ int main() {
             auto future = done.get_future();
             asio::co_spawn(
                 ruvia::asio_executor(controlLoop),
-                agent::runDesktopSnapshot(otherLoop, agent::ConnectionConfig{}, nonexistentExe, snapReq),
+                agent::runDesktopSnapshot(otherLoop, agent::ConnectionConfig{}, nonexistentExe, snapReq, {}),
                 [&done](std::exception_ptr failure) {
                     done.set_value(std::move(failure));
                 });
@@ -96,7 +96,7 @@ int main() {
 
             asio::co_spawn(
                 ruvia::asio_executor(toolLoop),
-                agent::runDesktopAction(toolLoop, nonexistentExe, req),
+                agent::runDesktopAction(toolLoop, nonexistentExe, req, {}),
                 [controlLoop, &done, &deliveredOnOwner, &unexpectedFailure, &actionResult](std::exception_ptr failure, wire::DesktopActionResult result) mutable {
                     auto deliver = [controlLoop, &done, &deliveredOnOwner, &unexpectedFailure, &actionResult, failure = std::move(failure), result = std::move(result)]() mutable {
                         deliveredOnOwner = controlLoop.worker().is_current();

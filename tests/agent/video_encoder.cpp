@@ -68,23 +68,23 @@ class FakeHardwareBackend final : public ultraterimal::agent::VideoEncoderBacken
         return ultraterimal::agent::VideoPixelFormat::kNv12;
     }
     bool setRate(std::uint32_t, std::uint32_t) override { return fault != Fault::kRate; }
-    std::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeTexture(ID3D11Texture2D*, std::uint64_t timestamp, bool key) override {
+    tl::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeTexture(ID3D11Texture2D*, std::uint64_t timestamp, bool key) override {
         if (!gpuMode_) {
-            return std::unexpected(ultraterimal::agent::VideoEncodeError::kGpuUnavailable);
+            return tl::unexpected(ultraterimal::agent::VideoEncodeError::kGpuUnavailable);
         }
         return produce(timestamp, key);
     }
-    std::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeYuv(std::span<const std::uint8_t>, ultraterimal::agent::VideoPixelFormat, std::uint64_t timestamp, bool key) override {
+    tl::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeYuv(std::span<const std::uint8_t>, ultraterimal::agent::VideoPixelFormat, std::uint64_t timestamp, bool key) override {
         return produce(timestamp, key);
     }
-    std::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeBgra(std::span<const std::uint8_t>, std::size_t, std::uint64_t timestamp, bool key) override {
+    tl::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> encodeBgra(std::span<const std::uint8_t>, std::size_t, std::uint64_t timestamp, bool key) override {
         return produce(timestamp, key);
     }
 
   private:
-    std::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> produce(std::uint64_t timestamp, bool key) {
+    tl::expected<ultraterimal::agent::VideoBackendFrame, ultraterimal::agent::VideoEncodeError> produce(std::uint64_t timestamp, bool key) {
         if (fault == Fault::kEncode) {
-            return std::unexpected(ultraterimal::agent::VideoEncodeError::kCodecFailure);
+            return tl::unexpected(ultraterimal::agent::VideoEncodeError::kCodecFailure);
         }
         auto frame = encoder_.encode(pixels_, 64 * 4, timestamp, key);
         require(bool(frame), "Fake hardware encode");
@@ -139,20 +139,20 @@ void testGpuRefreshRebuildAndFallback() {
         VideoBackendKind kind() const noexcept override { return inner_.kind(); }
         std::optional<VideoPixelFormat> preferredPixelFormat() const noexcept override { return inner_.preferredPixelFormat(); }
         bool setRate(std::uint32_t fps, std::uint32_t bitrate) override { return inner_.setRate(fps, bitrate); }
-        std::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* tex, std::uint64_t ts, bool key) override {
+        tl::expected<VideoBackendFrame, VideoEncodeError> encodeTexture(ID3D11Texture2D* tex, std::uint64_t ts, bool key) override {
             if (failAlways_) {
-                return std::unexpected(VideoEncodeError::kGpuUnavailable);
+                return tl::unexpected(VideoEncodeError::kGpuUnavailable);
             }
             if (failOnce_) {
                 failOnce_ = false;
-                return std::unexpected(VideoEncodeError::kGpuUnavailable);
+                return tl::unexpected(VideoEncodeError::kGpuUnavailable);
             }
             return inner_.encodeTexture(tex, ts, key);
         }
-        std::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat fmt, std::uint64_t ts, bool key) override {
+        tl::expected<VideoBackendFrame, VideoEncodeError> encodeYuv(std::span<const std::uint8_t> yuv, VideoPixelFormat fmt, std::uint64_t ts, bool key) override {
             return inner_.encodeYuv(yuv, fmt, ts, key);
         }
-        std::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t ts, bool key) override {
+        tl::expected<VideoBackendFrame, VideoEncodeError> encodeBgra(std::span<const std::uint8_t> bgra, std::size_t stride, std::uint64_t ts, bool key) override {
             return inner_.encodeBgra(bgra, stride, ts, key);
         }
 

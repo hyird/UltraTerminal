@@ -11,8 +11,8 @@
 
 #include <openssl/evp.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
 #include <ruvia/task.h>
+#include <ruvia/worker_pool.h>
 
 #include "features/native/update.runtime.h"
 
@@ -149,7 +149,7 @@ int main() {
             std::ofstream manifest(tempDir / "windows-agent.json", std::ios::binary);
             manifest << "{\"file\":\"/assets/ultraterimal-agent-1.0.70.msi\",\"version\":\"1.0.70\",\"sha256\":\"" << sha256Hex(winPayload) << "\"}";
         }
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 8}});
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 8}});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker(), tempDir)).take_value();

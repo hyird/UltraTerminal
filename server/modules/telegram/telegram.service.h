@@ -3,11 +3,11 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <ruvia/db_executor.h>
 #include <ruvia/task.h>
 
+#include "common/page.types.h"
 #include "modules/identity/identity.service.h"
 #include "modules/sessions/session.types.h"
 #include "telegram.types.h"
@@ -26,7 +26,7 @@ class TelegramService {
     ruvia::task<std::optional<ApprovalDispatch>> requestApproval(ruvia::db_executor db, UserIdentity user, std::string deviceId, bool writeControl) const;
     ruvia::task<void> deliveryFailed(ruvia::db_executor db, std::string id) const;
     ruvia::task<std::optional<std::string>> decide(ruvia::db_executor db, std::string generation, std::string id, std::int64_t telegramId, bool accept) const;
-    ruvia::task<std::vector<ApprovalInfo>> approvals(ruvia::db_executor db, UserIdentity user) const;
+    ruvia::task<IdPage<ApprovalInfo>> approvals(ruvia::db_executor db, const UserIdentity& user, std::string afterId) const;
     ruvia::task<void> cancel(ruvia::db_executor db, UserIdentity user, std::string id) const;
     static ruvia::task<bool> consumeApproval(ruvia::db_transaction& tx, const SessionRequest& request, std::int64_t revision);
 

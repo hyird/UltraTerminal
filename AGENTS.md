@@ -12,7 +12,7 @@
 
 ## 2. 技术与部署约束
 
-- Agent、共享协议、网关统一使用 C++23；网关 Web 框架使用 Ruvia（`ruvia::web`）；前端使用 React + TypeScript + Tailwind CSS + HeroUI Pro，数据库为 MariaDB。语言标准按 target 声明。
+- Agent、共享协议、网关统一使用 C++20；网关 Web 框架使用 Ruvia（`ruvia::web`）；前端使用 React + TypeScript + Tailwind CSS + HeroUI Pro，数据库为 MariaDB。语言标准按 target 声明。
 - Windows Agent 采用 LocalSystem 系统服务 + 目标会话桌面工作进程架构，支持未登录、锁屏和 UAC 桌面；安装后不创建托盘图标或常驻用户窗口。Linux x64 Agent 采用全静态 musl 单文件 + `systemd` 服务，仅提供内嵌 PTY 交互终端与跨平台文件传输（不含 Linux 桌面采集与探针）。SSH/ConPTY/PTY 均继承 Agent 服务运行账户，不做操作系统用户映射。
 - Windows 桌面采集统一使用 DXGI Desktop Duplication，不保留 WGC 或 GDI 回退；生产画面统一使用整帧视频，光标形状与位置独立传输，控制端使用本地即时光标。
 - Agent 使用 `ruvia::core` 管理生命周期；Agent ↔ Server 使用原生加密 QUIC/UDP 优先、TLS/TCP 降级，不使用 HTTP/WebSocket/WSS，不经过 CDN HTTP 代理，不建立浏览器直连 Agent 的 P2P。Agent-only 配置不构建网关或安装数据库客户端。共享协议不得暴露 Ruvia 类型。
@@ -102,7 +102,7 @@ build/                         # 构建与临时验证产物（忽略）
 - 4 空格缩进、大括号同行、控制流显式加大括号，以 `.clang-format` 为准（`ColumnLimit: 0`）。
 - 项目头用双引号，标准库与第三方头用尖括号；`.cpp` 先包含自身头，再按标准库、第三方、项目头分组；头文件须自包含。
 - 配置使用带默认值的普通聚合，由所属对象统一校验。
-- 协议热路径返回明确的状态或结果类型（`std::expected`）；配置与启动失败可抛异常，C 回调边界禁止异常逃逸。
+- 协议热路径返回明确的状态或结果类型（`tl::expected`）；配置与启动失败可抛异常，C 回调边界禁止异常逃逸。
 - TypeScript 启用严格类型检查，外部输入先校验，不使用 `any` 或强制断言掩盖契约错误。
 
 ## 5. 并发、内存与性能

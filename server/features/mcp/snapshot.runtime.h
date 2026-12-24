@@ -1,63 +1,44 @@
 #pragma once
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
-#include <ruvia/one_shot.h>
 #include <ruvia/task.h>
 
+#include "common/mailbox.h"
 #include "ultraterimal/protocol/automation.protocol.h"
 
 namespace ultraterimal::server {
+struct DesktopBudget;
 struct DesktopSnapshotWaiter {
     std::string snapshotId;
     std::string deviceId;
-    std::optional<ruvia::one_shot_completion<wire::DesktopSnapshotResult>> completion;
-    std::optional<ruvia::one_shot_receiver<wire::DesktopSnapshotResult>> receiver;
-    std::mutex mutex;
-    bool completed = false;
+    Mailbox<wire::DesktopSnapshotResult> result;
 
-    DesktopSnapshotWaiter(std::string id, std::string device, ruvia::worker_ref httpWorker)
-        : snapshotId(std::move(id)), deviceId(std::move(device)) {
-        auto [comp, recv] = ruvia::make_one_shot<wire::DesktopSnapshotResult>(std::move(httpWorker));
-        completion.emplace(std::move(comp));
-        receiver.emplace(std::move(recv));
-    }
+    DesktopSnapshotWaiter(std::string id, std::string device, ruvia::worker_ref httpWorker, std::shared_ptr<DesktopBudget> budget)
+        : snapshotId(std::move(id)), deviceId(std::move(device)), result(std::move(httpWorker)), budget_(std::move(budget)) {}
+    ~DesktopSnapshotWaiter();
 
-    void finish(wire::DesktopSnapshotResult result) {
-        std::optional<ruvia::one_shot_completion<wire::DesktopSnapshotResult>> pending;
-        {
-            std::lock_guard lock(mutex);
-            if (completed) {
-                return;
-            }
-            completed = true;
-            pending = std::move(completion);
-        }
-        if (pending && pending->valid()) {
-            (void)pending->complete(std::move(result));
-        }
-    }
-
-    void cancel() {
-        wire::DesktopSnapshotResult cancelled;
-        cancelled.set_snapshot_id(snapshotId);
-        cancelled.set_success(false);
-        cancelled.set_error(wire::DESKTOP_TOOL_ERROR_FAILED);
-        finish(std::move(cancelled));
-    }
+  private:
+    friend class DesktopSnapshotHub;
+    void finish(wire::DesktopSnapshotResult response);
+    std::shared_ptr<DesktopBudget> budget_;
+    std::size_t reserved_ = 0;
 };
 
 class DesktopSnapshotHub {
   public:
+    explicit DesktopSnapshotHub(std::shared_ptr<DesktopBudget> budget) : budget_(std::move(budget)) {}
     std::shared_ptr<DesktopSnapshotWaiter> create(const std::string& deviceId, ruvia::worker_ref httpWorker);
     bool complete(const std::string& deviceId, wire::DesktopSnapshotResult result);
-    void remove(const std::string& snapshotId);
+    void cancel(DesktopSnapshotWaiter& waiter);
 
   private:
+    std::shared_ptr<DesktopBudget> budget_;
     std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<DesktopSnapshotWaiter>> pending_;
 };

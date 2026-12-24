@@ -1,4 +1,4 @@
-// Physical browser key codes mapped to the Windows virtual keys in session.proto.
+// Physical browser key codes mapped to Windows virtual keys.
 const keys: Readonly<Record<string, number>> = {
   Backspace: 0x08,
   Tab: 0x09,

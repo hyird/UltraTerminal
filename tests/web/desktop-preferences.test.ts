@@ -3,7 +3,7 @@ import {
   loadDesktopPreferences,
   saveDesktopPreferences,
   type DesktopPreferences,
-} from "../../web/src/pages/desktop/preferences.service";
+} from "../../web/src/modules/desktop/preferences.service";
 
 function storageFixture() {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");

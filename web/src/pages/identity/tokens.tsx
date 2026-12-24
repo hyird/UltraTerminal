@@ -18,8 +18,12 @@ import {
   createToken,
   listTokens,
   revokeToken,
-} from "./identity.service";
-import type { ApiToken, CreatedApiToken, TokenScope } from "./identity.types";
+} from "../../modules/identity/identity.service";
+import type {
+  ApiToken,
+  CreatedApiToken,
+  TokenScope,
+} from "../../modules/identity/identity.types";
 
 const SCOPE_OPTIONS: {
   scope: TokenScope;

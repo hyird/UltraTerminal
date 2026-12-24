@@ -29,6 +29,7 @@
 #include <vector>
 
 #include <ruvia/asio_bridge.h>
+#include <ruvia/worker_pool.h>
 
 #include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
@@ -81,7 +82,7 @@ void forceReapChild(pid_t target) noexcept {
     }
 }
 
-void scheduleBoundedReap(ruvia::event_loop loop, pid_t target) noexcept {
+void scheduleBoundedReap(ruvia::event_loop_ref loop, pid_t target) noexcept {
     if (target <= 0) {
         return;
     }
@@ -156,7 +157,7 @@ void scheduleBoundedReap(ruvia::event_loop loop, pid_t target) noexcept {
 
 class LinuxTerminal final : public PlatformTerminal {
   public:
-    LinuxTerminal(ruvia::event_loop loop, std::string shellPath, std::vector<std::string> shellArgs, std::string homeDir)
+    LinuxTerminal(ruvia::event_loop_ref loop, std::string shellPath, std::vector<std::string> shellArgs, std::string homeDir)
         : loop_(loop), pty_(ruvia::asio_executor(loop)) {
         UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC));
         if (!master) {
@@ -365,7 +366,7 @@ class LinuxTerminal final : public PlatformTerminal {
     }
 
   private:
-    ruvia::event_loop loop_;
+    ruvia::event_loop_ref loop_;
     std::mutex mutex_;
     std::condition_variable reapCv_;
     asio::posix::stream_descriptor pty_;
@@ -379,13 +380,13 @@ class LinuxTerminal final : public PlatformTerminal {
 };
 } // namespace
 
-std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop loop) {
+std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop_ref loop) {
     auto account = resolveUserAccount();
     return std::make_unique<LinuxTerminal>(std::move(loop), std::move(account.shell), std::vector<std::string>{"-i"}, std::move(account.home));
 }
 
 TerminalDiagnostic checkLocalTerminal() {
-    ruvia::event_loop_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
+    ruvia::worker_pool loopPool({.loop_count_ = 1, .queue_capacity_ = 16, .io_policy_ = ruvia::worker_io_policy::synchronized, .blocking_pool_ = nullptr});
     auto loop = loopPool.next_loop();
     LinuxTerminal terminal(loop, "/bin/sh", {"-c", "echo ULTRATERIMAL_CONPTY_OK"}, {});
     terminal.resize(100, 30);

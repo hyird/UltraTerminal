@@ -102,26 +102,19 @@ DesktopDelivery::~DesktopDelivery() {
     }
 }
 DesktopEndpoint::DesktopEndpoint(ruvia::worker_ref ioWorker, protocol::DesktopChannelBinding binding)
-    : validator_(binding), queue_(ruvia::make_channel<std::unique_ptr<DesktopDelivery>>(std::move(ioWorker), {.capacity_ = binding.purpose == wire::DESKTOP_VIDEO ? 2u : (binding.source == protocol::ChannelSource::kBrowser ? 32u : 8u)})) {}
+    : validator_(binding), queue_(std::move(ioWorker), binding.purpose == wire::DESKTOP_VIDEO ? 2u : (binding.source == protocol::ChannelSource::kBrowser ? 32u : 8u)) {}
 ruvia::task<std::unique_ptr<DesktopDelivery>> DesktopEndpoint::receive(ruvia::stop_token stop) {
-    auto result = co_await queue_.second.receive({.stop_token_ = std::move(stop)});
-    if (!result.has_value()) {
+    auto result = co_await queue_.receive({.stop_token_ = std::move(stop)});
+    if (!result.has_value() || closed_.load(std::memory_order_acquire)) {
         co_return nullptr;
     }
     auto delivery = std::move(result).take_value();
     delivery->received_ = std::chrono::steady_clock::now();
-    if (closed_.load(std::memory_order_acquire)) {
-        delivery.reset();
-        // close() wakes the single writer; release its remaining queue before it exits.
-        while ((co_await queue_.second.receive()).has_value()) {
-        }
-        co_return nullptr;
-    }
     co_return delivery;
 }
 void DesktopEndpoint::close() {
     closed_.store(true, std::memory_order_release);
-    queue_.first.close();
+    queue_.discard();
 }
 DesktopSession::DesktopSession(ruvia::worker_ref worker, std::shared_ptr<DesktopBudget> global)
     : worker_(std::move(worker)), global_(std::move(global)) {
@@ -159,7 +152,7 @@ std::shared_ptr<DesktopEndpoint> DesktopSession::attach(const ChannelAuthorizati
     endpoints_[slot] = endpoint;
     if (std::ranges::all_of(endpoints_, [](const auto& item) { return bool(item); })) {
         for (auto& item : endpoints_) {
-            if (!item->queue_.first.send(std::unique_ptr<DesktopDelivery>(new DesktopDelivery())).accepted()) {
+            if (!item->queue_.push(std::unique_ptr<DesktopDelivery>(new DesktopDelivery()))) {
                 close(DesktopCloseReason::kReadyQueueClosed);
                 return {};
             }
@@ -275,17 +268,13 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     diagnostics_.peakPendingBytes = std::max(diagnostics_.peakPendingBytes, local_->used.load(std::memory_order_relaxed));
     const auto target = endpoints_[slot ^ 1];
     delivery->enqueued_ = std::chrono::steady_clock::now();
-    bool admitted = false;
-    if (auto first = target->queue_.first.send(std::move(delivery)); first.accepted()) {
-        admitted = true;
-    } else if (first.status() == ruvia::channel_send_status::full && ready() && !stop.stop_requested()) {
+    bool admitted = target->queue_.push(std::move(delivery));
+    if (!admitted && ready() && !stop.stop_requested()) {
         ++diagnostics_.backpressureEvents;
         const auto waitStarted = std::chrono::steady_clock::now();
-        delivery = std::move(first).take_rejected();
         delivery->enqueued_ = waitStarted;
-        const auto waited = co_await target->queue_.first.send_wait(std::move(delivery), {.stop_token_ = stop});
+        admitted = co_await target->queue_.send(std::move(delivery), {.stop_token_ = stop});
         diagnostics_.backpressureMilliseconds += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        admitted = waited.accepted();
     }
     if (!admitted) {
         close(DesktopCloseReason::kQueueClosed, origin);

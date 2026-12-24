@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <memory>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 namespace ultraterimal::agent {
 // Own one login attempt for an already paired writable desktop connection.
@@ -13,7 +13,7 @@ namespace ultraterimal::agent {
 // run() belong to the session's event loop; join run() before destroying its pool.
 class WindowsLoginBroker {
   public:
-    static std::unique_ptr<WindowsLoginBroker> create(ruvia::event_loop loop,
+    static std::unique_ptr<WindowsLoginBroker> create(ruvia::event_loop_ref loop,
                                                       std::filesystem::path credentialFile, std::uint32_t session) noexcept;
     ~WindowsLoginBroker();
     asio::awaitable<void> run();

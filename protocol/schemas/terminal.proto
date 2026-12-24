@@ -1,0 +1,7 @@
+syntax = "proto3";
+package ultraterimal.wire;
+option optimize_for = LITE_RUNTIME;
+
+message TerminalData { bytes data = 1; }
+message TerminalResize { uint32 columns = 1; uint32 rows = 2; }
+message TerminalExit { uint32 exit_code = 1; }

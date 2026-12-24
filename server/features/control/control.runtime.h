@@ -10,10 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/channel.h>
-#include <ruvia/one_shot.h>
 #include <ruvia/task.h>
 
+#include "common/mailbox.h"
 #include "ultraterimal/protocol/automation.protocol.h"
 #include "ultraterimal/protocol/file.protocol.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -22,12 +21,12 @@ namespace ultraterimal::server {
 // All access belongs to the gateway Worker, including sequence allocation and queue accounting.
 class ControlConnection {
   public:
+    static constexpr std::size_t kQueueBytes = 256 * 1024;
     explicit ControlConnection(ruvia::worker_ref worker);
     bool ready = false;
     wire::Capabilities capabilities;
     std::string agentVersion;
     std::string platform = "windows-x64";
-    bool updatePending = false;
     bool enqueue(wire::Envelope message);
     ruvia::task<std::optional<std::string>> receive(ruvia::stop_token stop);
     void close();
@@ -50,7 +49,7 @@ class ControlConnection {
   private:
     template <typename Response>
     struct PendingRequests {
-        std::unordered_map<std::uint64_t, ruvia::one_shot_completion<Response>> pending;
+        std::unordered_map<std::uint64_t, typename Mailbox<Response>::Reply> pending;
         std::uint64_t nextId = 0;
 
         template <typename BuildEnvelope>
@@ -59,17 +58,17 @@ class ControlConnection {
                 co_return std::nullopt;
             }
             const auto id = ++nextId;
-            auto [completion, receiver] = ruvia::make_one_shot<Response>(owner.worker_);
-            pending.emplace(id, std::move(completion));
+            Mailbox<Response> receiver(owner.worker_);
+            pending.emplace(id, receiver.reply());
             struct Guard {
-                std::unordered_map<std::uint64_t, ruvia::one_shot_completion<Response>>& map;
+                std::unordered_map<std::uint64_t, typename Mailbox<Response>::Reply>& map;
                 std::uint64_t id;
                 ~Guard() { map.erase(id); }
             } guard{pending, id};
             if (!owner.enqueue(build(id))) {
                 co_return std::nullopt;
             }
-            auto result = co_await receiver.wait({.timeout_ = timeout});
+            auto result = co_await receiver.receive({.timeout_ = timeout});
             if (!result.has_value()) {
                 co_return std::nullopt;
             }
@@ -104,7 +103,7 @@ class ControlConnection {
     PendingRequests<wire::ExecCommandResult> execPending_;
     PendingRequests<wire::DesktopActionResult> desktopActionPending_;
     std::deque<std::string> sentRestartOperations_;
-    std::pair<ruvia::channel_sender<std::string>, ruvia::channel_receiver<std::string>> queue_;
+    Mailbox<std::string> queue_;
     std::uint64_t sequence_ = 1; // WELCOME uses sequence 1 before the writer starts sending.
     std::size_t queuedBytes_ = 0;
 };

@@ -87,5 +87,14 @@ int main() {
     if (parseCommandLine(std::span<const std::string_view>{utf8Bad})) {
         return 16;
     }
+    const std::array narrowVersion{"--version"sv};
+    const std::array wideVersion{L"--version"sv};
+    const std::array narrowIdd{"--install-idd"sv};
+    const std::array emptyPath{"--enroll"sv, ""sv};
+    if (!parseCommandLine(narrowVersion) || parseCommandLine(narrowVersion)->command != Command::kVersion ||
+        !parseCommandLine(wideVersion) || parseCommandLine(wideVersion)->command != Command::kVersion ||
+        parseCommandLine(narrowIdd) || parseCommandLine(emptyPath)) {
+        return 17;
+    }
     std::cout << "Command validation passed\n";
 }

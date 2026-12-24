@@ -1,11 +1,12 @@
 #pragma once
-#include <expected>
 #include <optional>
 #include <string>
+#include <tl/expected.hpp>
 #include <utility>
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_transaction.h>
 #include <ruvia/task.h>
 
 #include "modules/devices/device.service.h"
@@ -16,7 +17,7 @@ namespace ultraterimal::server {
 class SessionService {
   public:
     explicit SessionService(std::string key = {}) : key_(std::move(key)) {}
-    ruvia::task<std::expected<IssuedSession, SessionFailure>> create(ruvia::db_executor db, SessionRequest request) const;
+    ruvia::task<tl::expected<IssuedSession, SessionFailure>> create(ruvia::db_executor db, SessionRequest request) const;
     ruvia::task<std::optional<ChannelAuthorization>> consumeBrowser(ruvia::db_executor db, UserIdentity user, std::string sessionId, std::string channelId, wire::ChannelPurpose purpose, std::string ticket) const;
     ruvia::task<std::optional<ChannelAuthorization>> consumeAgent(ruvia::db_executor db, DeviceIdentity device, std::string sessionId, std::string channelId, wire::ChannelPurpose purpose, std::string ticket) const;
     ruvia::task<bool> close(ruvia::db_executor db, std::string userId, std::string sessionId, SessionEnd reason) const;
@@ -29,8 +30,8 @@ class SessionService {
     ruvia::task<bool> closeForDevice(ruvia::db_executor db, DeviceIdentity device, std::string sessionId, SessionEnd reason) const;
     ruvia::task<void> disconnectDevice(ruvia::db_executor db, DeviceIdentity device) const;
     ruvia::task<std::vector<std::string>> revokeDevice(ruvia::db_executor db, std::string deviceId) const;
-    // Startup only, while holding the single-gateway database lease.
-    ruvia::task<void> recoverAfterRestart(ruvia::db_executor db) const;
+    // Startup only, inside the transaction locking the gateway lease.
+    static ruvia::task<void> recoverAfterRestart(ruvia::db_transaction& tx);
 
   private:
     ruvia::task<std::optional<ChannelAuthorization>> consume(ruvia::db_executor db, std::optional<UserIdentity> user, std::optional<DeviceIdentity> device, std::string sessionId, std::string channelId, wire::ChannelPurpose purpose, std::string ticket) const;

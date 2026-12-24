@@ -11,7 +11,7 @@ void require(bool condition) {
         throw std::runtime_error("Desktop channel invariant failed");
     }
 }
-bool rejected(const std::expected<void, DesktopMessageError>& result, DesktopMessageError error) { return !result && result.error() == error; }
+bool rejected(const tl::expected<void, DesktopMessageError>& result, DesktopMessageError error) { return !result && result.error() == error; }
 wire::Envelope envelope(std::uint64_t sequence, std::string channel = "video") {
     wire::Envelope message;
     message.set_protocol_version(kVersion);

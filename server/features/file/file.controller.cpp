@@ -4,44 +4,46 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <ruvia/http_content_length.h>
 #include <ruvia/model_json.h>
 #include <ruvia/url_encoding.h>
 
 #include "common/http.h"
 #include "common/log.h"
 #include "config/server.runtime.h"
+#include "features/control/device_dispatch.runtime.h"
+#include "features/file/file.runtime.h"
 #include "middleware/authentication.h"
 #include "ultraterimal/protocol/file.protocol.h"
 
 namespace ultraterimal::server {
 namespace {
 RUVIA_MODEL(FileEntryResponse,
-            RUVIA_REQUIRED_FIELD(name, ruvia::string),
+            RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
             RUVIA_REQUIRED_FIELD(directory, bool),
             RUVIA_REQUIRED_FIELD(size, std::uint64_t),
             RUVIA_REQUIRED_FIELD(modified_unix_seconds, std::int64_t));
 
 RUVIA_MODEL(FileListResponse,
-            RUVIA_REQUIRED_FIELD(normalized_path, ruvia::string),
-            RUVIA_REQUIRED_FIELD(parent_path, ruvia::string),
-            RUVIA_REQUIRED_FIELD(truncated, bool),
-            RUVIA_REQUIRED_FIELD(entries, ruvia::array<FileEntryResponse>));
+            RUVIA_REQUIRED_FIELD(normalized_path, ruvia::model_string),
+            RUVIA_REQUIRED_FIELD(parent_path, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(next_cursor, ruvia::model_string),
+            RUVIA_REQUIRED_FIELD(entries, ruvia::model_array<FileEntryResponse>));
 
 RUVIA_MODEL(FileStatResponse,
             RUVIA_REQUIRED_FIELD(exists, bool),
             RUVIA_REQUIRED_FIELD(directory, bool),
             RUVIA_REQUIRED_FIELD(size, std::uint64_t),
-            RUVIA_REQUIRED_FIELD(name, ruvia::string));
+            RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 
 RUVIA_MODEL(FileUploadResponse,
-            RUVIA_REQUIRED_FIELD(filename, ruvia::string),
+            RUVIA_REQUIRED_FIELD(filename, ruvia::model_string),
             RUVIA_REQUIRED_FIELD(bytes_transferred, std::uint64_t));
 
 ruvia::http_status_code fileErrorStatus(wire::FileErrorCode error) {
@@ -59,6 +61,8 @@ ruvia::http_status_code fileErrorStatus(wire::FileErrorCode error) {
         return ruvia::http_status::conflict;
     case wire::FILE_ERROR_LIMIT_EXCEEDED:
         return ruvia::http_status::content_too_large;
+    case wire::FILE_ERROR_BUSY:
+        return ruvia::http_status::too_many_requests;
     default:
         return ruvia::http_status::internal_server_error;
     }
@@ -82,6 +86,8 @@ std::string_view fileErrorMessage(wire::FileErrorCode error) {
         return "目标路径不是目录";
     case wire::FILE_ERROR_LIMIT_EXCEEDED:
         return "目录文件数或总大小超过打包上限";
+    case wire::FILE_ERROR_BUSY:
+        return "设备文件服务繁忙";
     case wire::FILE_ERROR_CANCELLED:
         return "文件传输已取消";
     default:
@@ -104,52 +110,59 @@ std::string safeAsciiFallbackName(std::string_view filename) {
 
 ruvia::http_response fileOpenErrorResponse(ruvia::context& context, const FileSessionOpenResult& opened) {
     switch (opened.status) {
-    case FileSessionOpenStatus::kTooManyTransfers:
-        return context.error({.status_ = ruvia::http_status::too_many_requests, .code_ = "too_many_transfers", .message_ = "并发文件传输数已达上限"});
+    case FileSessionOpenStatus::kDeviceBusy:
+        return context.error_response({.status_ = ruvia::http_status::too_many_requests, .code_ = "transfer_busy", .message_ = "设备文件传输资源繁忙"});
+    case FileSessionOpenStatus::kDispatchFailed:
+        return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "设备调度暂不可用"});
     case FileSessionOpenStatus::kDeviceUnavailable:
-        return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
+        return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
     case FileSessionOpenStatus::kTimeout:
-        return context.error({.status_ = ruvia::http_status::gateway_timeout, .code_ = "transfer_timeout", .message_ = "等待设备建立文件传输连接超时"});
+        return context.error_response({.status_ = ruvia::http_status::gateway_timeout, .code_ = "transfer_timeout", .message_ = "等待设备建立文件传输连接超时"});
     case FileSessionOpenStatus::kAborted:
-        return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "设备连接中断"});
+        return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "设备连接中断"});
     case FileSessionOpenStatus::kProtocolError:
-        return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
+        return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
     case FileSessionOpenStatus::kAgentError:
-        return context.error({.status_ = fileErrorStatus(opened.agentError), .code_ = protocol::fileErrorCodeName(opened.agentError), .message_ = fileErrorMessage(opened.agentError)});
+        return context.error_response({.status_ = fileErrorStatus(opened.agentError), .code_ = protocol::fileErrorCodeName(opened.agentError), .message_ = fileErrorMessage(opened.agentError)});
     case FileSessionOpenStatus::kOk:
         break;
     }
-    return context.error({.status_ = ruvia::http_status::internal_server_error, .code_ = "transfer_failed", .message_ = "文件传输启动失败"});
+    return context.error_response({.status_ = ruvia::http_status::internal_server_error, .code_ = "transfer_failed", .message_ = "文件传输启动失败"});
 }
 } // namespace
 
 ruvia::task<ruvia::http_response> FileController::list(ruvia::context& context) {
     const auto deviceId = std::string(context.request().query("device_id").value_or(""));
     const auto sessionId = std::string(context.request().query("session_id").value_or(""));
-    const auto path = std::string(context.request().query("path").value_or(""));
-    if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !protocol::validFilePathText(path, true)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"});
+    wire::FileListRequest req;
+    req.set_path(std::string(context.request().query("path").value_or("")));
+    req.set_after(std::string(context.request().query("after").value_or("")));
+    if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !protocol::validFilePathText(req.path(), true) || !protocol::validFileListCursor(req.after())) {
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id, path or after"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto& user = context.state().get<UserIdentity>();
     if (!(co_await runtime.sessions.authorizeDesktopFileTransfer(ruvia::db(context), user, deviceId, sessionId, false))) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能访问文件"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能访问文件"});
     }
 
-    wire::FileListRequest req;
-    req.set_path(path);
     const auto result = co_await requestDeviceFileList(context.worker(), runtime, deviceId, std::move(req));
     if (!result) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
+        if (result.error() != DispatchError::kUnavailable) {
+            co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "设备调度或响应失败"});
+        }
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
     }
     if (!result->success()) {
-        co_return context.error({.status_ = fileErrorStatus(result->error()), .code_ = protocol::fileErrorCodeName(result->error()), .message_ = fileErrorMessage(result->error())});
+        co_return context.error_response({.status_ = fileErrorStatus(result->error()), .code_ = protocol::fileErrorCodeName(result->error()), .message_ = fileErrorMessage(result->error())});
     }
 
     FileListResponse response;
     response.set<"normalized_path">(result->normalized_path());
     response.set<"parent_path">(result->parent_path());
-    response.set<"truncated">(result->truncated());
+    if (!result->next_cursor().empty()) {
+        response.set<"next_cursor">(result->next_cursor());
+    }
     auto& entries = response.ensure<"entries">();
     entries.reserve(static_cast<std::size_t>(result->entries_size()));
     for (const auto& item : result->entries()) {
@@ -168,22 +181,25 @@ ruvia::task<ruvia::http_response> FileController::stat(ruvia::context& context) 
     const auto sessionId = std::string(context.request().query("session_id").value_or(""));
     const auto path = std::string(context.request().query("path").value_or(""));
     if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !protocol::validFilePathText(path, false)) {
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto& user = context.state().get<UserIdentity>();
     if (!(co_await runtime.sessions.authorizeDesktopFileTransfer(ruvia::db(context), user, deviceId, sessionId, false))) {
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能访问文件"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能访问文件"});
     }
 
     wire::FileStatRequest req;
     req.set_path(path);
     const auto result = co_await requestDeviceFileStat(context.worker(), runtime, deviceId, std::move(req));
     if (!result) {
-        co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
+        if (result.error() != DispatchError::kUnavailable) {
+            co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "设备调度或响应失败"});
+        }
+        co_return context.error_response({.status_ = ruvia::http_status::conflict, .code_ = "device_unavailable", .message_ = "设备离线或当前 Agent 版本不支持文件传输"});
     }
     if (!result->success()) {
-        co_return context.error({.status_ = fileErrorStatus(result->error()), .code_ = protocol::fileErrorCodeName(result->error()), .message_ = fileErrorMessage(result->error())});
+        co_return context.error_response({.status_ = fileErrorStatus(result->error()), .code_ = protocol::fileErrorCodeName(result->error()), .message_ = fileErrorMessage(result->error())});
     }
 
     FileStatResponse response;
@@ -199,13 +215,13 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
     const auto sessionId = std::string(context.request().query("session_id").value_or(""));
     const auto path = std::string(context.request().query("path").value_or(""));
     if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !protocol::validFilePathText(path, false)) {
-        context.respond(context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"}));
+        context.respond(context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"}));
         co_return;
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto& user = context.state().get<UserIdentity>();
     if (!(co_await runtime.sessions.authorizeDesktopFileTransfer(ruvia::db(context), user, deviceId, sessionId, false))) {
-        context.respond(context.error({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能下载文件"}));
+        context.respond(context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的远程桌面会话才能下载文件"}));
         co_return;
     }
 
@@ -235,10 +251,12 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
         co_return;
     }
 
-    std::uint64_t totalWritten = 0;
+    std::uint64_t received = 0;
+    std::string finalChunk;
     while (!writer.aborted()) {
-        auto nextRaw = co_await bridge->toHttp.second.receive({.timeout_ = std::chrono::seconds(60), .stop_token_ = context.stop_token()});
+        auto nextRaw = co_await bridge->toHttp.receive({.timeout_ = std::chrono::seconds(60), .stop_token_ = context.stop_token()});
         if (!nextRaw.has_value()) {
+            co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.download", false, "transfer_aborted");
             throw std::runtime_error("file_download_interrupted");
         }
         auto frame = protocol::decodeFileTransferFrame(nextRaw.value());
@@ -246,13 +264,18 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
             throw std::runtime_error("file_download_protocol_error");
         }
         if (frame->has_chunk()) {
-            if (!frame->chunk().data().empty()) {
-                const auto chunkBytes = frame->chunk().data().size();
-                if (!contentLength.empty() && totalWritten + chunkBytes > meta.size()) {
-                    throw std::runtime_error("file_download_length_exceeded");
-                }
+            const auto chunkBytes = frame->chunk().data().size();
+            if (chunkBytes > (meta.archive_zip() ? std::numeric_limits<std::uint64_t>::max() : meta.size()) - received) {
+                co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.download", false, "size_mismatch");
+                throw std::runtime_error("file_download_length_exceeded");
+            }
+            received += chunkBytes;
+            // A Content-Length client considers the last byte a successful
+            // download. Keep at most one chunk until the Agent confirms EOF.
+            if (!meta.archive_zip() && received == meta.size()) {
+                finalChunk = std::move(*frame->mutable_chunk()->mutable_data());
+            } else {
                 co_await writer.write(std::move(*frame->mutable_chunk()->mutable_data()));
-                totalWritten += chunkBytes;
             }
         } else if (frame->has_finish()) {
             if (!frame->finish().success()) {
@@ -260,12 +283,17 @@ ruvia::task<void> FileController::download(ruvia::context& context) {
                 co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.download", false, std::string(protocol::fileErrorCodeName(frame->finish().error())));
                 throw std::runtime_error("file_download_agent_error");
             }
-            if (!contentLength.empty() && totalWritten != meta.size()) {
+            if (received != frame->finish().bytes_transferred() || (!meta.archive_zip() && received != meta.size())) {
                 co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.download", false, "size_mismatch");
                 throw std::runtime_error("file_download_length_mismatch");
             }
-            co_await writer.finish();
+            // Audit the verified device read before completing HTTP. A client
+            // closing after the last byte cancels request-scoped DB operations.
             co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.download", true, meta.archive_zip() ? "zip" : "file");
+            if (!finalChunk.empty()) {
+                co_await writer.write(std::move(finalChunk));
+            }
+            co_await writer.finish();
             log::info("file_download_completed device_id={} user_id={} zip={} bytes={}", deviceId, user.id, meta.archive_zip(), frame->finish().bytes_transferred());
             co_return;
         } else {
@@ -281,19 +309,13 @@ ruvia::task<ruvia::http_response> FileController::upload(ruvia::context& context
     const bool overwrite = context.request().query("overwrite").value_or("0") == "1";
     if (deviceId.empty() || deviceId.size() > 128 || sessionId.empty() || sessionId.size() > 128 || !protocol::validFilePathText(path, false)) {
         co_await discardRejectedBody(context);
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"});
-    }
-    if (const auto lenHeader = context.request().header("content-length")) {
-        if (const auto declared = ruvia::parse_http_content_length(*lenHeader); declared && *declared > protocol::kMaximumArchiveBytes) {
-            co_await discardRejectedBody(context);
-            co_return context.error({.status_ = ruvia::http_status::content_too_large, .code_ = "limit_exceeded", .message_ = "上传文件大小超过上限"});
-        }
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_request", .message_ = "Invalid device_id, session_id or path"});
     }
     auto& runtime = context.worker_state<ServerRuntime>();
     const auto& user = context.state().get<UserIdentity>();
     if (!(co_await runtime.sessions.authorizeDesktopFileTransfer(ruvia::db(context), user, deviceId, sessionId, true))) {
         co_await discardRejectedBody(context);
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的可控制远程桌面会话才能上传文件"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "forbidden", .message_ = "需要有效的可控制远程桌面会话才能上传文件"});
     }
 
     auto opened = co_await openFileTransferSession(context.worker(), runtime, deviceId, wire::FileTransferStart::UPLOAD, path, overwrite, context.stop_token(), std::chrono::seconds(15));
@@ -313,27 +335,27 @@ ruvia::task<ruvia::http_response> FileController::upload(ruvia::context& context
             break;
         }
         const auto bytes = *piece;
-        if (bytes.size() > protocol::kMaximumArchiveBytes - totalSent) {
+        if (bytes.size() > std::numeric_limits<std::uint64_t>::max() - totalSent) {
             co_await discardRejectedBody(context);
-            co_return context.error({.status_ = ruvia::http_status::content_too_large, .code_ = "limit_exceeded", .message_ = "上传文件大小超过上限"});
+            co_return context.error_response({.status_ = ruvia::http_status::content_too_large, .code_ = "limit_exceeded", .message_ = "上传文件大小超过上限"});
         }
         std::size_t offset = 0;
         while (offset < bytes.size()) {
             const std::size_t take = std::min(protocol::kFileTransferChunkBytes, bytes.size() - offset);
             wire::FileTransferFrame chunk;
             chunk.mutable_chunk()->set_data(reinterpret_cast<const char*>(bytes.data() + offset), take);
-            const auto sent = co_await bridge->toAgent->first.send_wait(chunk.SerializeAsString(), {.timeout_ = std::chrono::seconds(60), .stop_token_ = context.stop_token()});
-            if (!sent.accepted()) {
+            const auto sent = co_await bridge->toAgent->send(chunk.SerializeAsString(), {.timeout_ = std::chrono::seconds(60), .stop_token_ = context.stop_token()});
+            if (!sent) {
                 co_await discardRejectedBody(context);
                 // Agent may have sent an error finish frame before closing.
-                auto errRaw = co_await bridge->toHttp.second.receive({.timeout_ = std::chrono::seconds(2), .stop_token_ = context.stop_token()});
+                auto errRaw = co_await bridge->toHttp.receive({.timeout_ = std::chrono::seconds(2), .stop_token_ = context.stop_token()});
                 if (errRaw.has_value()) {
                     if (const auto errFrame = protocol::decodeFileTransferFrame(errRaw.value()); errFrame && errFrame->has_finish()) {
                         const auto err = errFrame->finish().error();
-                        co_return context.error({.status_ = fileErrorStatus(err), .code_ = protocol::fileErrorCodeName(err), .message_ = fileErrorMessage(err)});
+                        co_return context.error_response({.status_ = fileErrorStatus(err), .code_ = protocol::fileErrorCodeName(err), .message_ = fileErrorMessage(err)});
                     }
                 }
-                co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "文件上传中断"});
+                co_return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "文件上传中断"});
             }
             offset += take;
             totalSent += take;
@@ -343,24 +365,28 @@ ruvia::task<ruvia::http_response> FileController::upload(ruvia::context& context
     wire::FileTransferFrame done;
     done.mutable_finish()->set_success(true);
     done.mutable_finish()->set_bytes_transferred(totalSent);
-    if (!(co_await bridge->toAgent->first.send_wait(done.SerializeAsString(), {.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()})).accepted()) {
-        co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "文件上传确认失败"});
+    if (!(co_await bridge->toAgent->send(done.SerializeAsString(), {.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()}))) {
+        co_return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "文件上传确认失败"});
     }
 
-    auto finalRaw = co_await bridge->toHttp.second.receive({.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()});
+    auto finalRaw = co_await bridge->toHttp.receive({.timeout_ = std::chrono::seconds(30), .stop_token_ = context.stop_token()});
     if (!finalRaw.has_value()) {
-        co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "等待设备落盘确认失败"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "transfer_aborted", .message_ = "等待设备落盘确认失败"});
     }
     const auto finalFrame = protocol::decodeFileTransferFrame(finalRaw.value());
     if (!finalFrame || !finalFrame->has_finish()) {
-        co_return context.error({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "文件传输协议错误"});
     }
     if (!finalFrame->finish().success()) {
         const auto err = finalFrame->finish().error();
         co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.upload", false, std::string(protocol::fileErrorCodeName(err)));
-        co_return context.error({.status_ = fileErrorStatus(err), .code_ = protocol::fileErrorCodeName(err), .message_ = fileErrorMessage(err)});
+        co_return context.error_response({.status_ = fileErrorStatus(err), .code_ = protocol::fileErrorCodeName(err), .message_ = fileErrorMessage(err)});
     }
 
+    if (finalFrame->finish().bytes_transferred() != totalSent) {
+        co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.upload", false, "size_mismatch");
+        co_return context.error_response({.status_ = ruvia::http_status::bad_gateway, .code_ = "protocol_error", .message_ = "设备确认的文件大小与上传大小不符"});
+    }
     co_await runtime.sessions.auditFileTransfer(ruvia::db(context), user.id, deviceId, sessionId, "file.upload", true, overwrite ? "overwrite" : "create");
     log::info("file_upload_completed device_id={} user_id={} bytes={}", deviceId, user.id, finalFrame->finish().bytes_transferred());
     FileUploadResponse response;

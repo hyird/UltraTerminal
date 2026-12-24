@@ -9,7 +9,7 @@ import {
 import { Avatar, Button, Chip, Dropdown, Label, toast } from "@heroui/react";
 import { Sidebar } from "@heroui-pro/react";
 import { useAuth } from "../store/auth";
-import { useDesktops } from "../store/desktops";
+import { useSessions } from "../store/sessions";
 import { failureText } from "../components/form";
 import { navigation } from "./navigation";
 
@@ -35,7 +35,7 @@ function SidebarContents({
 }) {
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
-  const { entries } = useDesktops();
+  const { entries } = useSessions();
   const administration =
     user?.role === "admin" && pathname.startsWith("/console/");
   return (

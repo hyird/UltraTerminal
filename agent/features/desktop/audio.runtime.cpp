@@ -14,8 +14,8 @@
 #include <windows.h>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/channel.h>
 #include <ruvia/task.h>
+#include <ruvia/worker_signal.h>
 
 #include "audio.protocol.h"
 #include "audio_codec.transport.h"
@@ -59,9 +59,9 @@ wire::AudioConfig makeAudioConfig(bool available) {
 
 } // namespace
 
-struct DesktopAudioRuntime::State {
-    ruvia::event_loop loop;
-    std::pair<ruvia::channel_sender<bool>, ruvia::channel_receiver<bool>> wake;
+struct DesktopAudioRuntime::State : std::enable_shared_from_this<State> {
+    ruvia::event_loop_ref loop;
+    ruvia::worker_signal wake;
     HANDLE stopEvent = nullptr;
     HANDLE controlEvent = nullptr;
     std::mutex mutex;
@@ -75,13 +75,15 @@ struct DesktopAudioRuntime::State {
     std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
     std::uint64_t lastTimestampUs = 0;
 
-    explicit State(ruvia::event_loop owner)
-        : loop(std::move(owner)), wake(ruvia::make_channel<bool>(loop.worker(), {.capacity_ = 1})),
+    explicit State(ruvia::event_loop_ref owner)
+        : loop(std::move(owner)), wake(loop.worker()),
           stopEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
           controlEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
 
     ~State() {
-        stopAll();
+        if (thread.joinable()) {
+            thread.join();
+        }
         if (controlEvent) {
             CloseHandle(controlEvent);
             controlEvent = nullptr;
@@ -93,21 +95,30 @@ struct DesktopAudioRuntime::State {
     }
 
     void signalWake() noexcept {
-        (void)wake.first.send(true);
+        (void)loop.worker().defer_completion([weak = weak_from_this()] {
+            if (const auto self = weak.lock()) {
+                self->wake.notify();
+            }
+        });
     }
 
     void publishConfig(bool available) {
+        bool notify;
         {
             std::lock_guard lock(mutex);
             if (stopped || !captureEnabled.load(std::memory_order_acquire)) {
                 return;
             }
+            notify = !pendingConfig && frames.empty();
             pendingConfig = makeAudioConfig(available);
         }
-        signalWake();
+        if (notify) {
+            signalWake();
+        }
     }
 
     void publishFrame(wire::AudioFrame frame) {
+        bool notify;
         {
             std::lock_guard lock(mutex);
             if (stopped || !captureEnabled.load(std::memory_order_acquire)) {
@@ -116,9 +127,12 @@ struct DesktopAudioRuntime::State {
             while (frames.size() >= kMaxBufferedAudioFrames) {
                 frames.pop_front();
             }
+            notify = !pendingConfig && frames.empty();
             frames.push_back(std::move(frame));
         }
-        signalWake();
+        if (notify) {
+            signalWake();
+        }
     }
 
     std::uint64_t nextTimestamp(bool resetToWallClock) noexcept {
@@ -153,9 +167,12 @@ struct DesktopAudioRuntime::State {
 
     void runCapture() noexcept {
         struct RunningGuard {
-            std::atomic_bool& running;
-            ~RunningGuard() { running.store(false, std::memory_order_release); }
-        } runningGuard{threadRunning};
+            State& state;
+            ~RunningGuard() {
+                state.threadRunning.store(false, std::memory_order_release);
+                state.signalWake();
+            }
+        } runningGuard{*this};
         try {
             ComApartmentGuard com;
             WindowsAudioCapture capture;
@@ -321,9 +338,7 @@ struct DesktopAudioRuntime::State {
                     co_return update;
                 }
             }
-            if (!(co_await self->wake.second.receive()).has_value()) {
-                co_return std::nullopt;
-            }
+            co_await self->wake.wait();
         }
     }
 
@@ -342,20 +357,20 @@ struct DesktopAudioRuntime::State {
         if (controlEvent) {
             SetEvent(controlEvent);
         }
-        if (thread.joinable()) {
-            // Avoid blocking the event-loop worker if COM/WASAPI teardown takes a moment;
-            // the thread holds its own shared_ptr<State> and cleans up on exit.
-            if (loop.worker().is_current() && threadRunning.load(std::memory_order_acquire)) {
-                thread.detach();
-            } else {
-                thread.join();
-            }
+        wake.notify();
+    }
+
+    ruvia::task<void> join() {
+        while (threadRunning.load(std::memory_order_acquire)) {
+            co_await wake.wait();
         }
-        wake.first.close();
+        if (thread.joinable()) {
+            thread.join();
+        }
     }
 };
 
-DesktopAudioRuntime::DesktopAudioRuntime(ruvia::event_loop loop) : state_(std::make_shared<State>(std::move(loop))) {}
+DesktopAudioRuntime::DesktopAudioRuntime(ruvia::event_loop_ref loop) : state_(std::make_shared<State>(std::move(loop))) {}
 DesktopAudioRuntime::~DesktopAudioRuntime() { stop(); }
 
 void DesktopAudioRuntime::setEnabled(bool enabled) {
@@ -383,13 +398,22 @@ void DesktopAudioRuntime::setEnabled(bool enabled) {
             ResetEvent(state_->stopEvent);
         }
         state_->threadRunning.store(true, std::memory_order_release);
-        state_->thread = std::thread([state = state_] { state->runCapture(); });
+        try {
+            state_->thread = std::thread([state = state_.get()] { state->runCapture(); });
+        } catch (...) {
+            state_->threadRunning.store(false, std::memory_order_release);
+            throw;
+        }
     } else if (state_->controlEvent) {
         SetEvent(state_->controlEvent);
     }
 }
 
 void DesktopAudioRuntime::stop() { state_->stopAll(); }
+asio::awaitable<void> DesktopAudioRuntime::shutdown() {
+    stop();
+    return ruvia::as_awaitable(state_->join());
+}
 
 asio::awaitable<std::optional<DesktopAudioUpdate>> DesktopAudioRuntime::next() {
     return ruvia::as_awaitable(State::next(state_));

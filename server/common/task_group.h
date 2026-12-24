@@ -3,13 +3,13 @@
 #include <exception>
 
 #include <ruvia/task.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
 #include <ruvia/worker_ref.h>
 
 namespace ultraterimal::server {
 template <typename Body, typename OnError>
-ruvia::task<void> runTaskScope(const ruvia::worker_ref& worker, Body body, OnError onError) {
-    ruvia::task_scope scope(worker);
+ruvia::task<void> runTaskGroup(const ruvia::worker_ref& worker, Body body, OnError onError) {
+    ruvia::task_group scope(worker);
     std::exception_ptr bodyFailure;
     try {
         co_await body(scope);

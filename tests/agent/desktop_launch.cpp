@@ -12,7 +12,7 @@
 #include <system_error>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "platform/windows/desktop_launch.transport.h"
 #include "platform/windows/pipe.transport.h"
@@ -34,7 +34,7 @@ void reject(F&& action) {
     }
     require(rejected, "Invalid launch accepted");
 }
-asio::awaitable<void> exercise(ruvia::event_loop loop, std::filesystem::path executable) {
+asio::awaitable<void> exercise(ruvia::event_loop_ref loop, std::filesystem::path executable) {
     DWORD session = 0;
     require(ProcessIdToSessionId(GetCurrentProcessId(), &session) && session, "Interactive session required");
     reject([] { agent::DesktopIdentity invalid(0); });

@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <ctime>
@@ -18,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "platform/file_list.protocol.h"
 #include "platform/linux/posix.transport.h"
 #include "platform/platform.transport.h"
 #include "platform/zip.protocol.h"
@@ -149,7 +149,7 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
     const std::string_view rawPath = request.path().empty() ? std::string_view{"/"} : std::string_view{request.path()};
     std::string normalized;
     std::string parent;
-    if (!normalizePosixPath(rawPath, normalized, parent)) {
+    if (!protocol::validFileListCursor(request.after()) || !protocol::validUtf8(rawPath) || !normalizePosixPath(rawPath, normalized, parent)) {
         result.set_success(false);
         result.set_error(wire::FILE_ERROR_INVALID_PATH);
         return result;
@@ -176,14 +176,7 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
         return result;
     }
 
-    struct RawEntry {
-        std::string name;
-        std::string sortKey;
-        bool directory = false;
-        std::uint64_t size = 0;
-        std::int64_t modified = 0;
-    };
-    std::vector<RawEntry> entries;
+    FileListPage page(request, std::move(normalized), std::move(parent));
     while (true) {
         errno = 0;
         dirent* ent = ::readdir(dir.dir);
@@ -196,7 +189,7 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
             break;
         }
         const std::string_view nameView(ent->d_name);
-        if (nameView == "." || nameView == ".." || nameView.empty() || nameView.size() > 512 || !validUtf8(nameView)) {
+        if (!protocol::validFileListName(nameView)) {
             continue;
         }
         struct stat st{};
@@ -204,50 +197,10 @@ wire::FileListResult listPlatformFiles(const wire::FileListRequest& request) {
             ::fstatat(dirFd.get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
-        RawEntry item;
-        item.name = std::string(nameView);
-        item.sortKey = item.name;
-        std::transform(item.sortKey.begin(), item.sortKey.end(), item.sortKey.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        item.directory = S_ISDIR(st.st_mode);
-        if (!item.directory && S_ISREG(st.st_mode) && st.st_size > 0) {
-            item.size = static_cast<std::uint64_t>(st.st_size);
-        }
-        item.modified = static_cast<std::int64_t>(st.st_mtime);
-        entries.push_back(std::move(item));
-        if (entries.size() >= protocol::kMaximumFileListEntries * 4) {
-            result.set_truncated(true);
-            break;
-        }
+        const auto size = S_ISREG(st.st_mode) && st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+        page.add(nameView, S_ISDIR(st.st_mode), size, static_cast<std::int64_t>(st.st_mtime));
     }
-
-    std::sort(entries.begin(), entries.end(), [](const RawEntry& a, const RawEntry& b) {
-        if (a.directory != b.directory) {
-            return a.directory;
-        }
-        return a.sortKey < b.sortKey;
-    });
-
-    result.set_success(true);
-    result.set_error(wire::FILE_ERROR_NONE);
-    result.set_normalized_path(normalized);
-    result.set_parent_path(parent);
-
-    std::size_t estimatedBytes = normalized.size() + parent.size() + 64;
-    for (const auto& item : entries) {
-        const std::size_t entryBytes = item.name.size() + 36;
-        if (static_cast<std::size_t>(result.entries_size()) >= protocol::kMaximumFileListEntries ||
-            estimatedBytes + entryBytes > protocol::kMaximumFileListControlBytes) {
-            result.set_truncated(true);
-            break;
-        }
-        auto* out = result.add_entries();
-        out->set_name(item.name);
-        out->set_directory(item.directory);
-        out->set_size(item.size);
-        out->set_modified_unix_seconds(item.modified);
-        estimatedBytes += entryBytes;
-    }
-    return result;
+    return page.finish();
 }
 
 wire::FileStatResult statPlatformFile(const wire::FileStatRequest& request) {
@@ -402,7 +355,7 @@ struct FileDownloadStream::State {
                 break;
             }
             const std::string_view nameView(ent->d_name);
-            if (nameView == "." || nameView == ".." || nameView.empty() || !validUtf8(nameView)) {
+            if (nameView == "." || nameView == ".." || nameView.empty() || !protocol::validUtf8(nameView)) {
                 continue;
             }
             struct stat st{};
@@ -497,15 +450,15 @@ std::uint64_t FileDownloadStream::declaredSize() const noexcept { return state_-
 bool FileDownloadStream::isArchiveZip() const noexcept { return state_->archiveZip; }
 std::uint64_t FileDownloadStream::bytesProduced() const noexcept { return state_->bytesProduced; }
 
-std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDownloadStream::open(std::string_view utf8Path) {
+tl::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDownloadStream::open(std::string_view utf8Path) {
     std::string normalized;
     std::string parent;
     if (!normalizePosixPath(utf8Path, normalized, parent)) {
-        return std::unexpected(wire::FILE_ERROR_INVALID_PATH);
+        return tl::unexpected(wire::FILE_ERROR_INVALID_PATH);
     }
     struct stat st{};
     if (::stat(normalized.c_str(), &st) != 0) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
 
     auto state = std::make_unique<State>();
@@ -513,11 +466,11 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
     if (S_ISDIR(st.st_mode)) {
         UniqueFd rootDir(::open(normalized.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!rootDir) {
-            return std::unexpected(mapErrno(errno));
+            return tl::unexpected(mapErrno(errno));
         }
         const auto check = state->enqueueDirectoryChildren(std::make_shared<UniqueFd>(std::move(rootDir)), leaf, 0);
         if (check != wire::FILE_ERROR_NONE) {
-            return std::unexpected(check);
+            return tl::unexpected(check);
         }
         state->filename = leaf + ".zip";
         state->declaredSize = 0;
@@ -525,19 +478,19 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
         return std::unique_ptr<FileDownloadStream>(new FileDownloadStream(std::move(state)));
     }
     if (!S_ISREG(st.st_mode)) {
-        return std::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
+        return tl::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
     }
 
     UniqueFd opened(::open(normalized.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     if (!opened) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
     struct stat openedStat{};
     if (::fstat(opened.get(), &openedStat) != 0) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
     if (!S_ISREG(openedStat.st_mode)) {
-        return std::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
+        return tl::unexpected(wire::FILE_ERROR_PERMISSION_DENIED);
     }
     const int flags = ::fcntl(opened.get(), F_GETFL, 0);
     if (flags >= 0) {
@@ -550,7 +503,7 @@ std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> FileDown
     return std::unique_ptr<FileDownloadStream>(new FileDownloadStream(std::move(state)));
 }
 
-std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(std::size_t maxBytes) {
+tl::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(std::size_t maxBytes) {
     if (maxBytes == 0 || maxBytes > protocol::kFileTransferChunkBytes) {
         maxBytes = protocol::kFileTransferChunkBytes;
     }
@@ -558,24 +511,16 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
         if (state_->finished || !state_->singleFile) {
             return std::string{};
         }
-        wire::FileErrorCode readError = wire::FILE_ERROR_NONE;
-        std::size_t bytesRead = 0;
-        std::string chunk;
-        chunk.resize_and_overwrite(maxBytes, [&](char* dst, std::size_t n) noexcept -> std::size_t {
-            ssize_t count = -1;
-            do {
-                count = ::read(state_->singleFile.get(), dst, n);
-            } while (count < 0 && errno == EINTR);
-            if (count < 0) {
-                readError = mapErrno(errno);
-                return 0;
-            }
-            bytesRead = static_cast<std::size_t>(count);
-            return bytesRead;
-        });
-        if (readError != wire::FILE_ERROR_NONE) {
-            return std::unexpected(readError);
+        std::string chunk(maxBytes, '\0');
+        ssize_t count;
+        do {
+            count = ::read(state_->singleFile.get(), chunk.data(), chunk.size());
+        } while (count < 0 && errno == EINTR);
+        if (count < 0) {
+            return tl::unexpected(mapErrno(errno));
         }
+        const auto bytesRead = static_cast<std::size_t>(count);
+        chunk.resize(bytesRead);
         if (bytesRead == 0) {
             state_->finished = true;
             state_->singleFile.reset();
@@ -587,7 +532,7 @@ std::expected<std::string, wire::FileErrorCode> FileDownloadStream::readChunk(st
 
     const auto err = state_->advanceZip(maxBytes);
     if (err != wire::FILE_ERROR_NONE) {
-        return std::unexpected(err);
+        return tl::unexpected(err);
     }
     std::string chunk = state_->zip.takeChunk(maxBytes);
     state_->bytesProduced += chunk.size();
@@ -618,44 +563,44 @@ FileUploadSink::~FileUploadSink() = default;
 const std::string& FileUploadSink::filename() const noexcept { return state_->filename; }
 std::uint64_t FileUploadSink::bytesWritten() const noexcept { return state_->bytesWritten; }
 
-std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSink::open(std::string_view utf8Path, bool overwrite) {
+tl::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> FileUploadSink::open(std::string_view utf8Path, bool overwrite) {
     std::string normalized;
     std::string parent;
     if (!normalizePosixPath(utf8Path, normalized, parent)) {
-        return std::unexpected(wire::FILE_ERROR_INVALID_PATH);
+        return tl::unexpected(wire::FILE_ERROR_INVALID_PATH);
     }
     if (normalized == "/") {
-        return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
+        return tl::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
     }
 
     const std::string parentDirPath = posixParentDir(normalized);
     const std::string leaf = posixFilename(normalized);
     UniqueFd parentDir(::open(parentDirPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!parentDir) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
 
     mode_t createMode = 0644;
     struct stat targetStat{};
     if (::fstatat(parentDir.get(), leaf.c_str(), &targetStat, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISDIR(targetStat.st_mode)) {
-            return std::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
+            return tl::unexpected(wire::FILE_ERROR_IS_DIRECTORY);
         }
         if (!overwrite) {
-            return std::unexpected(wire::FILE_ERROR_ALREADY_EXISTS);
+            return tl::unexpected(wire::FILE_ERROR_ALREADY_EXISTS);
         }
         if (S_ISREG(targetStat.st_mode)) {
             createMode = targetStat.st_mode & 0777;
         }
     } else if (errno != ENOENT) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
 
     const auto nonce = nextUploadNonce.fetch_add(1, std::memory_order_relaxed);
     const std::string tempName = ".utpart." + std::to_string(::getpid()) + "." + std::to_string(nonce);
     UniqueFd file(::openat(parentDir.get(), tempName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, createMode));
     if (!file) {
-        return std::unexpected(mapErrno(errno));
+        return tl::unexpected(mapErrno(errno));
     }
 
     auto state = std::make_unique<State>();

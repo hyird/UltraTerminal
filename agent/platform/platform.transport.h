@@ -2,7 +2,6 @@
 #include <asio/awaitable.hpp>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -10,8 +9,9 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/stop_token.h>
 
 #include "ultraterimal/protocol/file.protocol.h"
@@ -39,7 +39,7 @@ inline std::string_view platformName() noexcept {
 
 class PlatformTerminal {
   public:
-    static std::unique_ptr<PlatformTerminal> spawn(ruvia::event_loop loop);
+    static std::unique_ptr<PlatformTerminal> spawn(ruvia::event_loop_ref loop);
     virtual ~PlatformTerminal() = default;
     virtual asio::awaitable<std::string> read() = 0;
     virtual asio::awaitable<void> write(std::string bytes) = 0;
@@ -80,7 +80,7 @@ wire::ExecCommandResult runPlatformExec(const wire::ExecCommandRequest& request,
 
 class FileDownloadStream {
   public:
-    static std::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> open(std::string_view utf8Path);
+    static tl::expected<std::unique_ptr<FileDownloadStream>, wire::FileErrorCode> open(std::string_view utf8Path);
     ~FileDownloadStream();
     FileDownloadStream(const FileDownloadStream&) = delete;
     FileDownloadStream& operator=(const FileDownloadStream&) = delete;
@@ -89,7 +89,7 @@ class FileDownloadStream {
     std::uint64_t declaredSize() const noexcept;
     bool isArchiveZip() const noexcept;
     std::uint64_t bytesProduced() const noexcept;
-    std::expected<std::string, wire::FileErrorCode> readChunk(std::size_t maxBytes);
+    tl::expected<std::string, wire::FileErrorCode> readChunk(std::size_t maxBytes);
 
   private:
     struct State;
@@ -99,7 +99,7 @@ class FileDownloadStream {
 
 class FileUploadSink {
   public:
-    static std::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> open(std::string_view utf8Path, bool overwrite);
+    static tl::expected<std::unique_ptr<FileUploadSink>, wire::FileErrorCode> open(std::string_view utf8Path, bool overwrite);
     ~FileUploadSink();
     FileUploadSink(const FileUploadSink&) = delete;
     FileUploadSink& operator=(const FileUploadSink&) = delete;
@@ -144,7 +144,6 @@ class PlatformAgentUpdate {
     struct State;
     std::unique_ptr<State> state_;
 };
-std::optional<std::uint32_t> takeAgentUpdateResult(const std::filesystem::path& root);
 
 class ConsoleSessionEvents {};
 using ServiceTask = std::function<void(std::stop_token, ConsoleSessionEvents&)>;

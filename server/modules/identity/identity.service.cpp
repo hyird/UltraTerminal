@@ -1,5 +1,6 @@
 #include "identity.service.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -170,9 +171,9 @@ ruvia::task<std::optional<std::string>> IdentityService::resetAdminPassword(ruvi
     },
                                          kReadCommitted);
 }
-ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvia::db_executor db, std::string username, std::string password, std::string code, ruvia::context* context) const {
+ruvia::task<tl::expected<LoginSession, LoginError>> IdentityService::login(ruvia::db_executor db, std::string username, std::string password, std::string code, ruvia::context* context) const {
     if (!validUsername(username) || password.empty() || password.size() > 1024 || code.size() > 32) {
-        co_return std::unexpected(LoginError::kInvalidCredentials);
+        co_return tl::unexpected(LoginError::kInvalidCredentials);
     }
     // Derive PBKDF2 outside any DB transaction and on the blocking pool to avoid
     // stalling the I/O event loop or holding row locks during CPU-bound hashing.
@@ -181,7 +182,7 @@ ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvi
     if (preview.empty()) {
         (void)co_await derivePasswordHash(context, password, std::string(64, '0'), 600000);
         (void)co_await db.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
-        co_return std::unexpected(LoginError::kInvalidCredentials);
+        co_return tl::unexpected(LoginError::kInvalidCredentials);
     }
     if (!dbField<bool>(preview[0].at("disabled")) && !dbField<bool>(preview[0].at("blocked"))) {
         const auto salt = dbField<std::string>(preview[0].at("password_salt"));
@@ -191,25 +192,25 @@ ruvia::task<std::expected<LoginSession, LoginError>> IdentityService::login(ruvi
     } else {
         (void)co_await derivePasswordHash(context, password, std::string(64, '0'), 600000);
     }
-    co_return co_await db.in_transaction([this, &username, &derived, &code](ruvia::db_transaction& tx) -> ruvia::task<std::expected<LoginSession, LoginError>> {
+    co_return co_await db.in_transaction([this, &username, &derived, &code](ruvia::db_transaction& tx) -> ruvia::task<tl::expected<LoginSession, LoginError>> {
         const auto rows = co_await tx.query("SELECT *,FLOOR(UNIX_TIMESTAMP()) AS unix_time,coalesce(login_blocked_until>UTC_TIMESTAMP(6),false) AS blocked FROM users WHERE username=? FOR UPDATE", username);
         if (rows.empty()) {
             (void)co_await tx.execute("INSERT INTO audit_events(event_type,success) VALUES('identity.login',false)");
-            co_return std::unexpected(LoginError::kInvalidCredentials);
+            co_return tl::unexpected(LoginError::kInvalidCredentials);
         }
         const auto id = dbField<std::string>(rows[0].at("id"));
         if (dbField<bool>(rows[0].at("disabled")) || dbField<bool>(rows[0].at("blocked"))) {
             co_await tx.rollback();
-            co_return std::unexpected(LoginError::kInvalidCredentials);
+            co_return tl::unexpected(LoginError::kInvalidCredentials);
         }
         const bool passwordValid = derivedPasswordMatches(rows[0], derived);
         if (passwordValid && code.empty() && !dbField<std::string>(rows[0].at("totp_secret")).empty()) {
             co_await tx.rollback();
-            co_return std::unexpected(LoginError::kFactorRequired);
+            co_return tl::unexpected(LoginError::kFactorRequired);
         }
         if (!passwordValid || !(co_await factorMatches(tx, rows[0], key_, code))) {
             co_await failedAttempt(tx, id);
-            co_return std::unexpected(LoginError::kInvalidCredentials);
+            co_return tl::unexpected(LoginError::kInvalidCredentials);
         }
         LoginSession result{{id, dbField<std::string>(rows[0].at("username")), dbField<std::string>(rows[0].at("role")), {}}, randomToken()};
         result.user.loginHash = tokenHash(result.token);
@@ -404,7 +405,7 @@ ruvia::task<std::optional<SecurityChange>> IdentityService::changeSecurity(ruvia
     },
                                          kReadCommitted);
 }
-ruvia::task<std::optional<std::vector<AccountInfo>>> IdentityService::accounts(ruvia::db_executor db, UserIdentity actor) const {
+ruvia::task<std::optional<IdPage<AccountInfo>>> IdentityService::accounts(ruvia::db_executor db, UserIdentity actor, std::string afterId) const {
     if (actor.role != "admin") {
         co_return std::nullopt;
     }
@@ -415,10 +416,19 @@ ruvia::task<std::optional<std::vector<AccountInfo>>> IdentityService::accounts(r
     if (verified.empty()) {
         co_return std::nullopt;
     }
-    std::vector<AccountInfo> result;
-    const auto rows = co_await db.query("SELECT id,username,role,disabled,totp_secret<>'' FROM users ORDER BY created_at LIMIT 1000");
-    for (const auto& row : rows) {
-        result.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbField<std::string>(row[2]), dbField<bool>(row[3]), dbField<bool>(row[4])});
+    const auto rows = co_await db.query(
+        "SELECT id,username,role,disabled,totp_secret<>'',DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ') "
+        "FROM users WHERE id>? ORDER BY id LIMIT ?",
+        afterId, kPageSize + 1);
+    IdPage<AccountInfo> result;
+    const auto count = std::min(rows.size(), kPageSize);
+    result.items.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        result.items.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbField<std::string>(row[2]), dbField<bool>(row[3]), dbField<bool>(row[4]), dbField<std::string>(row[5])});
+    }
+    if (rows.size() > count) {
+        result.nextCursor = result.items.back().id;
     }
     co_return result;
 }
@@ -431,10 +441,6 @@ ruvia::task<bool> IdentityService::createAccount(ruvia::db_executor db, UserIden
     const auto id = "u-" + randomToken();
     co_return co_await db.in_transaction([&actor, &id, &username, &salt, &digest, &role](ruvia::db_transaction& tx) -> ruvia::task<bool> {
         if (!(co_await adminAllowed(tx, actor))) {
-            co_await tx.rollback();
-            co_return false;
-        }
-        if (co_await tx.repository<UserEntity>().count({}) >= 1000) {
             co_await tx.rollback();
             co_return false;
         }

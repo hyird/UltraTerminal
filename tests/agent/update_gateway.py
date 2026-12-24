@@ -12,7 +12,7 @@ import ssl
 import struct
 
 from google.protobuf.message import DecodeError
-import session_pb2 as wire
+from schemas import control_pb2 as control, logs_pb2 as logs, session_pb2 as session, update_pb2 as update
 
 
 PROTOCOL_VERSION = 1
@@ -57,7 +57,7 @@ class UpdateGateway:
         if not 0 < size <= PACKAGE_LIMIT:
             raise ValueError("Test installer has an invalid size")
         self.package = options.package.read_bytes()
-        self.update = wire.AgentUpdate(
+        self.update = update.AgentUpdate(
             version=options.to_version,
             sha256=hashlib.sha256(self.package).hexdigest(),
             size=len(self.package),
@@ -93,36 +93,23 @@ class UpdateGateway:
         self.succeeded = status == "updated"
         self.finished.set()
 
-    def handle_result(self, entry, version):
-        if entry.event not in (
-            wire.AgentLog.UPDATE_STARTED,
-            wire.AgentLog.UPDATE_FAILED,
-            wire.AgentLog.UPDATE_COMPLETED,
-        ):
-            return
-        print(f"{version} {wire.AgentLog.Event.Name(entry.event)} exit_code={entry.exit_code}", flush=True)
-        if entry.event == wire.AgentLog.UPDATE_STARTED:
-            return
-        if entry.event == wire.AgentLog.UPDATE_COMPLETED:
-            if self.download_verified and version == self.options.to_version and entry.exit_code in (0, 3010):
-                self.finish("updated", entry.exit_code)
-            else:
-                self.finish("fixture_error", entry.exit_code, "Unexpected update completion")
-            return
+    def handle_baseline_log(self, entry, version):
+        # The published MSI predates operation IDs. Only its known failure
+        # starts the repaired-baseline fixture; logs never prove success.
         if (
             self.attempts == 1
             and not self.awaiting_resume
             and version == self.options.from_version
+            and entry.event == logs.AgentLog.UPDATE_FAILED
             and entry.exit_code == self.options.expected_failure_code
         ):
+            print(f"{version} UPDATE_FAILED exit_code={entry.exit_code}", flush=True)
             result = self.result("update_failed", entry.exit_code)
             self.awaiting_resume = True
             write_output(self.options.legacy_result_file, json.dumps(result))
-        else:
-            self.finish("update_failed", entry.exit_code)
 
     async def serve_control(self, reader, writer):
-        envelope = wire.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
+        envelope = session.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
         if (
             envelope.protocol_version != PROTOCOL_VERSION
             or envelope.sequence == 0
@@ -149,11 +136,11 @@ class UpdateGateway:
         async def send(body, value):
             nonlocal outgoing
             outgoing += 1
-            message = wire.Envelope(protocol_version=PROTOCOL_VERSION, sequence=outgoing)
+            message = session.Envelope(protocol_version=PROTOCOL_VERSION, sequence=outgoing)
             getattr(message, body).CopyFrom(value)
             await write_message(writer, message)
 
-        await send("welcome", wire.Welcome(heartbeat_seconds=2, agent_logs=True))
+        await send("welcome", control.Welcome(heartbeat_seconds=2, agent_logs=self.attempts < 2 and not may_resume))
         while not self.finished.is_set():
             if version == self.options.from_version and (
                 (self.attempts == 0 and self.options.start_file.is_file())
@@ -162,9 +149,11 @@ class UpdateGateway:
                 self.attempts += 1
                 self.awaiting_resume = False
                 self.download_verified = False
+                if self.attempts == 2:
+                    self.update.operation_id = secrets.token_hex(32)
                 await send("agent_update", self.update)
                 print(f"Dispatched test upgrade {self.attempts} to {self.options.to_version}", flush=True)
-            message = wire.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
+            message = session.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
             if (
                 message.protocol_version != PROTOCOL_VERSION
                 or message.sequence <= received
@@ -177,9 +166,32 @@ class UpdateGateway:
                 await send("heartbeat", message.heartbeat)
             elif message.HasField("agent_logs") and message.agent_logs.entries:
                 entries = message.agent_logs.entries
-                await send("agent_log_ack", wire.AgentLogAck(sequence=entries[-1].sequence))
+                await send("agent_log_ack", logs.AgentLogAck(sequence=entries[-1].sequence))
                 for entry in entries:
-                    self.handle_result(entry, version)
+                    self.handle_baseline_log(entry, version)
+            elif message.HasField("agent_update_result"):
+                result = message.agent_update_result
+                if not result.operation_id or result.operation_id != self.update.operation_id:
+                    raise ValueError("Agent replied to a different upgrade")
+                name = update.AgentUpdateResult.Status.Name(result.status)
+                print(f"{version} UPDATE_{name} exit_code={result.exit_code}", flush=True)
+                if result.status == update.AgentUpdateResult.STARTED:
+                    if version != self.options.from_version or result.exit_code:
+                        raise ValueError("Unexpected upgrade launch result")
+                    continue
+                if result.status not in (
+                    update.AgentUpdateResult.COMPLETED,
+                    update.AgentUpdateResult.FAILED,
+                    update.AgentUpdateResult.BUSY,
+                ):
+                    raise ValueError("Invalid upgrade outcome")
+                await send("agent_update_ack", update.AgentUpdateAck(operation_id=result.operation_id))
+                if result.status != update.AgentUpdateResult.COMPLETED:
+                    self.finish("update_failed", result.exit_code)
+                elif self.download_verified and version == self.options.to_version and result.exit_code in (0, 3010):
+                    self.finish("updated", result.exit_code)
+                else:
+                    raise ValueError("Unexpected upgrade completion")
             else:
                 raise ValueError("Unexpected message on update-only control fixture")
 
@@ -188,11 +200,11 @@ class UpdateGateway:
             raise ValueError("Unexpected update download connection")
         self.downloading = True
         try:
-            request = wire.AgentUpdate.FromString(await read_record(reader, 1024))
+            request = update.AgentUpdate.FromString(await read_record(reader, 1024))
             if request != self.update:
                 raise ValueError("Agent did not request the offered package")
             for offset in range(0, len(self.package), CHUNK_SIZE):
-                chunk = wire.AgentUpdateChunk(offset=offset, data=self.package[offset : offset + CHUNK_SIZE])
+                chunk = update.AgentUpdateChunk(offset=offset, data=self.package[offset : offset + CHUNK_SIZE])
                 await write_message(writer, chunk)
             if await read_record(reader, 1024) != b"verified":
                 raise ValueError("Agent sent an invalid package acknowledgment")
@@ -206,12 +218,12 @@ class UpdateGateway:
             tls = writer.get_extra_info("ssl_object")
             if tls.selected_alpn_protocol() != "ultraterimal/1":
                 raise ValueError("Native TLS ALPN did not match")
-            request = wire.NativeConnect.FromString(await read_record(reader, 4096))
-            accepted = wire.NativeAccepted(protocol_version=PROTOCOL_VERSION)
+            request = control.NativeConnect.FromString(await read_record(reader, 4096))
+            accepted = control.NativeAccepted(protocol_version=PROTOCOL_VERSION)
             if request.protocol_version != PROTOCOL_VERSION:
                 await write_message(writer, accepted)
                 return
-            if request.purpose == wire.NativeConnect.ENROLLMENT:
+            if request.purpose == control.NativeConnect.ENROLLMENT:
                 if (
                     not self.enrolled
                     and not request.credential
@@ -226,7 +238,7 @@ class UpdateGateway:
                 return
             if (
                 self.enrolled
-                and request.purpose in (wire.NativeConnect.CONTROL, wire.NativeConnect.AGENT_UPDATE)
+                and request.purpose in (control.NativeConnect.CONTROL, control.NativeConnect.AGENT_UPDATE)
                 and not request.enrollment_code
                 and not request.device_name
                 and hmac.compare_digest(request.credential, self.credential)
@@ -236,7 +248,7 @@ class UpdateGateway:
             await write_message(writer, accepted)
             if not accepted.accepted:
                 return
-            if request.purpose == wire.NativeConnect.CONTROL:
+            if request.purpose == control.NativeConnect.CONTROL:
                 await self.serve_control(reader, writer)
             else:
                 await self.serve_update(reader, writer)

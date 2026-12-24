@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Popover, toast } from "@heroui/react";
 import { Dialog, FormActions, Notice, failureText } from "./form";
-import { requestRestart } from "../pages/devices/device.service";
-import type { DevicePlatform } from "../pages/devices/device.types";
+import { requestRestart } from "../modules/devices/device.service";
+import type { DevicePlatform } from "../modules/devices/device.types";
 
 export function SessionFilesButton({
   disabled,

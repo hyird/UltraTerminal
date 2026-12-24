@@ -37,37 +37,6 @@ export const deviceApi = {
       action,
       ...account,
     }),
-  desktop: (
-    id: string,
-    writeControl: boolean,
-    preempt: boolean,
-    approvalId?: string,
-    verificationCode?: string,
-    reconnectSessionId?: string,
-  ) =>
-    jsonRequest("/api/sessions", {
-      device_id: id,
-      kind: "desktop",
-      write_control: writeControl,
-      ...(writeControl ? { desktop_input_contract: 2 } : {}),
-      preempt,
-      approval_id: approvalId,
-      verification_code: verificationCode,
-      reconnect_session_id: reconnectSessionId,
-    }),
-  terminal: (id: string, approvalId?: string, verificationCode?: string) =>
-    jsonRequest("/api/sessions", {
-      device_id: id,
-      kind: "ssh",
-      write_control: true,
-      preempt: false,
-      approval_id: approvalId,
-      verification_code: verificationCode,
-    }),
-  session: (id: string) =>
-    jsonRequest(`/api/sessions/${encodeURIComponent(id)}`),
-  close: (id: string) =>
-    jsonRequest(`/api/sessions/${encodeURIComponent(id)}/close`, {}),
   restartPermission: (deviceId: string) =>
     jsonRequest(
       `/api/devices/restart-permission?deviceId=${encodeURIComponent(deviceId)}`,

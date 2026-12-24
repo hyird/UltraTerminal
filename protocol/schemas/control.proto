@@ -1,0 +1,43 @@
+syntax = "proto3";
+package ultraterimal.wire;
+option optimize_for = LITE_RUNTIME;
+
+// First record of an authenticated TLS/QUIC connection, before Envelope traffic.
+message NativeConnect {
+  enum Purpose { UNSPECIFIED = 0; CONTROL = 1; DESKTOP_CHANNEL = 2; ENROLLMENT = 3; AGENT_UPDATE = 4; FILE_TRANSFER = 5; TERMINAL_CHANNEL = 6; DESKTOP_SNAPSHOT = 7; }
+  uint32 protocol_version = 1;
+  Purpose purpose = 2;
+  bytes credential = 3;
+  bytes enrollment_code = 4;
+  string device_name = 5;
+}
+message NativeAccepted {
+  uint32 protocol_version = 1;
+  bool accepted = 2;
+  string device_id = 3;
+  bytes credential = 4;
+}
+
+message Capabilities {
+  reserved 1, 3, 4, 5, 6, 7, 8;
+  reserved "conpty", "h264_software", "h264_hardware", "h265_hardware", "vnc", "ssh", "display_count";
+  bool capture_available = 2;
+  bool windows_login_settings = 9;
+  bool system_restart = 10;
+  uint64 boot_time_unix_seconds = 11;
+  // Contract 2: each writable desktop InputEvent (including RELEASE_ALL) carries its input binding's Envelope.generation.
+  uint32 desktop_input_contract = 12;
+  bool agent_update = 13;
+  bool file_transfer = 14;
+  string platform = 15;
+  bool terminal = 16;
+  bool exec_command = 17;
+  bool desktop_automation = 18;
+  bool desktop_audio = 19;
+}
+message Hello { string device_id = 1; string agent_version = 2; Capabilities capabilities = 3; }
+message Welcome {
+  uint32 heartbeat_seconds = 1;
+  bool agent_logs = 2;
+}
+message Heartbeat { uint64 monotonic_milliseconds = 1; }

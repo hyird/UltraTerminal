@@ -15,9 +15,9 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
-#include <ruvia/event_loop.h>
-#include <ruvia/one_shot.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_signal.h>
 
 #include "frame_flow.runtime.h"
 #include "platform/windows/deadline_timer.transport.h"
@@ -29,24 +29,15 @@ namespace {
 using VideoClock = std::chrono::steady_clock;
 using ReleaseResult = std::pair<DesktopVideoDiagnostics, bool>;
 
-template <typename T>
-using PendingJob = ruvia::one_shot_receiver<ruvia::blocking_result<T>>;
-
-template <typename T>
-ruvia::task<ruvia::blocking_result<T>> finishJob(PendingJob<T> receiver) {
-    auto result = co_await receiver.wait();
-    if (!result.has_value()) {
-        co_return ruvia::blocking_result<T>::from_status(ruvia::blocking_status::worker_stopping);
-    }
-    co_return std::move(result).take_value();
-}
 } // namespace
 struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop loop;
+    ruvia::event_loop_ref loop;
     ruvia::blocking_pool& pool;
     std::shared_ptr<DesktopVideoWorker> worker = std::make_shared<DesktopVideoWorker>();
-    std::optional<PendingJob<PrefetchedCapture>> pendingPrefetch;
-    std::optional<PendingJob<ReleaseResult>> pendingRelease;
+    ruvia::worker_signal captureChanged{loop.worker()};
+    std::optional<ruvia::blocking_result<PrefetchedCapture>> prefetchedCapture;
+    std::optional<ruvia::blocking_result<ReleaseResult>> releasedCapture;
+    bool pendingPrefetch = false, pendingRelease = false;
     WindowsDeadlineTimer pace;
     std::chrono::steady_clock::time_point nextFrameAt{};
     std::uint32_t display;
@@ -87,7 +78,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         diagnostics.rejectedPrivateJobs = rejectedPrivateJobs;
         diagnostics.rejectedPrivateVideoFrames = rejectedPrivateVideoFrames;
     }
-    State(ruvia::event_loop owner, ruvia::blocking_pool& blocking, std::uint32_t index, std::uint32_t serverContract, bool continuous, bool desktopAudio) : loop(std::move(owner)), pool(blocking), pace(ruvia::asio_executor(loop)), display(index), serverOptimizationContract(serverContract == 2 ? 2 : 0), serverContinuousFrames(continuous && serverContract == 2), pendingOptimizationContract(serverOptimizationContract) {
+    State(ruvia::event_loop_ref owner, ruvia::blocking_pool& blocking, std::uint32_t index, std::uint32_t serverContract, bool continuous, bool desktopAudio) : loop(std::move(owner)), pool(blocking), pace(ruvia::asio_executor(loop)), display(index), serverOptimizationContract(serverContract == 2 ? 2 : 0), serverContinuousFrames(continuous && serverContract == 2), pendingOptimizationContract(serverOptimizationContract) {
         if (display >= 64) {
             throw std::invalid_argument("Desktop display index exceeds limit");
         }
@@ -110,28 +101,35 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
     // Start immediately so prefetch overlaps encoding. Keep the runtime alive
     // until the joined job has retired, even if its result is no longer needed.
     template <typename T>
-    PendingJob<T> startJob(ruvia::task<ruvia::blocking_result<T>> job) {
+    void startCaptureJob(ruvia::task<ruvia::blocking_result<T>> job, std::optional<ruvia::blocking_result<T>>& destination) {
         using Result = ruvia::blocking_result<T>;
-        auto [completion, receiver] = ruvia::make_one_shot<Result>(loop.worker());
         ruvia::async_start(std::move(job), asio::bind_executor(ruvia::asio_executor(loop),
-                                                               [self = shared_from_this(), completion = std::move(completion)](ruvia::task_completion_result<Result>&& outcome) {
-                                                                   (void)self;
+                                                               [self = shared_from_this(), &destination](ruvia::task_completion_result<Result>&& outcome) {
                                                                    if (auto* result = std::get_if<0>(&outcome)) {
-                                                                       (void)completion.complete(std::move(*result));
+                                                                       destination.emplace(std::move(*result));
                                                                    } else {
-                                                                       (void)completion.complete(Result::from_error(std::get<1>(outcome)));
+                                                                       destination.emplace(Result::from_error(std::get<1>(outcome)));
                                                                    }
+                                                                   self->captureChanged.notify();
                                                                }));
-        return std::move(receiver);
+    }
+
+    template <typename T>
+    ruvia::task<ruvia::blocking_result<T>> collectCaptureJob(std::optional<ruvia::blocking_result<T>>& destination, bool& pendingJob) {
+        while (!destination) {
+            co_await captureChanged.wait();
+        }
+        auto result = std::move(*destination);
+        destination.reset();
+        pendingJob = false;
+        co_return result;
     }
 
     ruvia::task<ruvia::blocking_result<ReleaseResult>> discardCapture() {
         if (pendingPrefetch) {
-            auto receiver = std::move(*pendingPrefetch);
-            pendingPrefetch.reset();
             // Drain on the owner Worker, never block a pool thread waiting
             // for another task in the same pool.
-            (void)co_await finishJob(std::move(receiver));
+            (void)co_await collectCaptureJob(prefetchedCapture, pendingPrefetch);
         }
         auto release = ruvia::run_blocking_joined(pool, loop.worker(), [owned = worker] {
             owned->discard();
@@ -144,7 +142,8 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             return;
         }
         try {
-            pendingRelease.emplace(startJob(discardCapture()));
+            startCaptureJob(discardCapture(), releasedCapture);
+            pendingRelease = true;
         } catch (...) {
             // Best effort during shutdown; final cleanup belongs to ~State().
         }
@@ -153,9 +152,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         if (!self->pendingPrefetch) {
             co_return std::nullopt;
         }
-        auto receiver = std::move(*self->pendingPrefetch);
-        self->pendingPrefetch.reset();
-        auto result = co_await ruvia::as_awaitable(finishJob(std::move(receiver)));
+        auto result = co_await ruvia::as_awaitable(self->collectCaptureJob(self->prefetchedCapture, self->pendingPrefetch));
         if (result.status() == ruvia::blocking_status::queue_full || result.status() == ruvia::blocking_status::pool_stopped) {
             co_return std::nullopt;
         }
@@ -165,9 +162,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         if (!self->pendingRelease) {
             co_return;
         }
-        auto receiver = std::move(*self->pendingRelease);
-        self->pendingRelease.reset();
-        auto result = co_await ruvia::as_awaitable(finishJob(std::move(receiver)));
+        auto result = co_await ruvia::as_awaitable(self->collectCaptureJob(self->releasedCapture, self->pendingRelease));
         if (result.status() == ruvia::blocking_status::queue_full || result.status() == ruvia::blocking_status::pool_stopped) {
             co_return;
         }
@@ -179,12 +174,10 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
     static ruvia::task<void> drain(std::shared_ptr<State> self) {
         // Neither a discarded prefetch nor teardown may mask a worker fault.
         if (self->pendingRelease) {
-            (void)co_await finishJob(std::move(*self->pendingRelease));
-            self->pendingRelease.reset();
+            (void)co_await self->collectCaptureJob(self->releasedCapture, self->pendingRelease);
         }
         if (self->pendingPrefetch) {
-            (void)co_await finishJob(std::move(*self->pendingPrefetch));
-            self->pendingPrefetch.reset();
+            (void)co_await self->collectCaptureJob(self->prefetchedCapture, self->pendingPrefetch);
         }
     }
 
@@ -199,7 +192,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
     ruvia::task<bool> convertSlices(const DeferredCpuEncode& deferred, std::size_t sliceCount) {
         const auto pairCount = (deferred.rowEnd - deferred.rowBegin) / 2u;
         bool allOk = true;
-        ruvia::task_scope slices(loop.worker());
+        ruvia::task_group slices(loop.worker());
         std::exception_ptr spawnFailure;
         try {
             for (std::size_t slot = 0; slot < sliceCount; ++slot) {
@@ -331,7 +324,8 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
                     auto prefetch = ruvia::run_blocking_joined(self->pool, self->loop.worker(), [owned = self->worker, nextYuvSlot, width = deferred.width, height = deferred.height, epoch = deferred.sourceEpoch, pixelFormat = deferred.pixelFormat] {
                         return owned->prefetchCapture(nextYuvSlot, width, height, epoch, pixelFormat);
                     });
-                    self->pendingPrefetch.emplace(self->startJob(std::move(prefetch)));
+                    self->startCaptureJob(std::move(prefetch), self->prefetchedCapture);
+                    self->pendingPrefetch = true;
                 } catch (...) {
                     // Prefetch is optional; the next prepare can capture directly.
                 }
@@ -424,8 +418,8 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             ~Pending() { value = false; }
         } guard{self->pending};
         self->pending = true;
-        (void)co_await takePrefetch(self);
         co_await awaitCaptureRelease(self);
+        (void)co_await takePrefetch(self);
         auto operation = ruvia::run_blocking_joined(self->pool, self->loop.worker(), [owned = self->worker, width, height] {
             return owned->resize(width, height);
         });
@@ -437,7 +431,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         co_return applied;
     }
 };
-DesktopVideoRuntime::DesktopVideoRuntime(ruvia::event_loop loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, std::uint32_t serverOptimizationContract, bool serverContinuousFrames, bool serverDesktopAudio) : state_(std::make_shared<State>(std::move(loop), pool, displayIndex, serverOptimizationContract, serverContinuousFrames, serverDesktopAudio)) {}
+DesktopVideoRuntime::DesktopVideoRuntime(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, std::uint32_t serverOptimizationContract, bool serverContinuousFrames, bool serverDesktopAudio) : state_(std::make_shared<State>(std::move(loop), pool, displayIndex, serverOptimizationContract, serverContinuousFrames, serverDesktopAudio)) {}
 DesktopVideoRuntime::~DesktopVideoRuntime() { stop(); }
 asio::awaitable<std::optional<DesktopVideoUpdate>> DesktopVideoRuntime::next(bool refresh) { return State::nextOwned(state_, refresh); }
 asio::awaitable<bool> DesktopVideoRuntime::resize(std::uint32_t width, std::uint32_t height) { return State::resizeOwned(state_, width, height); }

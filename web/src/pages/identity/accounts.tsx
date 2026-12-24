@@ -14,8 +14,11 @@ import {
   failureText,
 } from "../../components/form";
 import { Icon } from "../../components/icon";
-import { listAccounts, saveAccount } from "./identity.service";
-import type { Account } from "./identity.types";
+import {
+  listAccounts,
+  saveAccount,
+} from "../../modules/identity/identity.service";
+import type { Account } from "../../modules/identity/identity.types";
 import { ProofFields } from "./proof";
 export function AccountsPage() {
   const [accounts, setAccounts] = useState<Account[]>([]);

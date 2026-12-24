@@ -99,13 +99,13 @@ ScaledRgbImage downscaleBgraToRgb(std::span<const std::uint8_t> bgra, std::uint3
     return out;
 }
 
-std::expected<std::string, std::string> encodeRgbPng(std::span<const std::uint8_t> rgb, std::uint32_t width, std::uint32_t height) {
+tl::expected<std::string, std::string> encodeRgbPng(std::span<const std::uint8_t> rgb, std::uint32_t width, std::uint32_t height) {
     if (!width || !height || width > 16384 || height > 16384) {
-        return std::unexpected(std::string("Invalid PNG dimensions"));
+        return tl::unexpected(std::string("Invalid PNG dimensions"));
     }
     const std::size_t rowBytes = static_cast<std::size_t>(width) * 3;
     if (rgb.size() != rowBytes * height) {
-        return std::unexpected(std::string("RGB buffer size mismatch"));
+        return tl::unexpected(std::string("RGB buffer size mismatch"));
     }
 
     std::vector<std::uint8_t> scanlines((rowBytes + 1) * height);
@@ -119,7 +119,7 @@ std::expected<std::string, std::string> encodeRgbPng(std::span<const std::uint8_
     std::vector<std::uint8_t> compressed(compressedCapacity);
     const int zStatus = compress2(compressed.data(), &compressedCapacity, scanlines.data(), static_cast<uLong>(scanlines.size()), Z_DEFAULT_COMPRESSION);
     if (zStatus != Z_OK) {
-        return std::unexpected(std::string("zlib compression failed"));
+        return tl::unexpected(std::string("zlib compression failed"));
     }
     compressed.resize(compressedCapacity);
 
@@ -148,16 +148,16 @@ std::expected<std::string, std::string> encodeRgbPng(std::span<const std::uint8_
     return png;
 }
 
-std::expected<std::string, std::string> encodeBgraPng(std::span<const std::uint8_t> bgra, std::uint32_t srcWidth, std::uint32_t srcHeight,
-                                                      std::uint32_t maxWidth, std::uint32_t maxHeight,
-                                                      std::uint32_t& outWidth, std::uint32_t& outHeight) {
+tl::expected<std::string, std::string> encodeBgraPng(std::span<const std::uint8_t> bgra, std::uint32_t srcWidth, std::uint32_t srcHeight,
+                                                     std::uint32_t maxWidth, std::uint32_t maxHeight,
+                                                     std::uint32_t& outWidth, std::uint32_t& outHeight) {
     try {
         const auto scaled = downscaleBgraToRgb(bgra, srcWidth, srcHeight, maxWidth, maxHeight);
         outWidth = scaled.width;
         outHeight = scaled.height;
         return encodeRgbPng(scaled.rgb, scaled.width, scaled.height);
     } catch (const std::exception& error) {
-        return std::unexpected(std::string(error.what()));
+        return tl::unexpected(std::string(error.what()));
     }
 }
 } // namespace ultraterimal::agent

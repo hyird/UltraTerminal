@@ -12,7 +12,6 @@ enum class SessionFailure { kInvalid,
                             kVerificationRequired,
                             kVerificationFailed,
                             kBusy,
-                            kLimit,
                             kIncompatible,
                             kUnavailable };
 enum class SessionEnd { kUser,

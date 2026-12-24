@@ -6,7 +6,7 @@
 #include "platform/platform.transport.h"
 
 namespace ultraterimal::agent {
-asio::awaitable<ConnectionConfig> enrollDevice(ruvia::event_loop loop, ConnectionConfig config, std::string input) {
+asio::awaitable<ConnectionConfig> enrollDevice(ruvia::event_loop_ref loop, ConnectionConfig config, std::string input) {
     if (input.size() > 4096 || !config.deviceId.empty()) {
         throw std::runtime_error("Invalid enrollment input");
     }

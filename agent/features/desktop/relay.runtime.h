@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <memory>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "send_queue.runtime.h"
 #include "ultraterimal/protocol/message.protocol.h"
@@ -16,7 +16,7 @@ class DesktopWorkerChannel;
 // worker replacement. Destroy only after run() and all worker bridges finish.
 class DesktopRelay {
   public:
-    DesktopRelay(ruvia::event_loop loop, DesktopTransport& transport);
+    DesktopRelay(ruvia::event_loop_ref loop, DesktopTransport& transport);
     ~DesktopRelay();
     asio::awaitable<void> run();
     std::shared_ptr<DesktopWorkerChannel> attach();

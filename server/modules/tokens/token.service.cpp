@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "common/database.h"
+#include "common/log.h"
 #include "modules/identity/identity.service.h"
 
 namespace ultraterimal::server {
@@ -23,6 +24,13 @@ bool validIdentifier(std::string_view value) noexcept {
     return !value.empty() && value.size() <= 128 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
     });
+}
+
+void sortUnique(std::vector<std::string>& ids) {
+    if (!std::ranges::is_sorted(ids)) {
+        std::ranges::sort(ids);
+    }
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 }
 
 std::string joinCsv(const std::vector<std::string>& items) {
@@ -74,19 +82,38 @@ bool validTokenScope(std::string_view scope) noexcept {
     return std::find(kAllowedScopes.begin(), kAllowedScopes.end(), scope) != kAllowedScopes.end();
 }
 
-ruvia::task<std::vector<ApiTokenInfo>> TokenService::list(ruvia::db_executor db, std::string userId) const {
+bool normalizeTokenDeviceIds(std::vector<std::string>& deviceIds) {
+    if (!std::ranges::all_of(deviceIds, validIdentifier)) {
+        return false;
+    }
+    sortUnique(deviceIds);
+    // MariaDB TEXT holds 65,535 bytes. IDs are ASCII; include every CSV separator.
+    constexpr std::size_t kDeviceIdsBytes = 65535;
+    std::size_t bytes = deviceIds.empty() ? 0 : deviceIds.size() - 1;
+    for (const auto& id : deviceIds) {
+        bytes += id.size();
+        if (bytes > kDeviceIdsBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ruvia::task<IdPage<ApiTokenInfo>> TokenService::list(ruvia::db_executor db, std::string userId, std::string afterId) const {
     const auto rows = co_await db.query(
         "SELECT id,name,token_prefix,scopes,device_ids,"
         "DATE_FORMAT(expires_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
         "DATE_FORMAT(last_used_at,'%Y-%m-%dT%H:%i:%s.%fZ'),"
         "DATE_FORMAT(created_at,'%Y-%m-%dT%H:%i:%s.%fZ') "
-        "FROM api_tokens WHERE user_id=? AND revoked_at IS NULL "
-        "ORDER BY created_at DESC LIMIT 100",
-        userId);
-    std::vector<ApiTokenInfo> out;
-    out.reserve(rows.size());
-    for (const auto& row : rows) {
-        out.push_back(ApiTokenInfo{
+        "FROM api_tokens WHERE user_id=? AND revoked_at IS NULL AND id>? "
+        "ORDER BY id LIMIT ?",
+        userId, afterId, kPageSize + 1);
+    IdPage<ApiTokenInfo> out;
+    const auto count = std::min(rows.size(), kPageSize);
+    out.items.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        out.items.push_back(ApiTokenInfo{
             dbField<std::string>(row[0]),
             dbField<std::string>(row[1]),
             dbField<std::string>(row[2]),
@@ -97,57 +124,46 @@ ruvia::task<std::vector<ApiTokenInfo>> TokenService::list(ruvia::db_executor db,
             dbField<std::string>(row[7]),
         });
     }
+    if (rows.size() > count) {
+        out.nextCursor = out.items.back().id;
+    }
     co_return out;
 }
 
-ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::create(
+ruvia::task<tl::expected<CreatedApiToken, TokenCreateError>> TokenService::create(
     ruvia::db_executor db, std::string userId, std::string name,
     std::vector<std::string> scopes, std::vector<std::string> deviceIds,
     std::optional<std::int64_t> expiresInDays) const {
     name = trimCopy(name);
     if (name.empty() || name.size() > 128 || name.find('\0') != std::string::npos) {
-        co_return std::unexpected(TokenCreateError::kInvalidInput);
+        co_return tl::unexpected(TokenCreateError::kInvalidInput);
     }
     if (expiresInDays && (*expiresInDays < 1 || *expiresInDays > 3650)) {
-        co_return std::unexpected(TokenCreateError::kInvalidInput);
+        co_return tl::unexpected(TokenCreateError::kInvalidInput);
     }
 
     std::vector<std::string> normalizedScopes;
     for (const auto& rawScope : scopes) {
         if (!validTokenScope(rawScope)) {
-            co_return std::unexpected(TokenCreateError::kInvalidInput);
+            co_return tl::unexpected(TokenCreateError::kInvalidInput);
         }
         if (std::find(normalizedScopes.begin(), normalizedScopes.end(), rawScope) == normalizedScopes.end()) {
             normalizedScopes.push_back(rawScope);
         }
     }
     if (normalizedScopes.empty()) {
-        co_return std::unexpected(TokenCreateError::kInvalidInput);
+        co_return tl::unexpected(TokenCreateError::kInvalidInput);
     }
 
-    std::vector<std::string> normalizedDevices;
-    for (const auto& rawDevice : deviceIds) {
-        if (!validIdentifier(rawDevice)) {
-            co_return std::unexpected(TokenCreateError::kInvalidInput);
-        }
-        if (std::find(normalizedDevices.begin(), normalizedDevices.end(), rawDevice) == normalizedDevices.end()) {
-            normalizedDevices.push_back(rawDevice);
-        }
-    }
-    if (normalizedDevices.size() > 64) {
-        co_return std::unexpected(TokenCreateError::kInvalidInput);
+    if (!normalizeTokenDeviceIds(deviceIds)) {
+        co_return tl::unexpected(TokenCreateError::kInvalidInput);
     }
 
-    co_return co_await db.in_transaction([&userId, &name, &normalizedScopes, &normalizedDevices, &expiresInDays](ruvia::db_transaction& tx) -> ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> {
+    co_return co_await db.in_transaction([&userId, &name, &normalizedScopes, &deviceIds, &expiresInDays](ruvia::db_transaction& tx) -> ruvia::task<tl::expected<CreatedApiToken, TokenCreateError>> {
         const auto userRows = co_await tx.query("SELECT id FROM users WHERE id=? AND NOT disabled FOR UPDATE", userId);
         if (userRows.empty()) {
             co_await tx.rollback();
-            co_return std::unexpected(TokenCreateError::kUserUnavailable);
-        }
-        const auto countRows = co_await tx.query("SELECT count(*) FROM api_tokens WHERE user_id=? AND revoked_at IS NULL", userId);
-        if (dbField<int>(countRows[0][0]) >= 50) {
-            co_await tx.rollback();
-            co_return std::unexpected(TokenCreateError::kLimitReached);
+            co_return tl::unexpected(TokenCreateError::kUserUnavailable);
         }
 
         const std::string tokenId = "tok-" + randomToken();
@@ -155,7 +171,7 @@ ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::crea
         const std::string prefix = rawSecret.substr(0, 12);
         const std::string hash = tokenHash(rawSecret);
         const std::string scopesCsv = joinCsv(normalizedScopes);
-        const std::string devicesCsv = joinCsv(normalizedDevices);
+        const std::string devicesCsv = joinCsv(deviceIds);
 
         const auto inserted = expiresInDays
                                   ? co_await tx.query(
@@ -180,7 +196,7 @@ ruvia::task<std::expected<CreatedApiToken, TokenCreateError>> TokenService::crea
             name,
             prefix,
             std::move(normalizedScopes),
-            std::move(normalizedDevices),
+            std::move(deviceIds),
             dbOptional<std::string>(inserted[0][0]),
             std::nullopt,
             dbField<std::string>(inserted[0][1]),
@@ -228,6 +244,7 @@ ruvia::task<std::optional<AuthenticatedToken>> TokenService::authenticate(ruvia:
     auth.id = dbField<std::string>(rows[0][0]);
     auth.scopes = splitCsv(dbField<std::string>(rows[0][1]));
     auth.deviceIds = splitCsv(dbField<std::string>(rows[0][2]));
+    sortUnique(auth.deviceIds);
     auth.user = UserIdentity{
         dbField<std::string>(rows[0][3]),
         dbField<std::string>(rows[0][4]),
@@ -274,13 +291,14 @@ ruvia::task<void> TokenService::auditToolCall(ruvia::db_executor db, const Authe
         if (!deviceId.empty() && validIdentifier(deviceId)) {
             (void)co_await db.execute(
                 "INSERT INTO audit_events(user_id,device_id,event_type,success,reason) "
-                "SELECT ?,d.id,?,?,? FROM (SELECT 1) _ LEFT JOIN devices d ON d.id=?",
+                "SELECT ?,d.id,?,?,? FROM (SELECT 1) _ LEFT JOIN devices d ON d.id=? LOCK IN SHARE MODE",
                 token.user.id, event, success, reasonVal, deviceId);
             co_return;
         }
         (void)co_await db.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,NULL,?,?,?)",
                                   token.user.id, event, success, reasonVal);
-    } catch (...) {
+    } catch (const std::exception&) {
+        log::warn("mcp_audit_failed");
     }
 }
 } // namespace ultraterimal::server

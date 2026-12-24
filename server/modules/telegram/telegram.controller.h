@@ -22,7 +22,7 @@ class TelegramController final {
     RUVIA_POST("/telegram/verify", verify, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<5, 60000>, ruvia::strict_json_body<EmptyRequest>);
     RUVIA_POST("/telegram/webhook", webhook);
     RUVIA_POST("/approvals", request, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::rate_limit<10, 60000>, ruvia::strict_json_body<TelegramApprovalRequest>);
-    RUVIA_GET("/approvals", approvals, UserAuthentication);
+    RUVIA_GET("/approvals", approvals, UserAuthentication, ruvia::strict_query_model<IdPageQuery>);
     RUVIA_POST("/approvals/cancel", cancel, BrowserCsrf, BrowserOrigin, UserAuthentication, ruvia::strict_json_body<TelegramCancelRequest>);
     RUVIA_ROUTES_END
   private:
@@ -33,7 +33,7 @@ class TelegramController final {
     ruvia::task<ruvia::http_response> verify(ruvia::context& context);
     ruvia::task<ruvia::http_response> webhook(ruvia::context& context);
     ruvia::task<ruvia::http_response> request(ruvia::context& context, const TelegramApprovalRequest& body);
-    ruvia::task<ruvia::http_response> approvals(ruvia::context& context);
+    ruvia::task<ruvia::http_response> approvals(ruvia::context& context, const IdPageQuery& query);
     ruvia::task<ruvia::http_response> cancel(ruvia::context& context, const TelegramCancelRequest& body);
 };
 } // namespace ultraterimal::server

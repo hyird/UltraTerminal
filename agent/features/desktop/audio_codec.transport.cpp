@@ -42,25 +42,17 @@ AudioOpusEncoder& AudioOpusEncoder::operator=(AudioOpusEncoder&& other) noexcept
     return *this;
 }
 
-std::expected<std::string, int> AudioOpusEncoder::encode(std::span<const float> stereoSamples) {
+tl::expected<std::string, int> AudioOpusEncoder::encode(std::span<const float> stereoSamples) {
     if (!encoder_ || stereoSamples.size() != static_cast<std::size_t>(kAudioFrameSamples) * kAudioChannels) {
-        return std::unexpected(OPUS_BAD_ARG);
+        return tl::unexpected(OPUS_BAD_ARG);
     }
-    int encodeError = OPUS_OK;
-    std::string packet;
-    packet.resize_and_overwrite(kAudioMaxPacketBytes, [&](char* dst, std::size_t cap) noexcept -> std::size_t {
-        const opus_int32 bytes = opus_encode_float(
-            encoder_, stereoSamples.data(), static_cast<int>(kAudioFrameSamples),
-            reinterpret_cast<unsigned char*>(dst), static_cast<opus_int32>(cap));
-        if (bytes <= 0) {
-            encodeError = static_cast<int>(bytes);
-            return 0;
-        }
-        return static_cast<std::size_t>(bytes);
-    });
-    if (encodeError != OPUS_OK || packet.empty()) {
-        return std::unexpected(encodeError != OPUS_OK ? encodeError : OPUS_INTERNAL_ERROR);
+    std::string packet(kAudioMaxPacketBytes, '\0');
+    const auto bytes = opus_encode_float(encoder_, stereoSamples.data(), static_cast<int>(kAudioFrameSamples),
+                                         reinterpret_cast<unsigned char*>(packet.data()), static_cast<opus_int32>(packet.size()));
+    if (bytes <= 0) {
+        return tl::unexpected(bytes < 0 ? static_cast<int>(bytes) : OPUS_INTERNAL_ERROR);
     }
+    packet.resize(static_cast<std::size_t>(bytes));
     return packet;
 }
 

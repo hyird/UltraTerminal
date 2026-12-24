@@ -1,0 +1,48 @@
+syntax = "proto3";
+package ultraterimal.wire;
+option optimize_for = LITE_RUNTIME;
+
+// Device control only: never forwarded to the desktop worker or echoed in a reply.
+message WindowsLoginRequest {
+  enum Action { UNSPECIFIED = 0; READ = 1; SAVE = 2; CLEAR = 3; }
+  uint64 request_id = 1;
+  Action action = 2;
+  string username = 3;
+  string domain = 4;
+  string password = 5;
+}
+message WindowsLoginResult {
+  uint64 request_id = 1;
+  bool success = 2;
+  bool saved = 3;
+  string username = 4;
+  string domain = 5;
+}
+message WindowsRestartRequest {
+  string operation_id = 1;
+  string device_id = 2;
+  uint64 expires_at_unix_seconds = 3;
+}
+message WindowsRestartResult {
+  enum Status { UNSPECIFIED = 0; ACCEPTED = 1; FAILED = 2; UNKNOWN = 3; }
+  string operation_id = 1;
+  Status status = 2;
+  uint32 win32_error = 3;
+}
+
+// Local SYSTEM service <-> LogonUI pipe only; never an Envelope body.
+message WindowsLoginHello {
+  enum Scenario { UNSPECIFIED = 0; LOGON = 1; UNLOCK = 2; }
+  uint32 version = 1;
+  uint32 windows_session_id = 2;
+  Scenario scenario = 3;
+}
+message WindowsLoginDelivery {
+  uint32 version = 1;
+  fixed64 expires_at = 2;
+  uint32 authentication_package = 3;
+  bytes protected_logon = 4;
+  string account = 5;
+  string sid = 6;
+  WindowsLoginHello.Scenario scenario = 7;
+}

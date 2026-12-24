@@ -1,7 +1,9 @@
 #include "server.config.h"
 
+#include <algorithm>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/http_authority.h>
@@ -10,20 +12,21 @@
 namespace ultraterimal::server {
 namespace {
 RUVIA_MODEL(ServerConfigModel,
-            RUVIA_OPTIONAL_FIELD(address, ruvia::string),
+            RUVIA_OPTIONAL_FIELD(workers, std::int64_t),
+            RUVIA_OPTIONAL_FIELD(address, ruvia::model_string),
             RUVIA_OPTIONAL_FIELD(port, std::int64_t),
             RUVIA_REQUIRED_FIELD(database, ruvia::json_object),
-            RUVIA_REQUIRED_FIELD(origin, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(web_root, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(agent_release_dir, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(native_address, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(native_public_address, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(native_host, ruvia::string),
+            RUVIA_REQUIRED_FIELD(origin, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(web_root, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(agent_release_dir, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(native_address, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(native_public_address, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(native_host, ruvia::model_string),
             RUVIA_OPTIONAL_FIELD(native_port, std::int64_t),
-            RUVIA_REQUIRED_FIELD(native_certificate_file, ruvia::string),
-            RUVIA_REQUIRED_FIELD(native_key_file, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(security_key_file, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(trusted_proxies, ruvia::array<ruvia::string>));
+            RUVIA_REQUIRED_FIELD(native_certificate_file, ruvia::model_string),
+            RUVIA_REQUIRED_FIELD(native_key_file, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(security_key_file, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(trusted_proxies, ruvia::model_array<ruvia::model_string>));
 } // namespace
 ServerConfig loadServerConfig(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
@@ -41,7 +44,7 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
         throw std::invalid_argument("Invalid gateway configuration");
     }
     const auto& model = *parsed;
-    const auto readText = [](const ruvia::string& value) {
+    const auto readText = [](const ruvia::model_string& value) {
         const auto v = value.view();
         if (v.empty() || v.find('\0') != std::string_view::npos) {
             throw std::invalid_argument("Invalid gateway setting");
@@ -54,12 +57,20 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
         }
         return static_cast<std::uint16_t>(p);
     };
-    const auto localPath = [&](const ruvia::string& value) {
+    const auto localPath = [&](const ruvia::model_string& value) {
         const auto t = readText(value);
         auto path = std::filesystem::path(std::u8string(t.begin(), t.end()));
         return path.is_absolute() ? path : file.parent_path() / path;
     };
     ServerConfig config;
+    // Each partition owns one web worker with a DB connection and one native
+    // worker. Allow deployments with a smaller CPU or DB budget to size both.
+    const auto cores = std::max(1u, std::thread::hardware_concurrency());
+    const auto workers = model.get<"workers">().value_or(std::max(1u, cores / 2));
+    if (workers < 1 || workers > cores) {
+        throw std::invalid_argument("workers must be positive and cannot exceed the available CPUs");
+    }
+    config.workers = static_cast<std::size_t>(workers);
     if (const auto& address = model.get<"address">()) {
         config.address = readText(*address);
     }
@@ -102,9 +113,6 @@ ServerConfig loadServerConfig(const std::filesystem::path& file) {
         throw std::invalid_argument("Invalid public native gateway address");
     }
     if (const auto& proxies = model.get<"trusted_proxies">()) {
-        if (proxies->size() > 64) {
-            throw std::invalid_argument("Too many trusted proxies");
-        }
         config.trustedProxies.reserve(proxies->size());
         for (const auto& entry : *proxies) {
             config.trustedProxies.push_back(readText(entry));

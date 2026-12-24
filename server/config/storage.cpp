@@ -7,17 +7,20 @@
 #include <ruvia/model_json.h>
 
 #include "common/database.h"
+#include "config/gateway_lease.h"
 #include "config/schema.h"
+#include "modules/devices/device.service.h"
+#include "modules/sessions/session.service.h"
 
 namespace ultraterimal::server {
 namespace {
 RUVIA_MODEL(DatabaseConfigModel,
-            RUVIA_OPTIONAL_FIELD(host, ruvia::string),
+            RUVIA_OPTIONAL_FIELD(host, ruvia::model_string),
             RUVIA_OPTIONAL_FIELD(port, std::int64_t),
-            RUVIA_OPTIONAL_FIELD(username, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(password, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(database, ruvia::string),
-            RUVIA_OPTIONAL_FIELD(tls_ca, ruvia::string));
+            RUVIA_OPTIONAL_FIELD(username, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(password, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(database, ruvia::model_string),
+            RUVIA_OPTIONAL_FIELD(tls_ca, ruvia::model_string));
 } // namespace
 DatabaseConfig parseDatabaseConfig(std::string_view json) {
     auto parsed = ruvia::parse_json<DatabaseConfigModel>(json, {.reject_unknown_fields_ = true});
@@ -25,7 +28,7 @@ DatabaseConfig parseDatabaseConfig(std::string_view json) {
         throw std::invalid_argument("Invalid MariaDB configuration");
     }
     const auto model = std::move(*parsed);
-    const auto readText = [](const ruvia::string& value) {
+    const auto readText = [](const ruvia::model_string& value) {
         const auto view = value.view();
         if (view.size() > 4096 || view.find('\0') != std::string_view::npos) {
             throw std::invalid_argument("Invalid MariaDB setting");
@@ -90,47 +93,55 @@ void migrateDatabase(const DatabaseConfig& settings) {
 }
 ruvia::task<bool> acquireGatewayLease(ruvia::db_executor db, std::string_view ownerId) {
     return db.in_transaction([ownerId = std::string(ownerId)](ruvia::db_transaction& tx) -> ruvia::task<bool> {
-        const auto existing = co_await tx.query("SELECT owner_id,expires_at>UTC_TIMESTAMP(6) AS active FROM gateway_leases WHERE name='gateway' FOR UPDATE");
-        if (!existing.empty() && dbField<bool>(existing.front().at("active")) && dbField<std::string_view>(existing.front().at("owner_id")) != ownerId) {
-            co_await tx.rollback();
+        // Lock even the first acquisition: two READ COMMITTED readers could
+        // otherwise both see an empty table. Check the time *after* the lock.
+        (void)co_await tx.execute("INSERT INTO gateway_leases(name,owner_id,expires_at) VALUES('gateway',?,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE name='gateway'", ownerId);
+        const auto result = co_await tx.execute("UPDATE gateway_leases SET owner_id=?,expires_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)) WHERE name='gateway' AND expires_at<=UTC_TIMESTAMP(6)", ownerId, GatewayLease::kDatabaseLifetime.count());
+        co_return result.affected_rows() == 1;
+    },
+                             kReadCommitted);
+}
+ruvia::task<bool> recoverGatewayState(ruvia::db_executor db, std::string_view ownerId) {
+    return db.in_transaction([ownerId = std::string(ownerId)](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        // Keep takeover and both recovery writes mutually exclusive. MariaDB
+        // timestamps are statement-scoped, so recheck after any lock waits.
+        constexpr auto ownerQuery = "SELECT 1 FROM gateway_leases WHERE name='gateway' AND owner_id=? AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE";
+        const auto owner = co_await tx.query(ownerQuery, ownerId);
+        if (owner.empty()) {
             co_return false;
         }
-        if (existing.empty()) {
-            (void)co_await tx.execute("INSERT INTO gateway_leases(name,owner_id,expires_at) VALUES('gateway',?,UTC_TIMESTAMP(6)+INTERVAL 10 SECOND)", ownerId);
-        } else {
-            (void)co_await tx.execute("UPDATE gateway_leases SET owner_id=?,expires_at=UTC_TIMESTAMP(6)+INTERVAL 10 SECOND WHERE name='gateway'", ownerId);
+        co_await SessionService::recoverAfterRestart(tx);
+        co_await DeviceService::recoverRestarts(tx);
+        const auto stillOwned = co_await tx.query(ownerQuery, ownerId);
+        if (stillOwned.empty()) {
+            co_await tx.rollback();
+            co_return false;
         }
         co_return true;
     },
                              kReadCommitted);
 }
-ruvia::task<bool> renewGatewayLease(ruvia::db_executor db, std::string_view ownerId) {
-    try {
-        const auto result = co_await db.execute("UPDATE gateway_leases SET expires_at=UTC_TIMESTAMP(6)+INTERVAL 10 SECOND WHERE name='gateway' AND owner_id=? AND expires_at>UTC_TIMESTAMP(6)", ownerId);
-        co_return result.affected_rows() == 1;
-    } catch (...) {
-        co_return false;
-    }
+ruvia::task<bool> renewGatewayLease(ruvia::db_executor db, const std::string& ownerId) {
+    const auto result = co_await db.execute("UPDATE gateway_leases SET expires_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)) WHERE name='gateway' AND owner_id=? AND expires_at>UTC_TIMESTAMP(6)", GatewayLease::kDatabaseLifetime.count(), ownerId);
+    co_return result.affected_rows() == 1;
 }
-ruvia::task<void> releaseGatewayLease(ruvia::db_executor db, std::string_view ownerId) {
-    try {
-        (void)co_await db.repository<GatewayLeaseEntity>().delete_by(GatewayLeaseEntity::column<"name">() == "gateway" && GatewayLeaseEntity::column<"owner_id">() == ownerId);
-    } catch (...) {
-    }
+ruvia::task<void> releaseGatewayLease(ruvia::db_executor db, const std::string& ownerId) {
+    (void)co_await db.repository<GatewayLeaseEntity>().delete_by(GatewayLeaseEntity::column<"name">() == "gateway" && GatewayLeaseEntity::column<"owner_id">() == ownerId);
 }
 ruvia::task<void> pruneExpiredHistory(ruvia::db_executor db) {
-    try {
-        (void)co_await db.execute("DELETE FROM session_channels WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM connection_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM identity_telegram_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM enrollment_codes WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM login_sessions WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM telegram_bindings WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 1 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM api_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) OR (expires_at IS NOT NULL AND expires_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM restart_operations WHERE status<>'PENDING' AND updated_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM remote_sessions WHERE state='closed' AND ended_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY LIMIT 1000");
-        (void)co_await db.execute("DELETE FROM audit_events WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL 90 DAY LIMIT 1000");
-    } catch (...) {
-    }
+    (void)co_await db.execute("DELETE FROM session_channels WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM connection_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM identity_telegram_verifications WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM enrollment_codes WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM login_sessions WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 7 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM telegram_bindings WHERE expires_at<UTC_TIMESTAMP(6)-INTERVAL 1 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM api_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) OR (expires_at IS NOT NULL AND expires_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY) LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM restart_operations WHERE status<>'PENDING' AND updated_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY LIMIT 1000");
+    (void)co_await db.execute("UPDATE agent_update_operations SET status='UNKNOWN',updated_at=UTC_TIMESTAMP(6) WHERE status IN ('PENDING','STARTED') AND expires_at<=UTC_TIMESTAMP(6) LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM agent_update_operations WHERE active_device IS NULL AND updated_at<UTC_TIMESTAMP(6)-INTERVAL 90 DAY LIMIT 1000");
+    (void)co_await db.execute("DELETE FROM audit_events WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL 90 DAY LIMIT 1000");
+    // Both child tables have bounded purge batches; a retained audit record
+    // or a backlog of expired channels must not block the whole session batch.
+    (void)co_await db.execute("DELETE FROM remote_sessions WHERE state='closed' AND ended_at<UTC_TIMESTAMP(6)-INTERVAL 30 DAY AND NOT EXISTS (SELECT 1 FROM session_channels WHERE session_id=remote_sessions.id) AND NOT EXISTS (SELECT 1 FROM audit_events WHERE session_id=remote_sessions.id) LIMIT 1000");
 }
 } // namespace ultraterimal::server

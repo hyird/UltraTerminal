@@ -1,10 +1,41 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "modules/identity/security.protocol.h"
+#include "modules/tokens/token.service.h"
 
 using namespace ultraterimal::server;
+namespace {
+void checkTokenAllowlist() {
+    AuthenticatedToken token;
+    if (!normalizeTokenDeviceIds(token.deviceIds) || !token.allowsDevice("any")) {
+        throw std::runtime_error("Empty allowlist must leave device grant checks unrestricted");
+    }
+    // 512 * 127 ASCII bytes and 511 commas fill TEXT exactly.
+    const std::string suffix(123, 'd');
+    for (int i = 1511; i >= 1000; --i) {
+        token.deviceIds.push_back(std::to_string(i) + suffix);
+    }
+    token.deviceIds.push_back("1000" + suffix);
+    if (!normalizeTokenDeviceIds(token.deviceIds) || token.deviceIds.size() != 512 || !token.allowsDevice("1000" + suffix) || !token.allowsDevice("1511" + suffix) || token.allowsDevice("1512" + suffix)) {
+        throw std::runtime_error("Exact-fit device allowlist lost a device or widened permissions");
+    }
+    token.deviceIds.back().push_back('x');
+    if (normalizeTokenDeviceIds(token.deviceIds)) {
+        throw std::runtime_error("Overlong CSV accepted");
+    }
+    for (const auto& invalid : std::vector<std::string>{"", "a,b", "a b", std::string("a\0b", 3), std::string(129, 'a')}) {
+        token.deviceIds = {"valid", invalid};
+        if (normalizeTokenDeviceIds(token.deviceIds)) {
+            throw std::runtime_error("Invalid allowlist identifier accepted");
+        }
+    }
+}
+} // namespace
+
 int main() {
     try {
         const std::string secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -45,7 +76,8 @@ int main() {
         if (!rejects("totp:bob", ciphertext) || !rejects("totp:alice", tampered) || !rejects("totp:alice", "v1:aa")) {
             throw std::runtime_error("Secret authentication failed");
         }
-        std::cout << "TOTP RFC vectors, replay limits, secret encryption and tamper checks passed\n";
+        checkTokenAllowlist();
+        std::cout << "TOTP RFC vectors, replay limits, secret encryption, tamper and token allowlist checks passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -191,8 +191,7 @@ struct NamedPipeTransport::State : std::enable_shared_from_this<State> {
             if (!size || size > kMaximumBytes) {
                 throw std::runtime_error("Invalid pipe message length");
             }
-            std::string message;
-            message.resize_and_overwrite(size, [](char*, std::size_t n) noexcept { return n; });
+            std::string message(size, '\0');
             co_await asio::async_read(self->pipe, asio::buffer(message), asio::use_awaitable);
             ++self->readGeneration;
             self->readDeadline.cancel();

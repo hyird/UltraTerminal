@@ -37,6 +37,9 @@ int main() {
     const auto drives = listWindowsFiles(driveReq);
     assert(drives.success());
     assert(drives.entries_size() > 0);
+    driveReq.set_after("d:" + drives.entries(drives.entries_size() - 1).name());
+    const auto driveEnd = listWindowsFiles(driveReq);
+    assert(driveEnd.success() && driveEnd.entries_size() == 0 && driveEnd.next_cursor().empty());
 
     FileListRequest dirReq;
     dirReq.set_request_id(2);
@@ -48,6 +51,13 @@ int main() {
     assert(listed.entries(0).name() == "sub");
     assert(!listed.entries(1).directory());
     assert(listed.entries(1).name() == "hello.txt");
+    assert(listed.next_cursor().empty());
+    dirReq.set_after("d:sub");
+    const auto filesOnly = listWindowsFiles(dirReq);
+    assert(filesOnly.success() && filesOnly.entries_size() == 1 && filesOnly.entries(0).name() == "hello.txt" && filesOnly.next_cursor().empty());
+    dirReq.set_after("f:../sub");
+    const auto invalid = listWindowsFiles(dirReq);
+    assert(!invalid.success() && invalid.error() == FILE_ERROR_INVALID_PATH && invalid.next_cursor().empty());
 
     // 2. Stat existing and missing files
     FileStatRequest statReq;

@@ -5,8 +5,8 @@
 #include <string>
 #include <utility>
 
-#include <ruvia/event_loop.h>
-#include <ruvia/task_scope.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_pool.h>
 #include <ruvia/worker_timer.h>
 
 #include "features/desktop/optimization.runtime.h"
@@ -49,7 +49,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
     frame.set_sequence(2);
     bool completed = false, accepted = false;
     {
-        ruvia::task_scope writes(worker);
+        ruvia::task_group writes(worker);
         bool writesJoined = false;
         std::exception_ptr writesFailure;
         try {
@@ -83,7 +83,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             require(second->enqueuedAt - second->receivedAt >= std::chrono::milliseconds(5), "Admission backpressure disappeared from queue timing sidecar");
             completed = accepted = false;
             {
-                ruvia::task_scope closing(worker);
+                ruvia::task_group closing(worker);
                 bool closingJoined = false;
                 std::exception_ptr closingFailure;
                 try {
@@ -166,7 +166,7 @@ void diagnostics() {
 int main() {
     try {
         diagnostics();
-        ruvia::event_loop_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
+        ruvia::worker_pool pool({.loop_count_ = 1, .blocking_pool_ = nullptr});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker())).take_value();

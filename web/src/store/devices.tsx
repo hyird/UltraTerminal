@@ -7,9 +7,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { observeDevices } from "../pages/devices/device.service";
-import type { Device } from "../pages/devices/device.types";
-import type { Approval, TelegramInfo } from "../pages/identity/identity.types";
+import { observeDevices } from "../modules/devices/device.service";
+import type { Device } from "../modules/devices/device.types";
+import type {
+  Approval,
+  TelegramInfo,
+} from "../modules/identity/identity.types";
 import { useAuth } from "./auth";
 
 export interface DevicesState {
@@ -51,10 +54,8 @@ export function DeviceProvider({ children }: { children: ReactNode }) {
       },
       (item) =>
         setDevices((items) => {
-          const found = items.some((entry) => entry.id === item.id);
-          return found
-            ? items.map((entry) => (entry.id === item.id ? item : entry))
-            : [...items, item];
+          const index = items.findIndex((entry) => entry.id === item.id);
+          return index < 0 ? [...items, item] : items.with(index, item);
         }),
       (id) => setDevices((items) => items.filter((entry) => entry.id !== id)),
       setApprovals,

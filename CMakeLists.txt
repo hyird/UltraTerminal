@@ -26,18 +26,17 @@ if(ULTRATERIMAL_BUILD_AGENT OR ULTRATERIMAL_BUILD_SERVER)
     set(RUVIA_ENABLE_POSTGRESQL OFF CACHE BOOL "" FORCE)
     set(RUVIA_ENABLE_REDIS OFF CACHE BOOL "" FORCE)
     # Ruvia v2.0.0
-    if(ULTRATERIMAL_BUILD_SERVER)
-        set(ruvia_patch PATCH_COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_websocket.cmake")
-    endif()
     FetchContent_Declare(ruvia
         SYSTEM
-        ${ruvia_patch}
         GIT_REPOSITORY https://github.com/hyird/Ruvia.git
-        GIT_TAG 6c2af4eddff259e22e56313ae8370dfb7dde3911)
+        GIT_TAG c2ab2dd36f3daabd757b251417e8c446254276e1)
     FetchContent_MakeAvailable(ruvia)
 endif()
 add_subdirectory(protocol)
 if(ULTRATERIMAL_BUILD_AGENT)
+    if(WIN32)
+        enable_language(RC)
+    endif()
     add_subdirectory(agent)
 endif()
 if(ULTRATERIMAL_BUILD_SERVER)

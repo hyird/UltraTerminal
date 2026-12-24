@@ -16,7 +16,7 @@ import { Choice, Notice, failureText } from "../../components/form";
 import { Icon } from "../../components/icon";
 import { ApiError, formatLocalTime } from "../../lib/http";
 import { useAuth } from "../../store/auth";
-import { useDesktops } from "../../store/desktops";
+import { useSessions } from "../../store/sessions";
 import { DeviceActionDialog, type DeviceAction } from "./actions";
 import {
   ApprovalDialog,
@@ -25,7 +25,7 @@ import {
 } from "./connect_dialogs";
 import { GrantsDialog } from "./grants";
 import { useDevices } from "../../store/devices";
-import type { Device } from "./device.types";
+import type { Device } from "../../modules/devices/device.types";
 export function DevicesPage() {
   return <DeviceList feed={useDevices()} mode="personal" />;
 }
@@ -41,7 +41,7 @@ function DeviceList({
 }) {
   const administrator = useAuth().user?.role === "admin";
   const requests = useConnectionRequests();
-  const desktops = useDesktops();
+  const sessions = useSessions();
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(1);
@@ -95,11 +95,10 @@ function DeviceList({
     ) => {
       setError("");
       try {
-        if (target === "terminal") {
-          await desktops.connectTerminal(device, undefined, code);
-        } else {
-          await desktops.connect(device, undefined, preempt, code);
-        }
+        await sessions.connect(device, target, {
+          preempt,
+          verificationCode: code,
+        });
         setVerification(null);
         setVerificationError("");
         setTakeover(null);
@@ -133,7 +132,7 @@ function DeviceList({
         else setError(failureText(error));
       }
     },
-    [desktops],
+    [sessions],
   );
   const title = personal ? "我的设备" : "设备授权";
   const columns = useMemo<DataGridColumn<Device>[]>(
@@ -243,8 +242,12 @@ function DeviceList({
         header: "操作",
         minWidth: 120,
         cell: (device) => {
-          const defaultTarget: "desktop" | "terminal" =
-            device.platform === "linux-x64" ? "terminal" : "desktop";
+          const canManageCredentials =
+            device.manageCredentials && device.windowsLoginAvailable;
+          const defaultTarget =
+            !device.captureAvailable && device.terminalAvailable
+              ? "terminal"
+              : "desktop";
           const selectedTarget = targets[device.id] ?? defaultTarget;
           const selectedAvailable =
             selectedTarget === "terminal"
@@ -260,14 +263,14 @@ function DeviceList({
                 {personal && device.desktop && (
                   <ButtonGroup
                     variant="secondary"
-                    isDisabled={!device.online || !!desktops.connecting}
+                    isDisabled={!device.online || !!sessions.connecting}
                   >
                     <Button
                       variant="secondary"
-                      isPending={desktops.connecting === device.id}
+                      isPending={sessions.connecting === device.id}
                       isDisabled={
                         !device.online ||
-                        !!desktops.connecting ||
+                        !!sessions.connecting ||
                         !selectedAvailable
                       }
                       onPress={() => startConnect(selectedTarget)}
@@ -282,7 +285,7 @@ function DeviceList({
                       <Button
                         variant="secondary"
                         isIconOnly
-                        isDisabled={!device.online || !!desktops.connecting}
+                        isDisabled={!device.online || !!sessions.connecting}
                         aria-label={`切换 ${device.name} 连接方式`}
                       >
                         <ButtonGroup.Separator />
@@ -337,8 +340,7 @@ function DeviceList({
                 ) : (
                   (device.canManage ||
                     administrator ||
-                    (device.manageCredentials &&
-                      device.platform === "windows-x64")) && (
+                    canManageCredentials) && (
                     <Dropdown>
                       <Button
                         variant="ghost"
@@ -394,15 +396,14 @@ function DeviceList({
                               </Dropdown.Item>
                             </>
                           )}
-                          {device.manageCredentials &&
-                            device.platform === "windows-x64" && (
-                              <Dropdown.Item
-                                id="credentials"
-                                textValue="Windows 凭据"
-                              >
-                                <Label>Windows 凭据</Label>
-                              </Dropdown.Item>
-                            )}
+                          {canManageCredentials && (
+                            <Dropdown.Item
+                              id="credentials"
+                              textValue="Windows 凭据"
+                            >
+                              <Label>Windows 凭据</Label>
+                            </Dropdown.Item>
+                          )}
                           {device.canManage && (
                             <Dropdown.Item
                               id="remove"
@@ -423,7 +424,7 @@ function DeviceList({
         },
       },
     ],
-    [personal, mode, administrator, targets, desktops.connecting, connect],
+    [personal, mode, administrator, targets, sessions.connecting, connect],
   );
   return (
     <Page
@@ -563,7 +564,7 @@ function DeviceList({
       />
       <TakeoverDialog
         device={takeover}
-        connecting={!!desktops.connecting}
+        connecting={!!sessions.connecting}
         onClose={() => setTakeover(null)}
         onTakeover={(device) => connect(device, true)}
       />

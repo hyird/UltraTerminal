@@ -11,10 +11,10 @@ import {
   failureText,
 } from "../../components/form";
 import { useAuth } from "../../store/auth";
-import { listAccounts } from "../identity/identity.service";
-import type { Account } from "../identity/identity.types";
-import { listGrants, saveGrant } from "./device.service";
-import type { Device, DeviceGrant } from "./device.types";
+import { listAccounts } from "../../modules/identity/identity.service";
+import type { Account } from "../../modules/identity/identity.types";
+import { listGrants, saveGrant } from "../../modules/devices/device.service";
+import type { Device, DeviceGrant } from "../../modules/devices/device.types";
 const emptyGrant: DeviceGrant = {
   userId: "",
   username: "",

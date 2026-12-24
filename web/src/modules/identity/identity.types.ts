@@ -6,6 +6,7 @@ export interface User {
 export interface Account extends User {
   disabled: boolean;
   totp: boolean;
+  createdAt: string;
 }
 export interface SecurityInfo {
   totp: boolean;

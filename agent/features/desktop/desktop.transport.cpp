@@ -1,18 +1,17 @@
 #include "desktop.transport.h"
 
 #include <array>
+#include <asio/bind_executor.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
+#include <asio/use_awaitable.hpp>
 #include <atomic>
 #include <chrono>
-#include <exception>
 #include <limits>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/task.h>
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
@@ -21,40 +20,24 @@
 
 namespace ultraterimal::agent {
 namespace {
-// The submitted task owns the factory until its Asio operation completes.
 template <typename T, typename Fn>
-ruvia::task<T> runChannelOperation(ruvia::event_loop loop, Fn makeAwaitable) {
-    std::exception_ptr failure;
-    auto result = co_await ruvia::async_asio<T>(loop.worker(), [&](auto done) {
-        asio::co_spawn(ruvia::asio_executor(loop), makeAwaitable(),
-                       [&failure, done = std::move(done)](std::exception_ptr error, auto... values) mutable {
-                           failure = std::move(error);
-                           done({}, std::move(values)...);
-                       });
-    });
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if constexpr (!std::is_void_v<T>) {
-        co_return std::move(result).take_value();
-    }
-}
-template <typename T, typename Fn>
-asio::awaitable<T> onLoop(ruvia::event_loop caller, ruvia::event_loop target, Fn makeAwaitable) {
+asio::awaitable<T> onLoop(ruvia::event_loop_ref caller, ruvia::event_loop_ref target, Fn makeAwaitable) {
     if (target.worker().is_current()) {
         co_return co_await makeAwaitable();
     }
-    auto submitted = target.submit(runChannelOperation<T>(target, std::move(makeAwaitable)));
-    if (!submitted.accepted()) {
+    if (!target.worker().accepting()) {
         throw std::runtime_error("Desktop transport loop unavailable");
     }
-    co_return co_await ruvia::as_awaitable(std::move(submitted).take_value().await(caller.worker()));
+    // co_spawn owns the factory through completion. The calling coroutine
+    // joins the foreign I/O and resumes on its own worker, including on error.
+    co_return co_await asio::co_spawn(ruvia::asio_executor(target), std::move(makeAwaitable),
+                                      asio::bind_executor(ruvia::asio_executor(caller), asio::use_awaitable));
 }
 } // namespace
 struct DesktopTransport::State : std::enable_shared_from_this<State> {
-    ruvia::event_loop ownerLoop;
-    ruvia::event_loop inputLoop;
-    ruvia::event_loop videoLoop;
+    ruvia::event_loop_ref ownerLoop;
+    ruvia::event_loop_ref inputLoop;
+    ruvia::event_loop_ref videoLoop;
     std::array<std::unique_ptr<DeviceTransport>, 2> sockets;
     std::array<ScopedDeadline, 2> writeDeadlines;
     std::array<std::string, 2> channelIds;
@@ -73,7 +56,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     std::atomic_bool browserRequestedV2{false};
     std::atomic_bool browserRequestedContinuous{false};
 
-    State(ruvia::event_loop owner, ConnectionConfig config, const wire::Envelope& open, ruvia::event_loop input, ruvia::event_loop video)
+    State(ruvia::event_loop_ref owner, ConnectionConfig config, const wire::Envelope& open, ruvia::event_loop_ref input, ruvia::event_loop_ref video)
         : ownerLoop(std::move(owner)), inputLoop(input.valid() ? std::move(input) : ownerLoop), videoLoop(video.valid() ? std::move(video) : ownerLoop) {
         if (!protocol::validateMessage(open) || !open.has_session_open() || open.session_open().kind() != wire::DESKTOP || !open.channel_id().empty()) {
             throw std::invalid_argument("Invalid desktop session grant");
@@ -113,7 +96,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
         } else if (ownerLoop.valid()) {
             (void)ownerLoop.defer_cleanup([self = shared_from_this()] { self->deadline.disarm(); });
         }
-        const auto dispatchCancel = [this](const ruvia::event_loop& target, std::size_t slot) {
+        const auto dispatchCancel = [this](const ruvia::event_loop_ref& target, std::size_t slot) {
             if (!target.valid() || target.worker().is_current()) {
                 cancelSlot(slot);
             } else {
@@ -271,7 +254,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
         }
     }
 };
-DesktopTransport::DesktopTransport(ruvia::event_loop ownerLoop, ConnectionConfig config, wire::Envelope sessionOpen, ruvia::event_loop inputLoop, ruvia::event_loop videoLoop)
+DesktopTransport::DesktopTransport(ruvia::event_loop_ref ownerLoop, ConnectionConfig config, wire::Envelope sessionOpen, ruvia::event_loop_ref inputLoop, ruvia::event_loop_ref videoLoop)
     : state_(std::make_shared<State>(std::move(ownerLoop), std::move(config), sessionOpen, std::move(inputLoop), std::move(videoLoop))) {}
 DesktopTransport::~DesktopTransport() { state_->cancel(); }
 asio::awaitable<void> DesktopTransport::connect(std::string credential) { return State::connectOwned(state_, std::move(credential)); }

@@ -111,7 +111,7 @@ struct WindowsLoginInbox::State {
         }
         return S_OK;
     }
-    std::expected<std::optional<wire::WindowsLoginDelivery>, HRESULT> receive() {
+    tl::expected<std::optional<wire::WindowsLoginDelivery>, HRESULT> receive() {
         DWORD count = 0;
         if (!pending) {
             return std::optional<wire::WindowsLoginDelivery>{};
@@ -122,17 +122,17 @@ struct WindowsLoginInbox::State {
                 return std::optional<wire::WindowsLoginDelivery>{};
             }
             pending = false;
-            return std::unexpected(HRESULT_FROM_WIN32(error));
+            return tl::unexpected(HRESULT_FROM_WIN32(error));
         }
         pending = false;
         if (phase == Phase::kAccept) {
             ULONG processId = 0, sessionId = 0;
             if (!GetNamedPipeClientProcessId(pipe.get(), &processId) || !GetNamedPipeClientSessionId(pipe.get(), &sessionId) || sessionId != 0) {
-                return std::unexpected(E_ACCESSDENIED);
+                return tl::unexpected(E_ACCESSDENIED);
             }
             auto verified = openWindowsLoginServicePeer(processId);
             if (!verified) {
-                return std::unexpected(E_ACCESSDENIED);
+                return tl::unexpected(E_ACCESSDENIED);
             }
             peer = std::move(*verified);
             wire::WindowsLoginHello hello;
@@ -143,17 +143,17 @@ struct WindowsLoginInbox::State {
             phase = Phase::kHello;
             prepare();
             if (!WriteFile(pipe.get(), output.data(), static_cast<DWORD>(output.size()), nullptr, &operation) && GetLastError() != ERROR_IO_PENDING) {
-                return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+                return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
             }
             arm();
         } else if (phase == Phase::kHello) {
             if (count != output.size()) {
-                return std::unexpected(E_FAIL);
+                return tl::unexpected(E_FAIL);
             }
             output.clear();
             const auto result = read(Phase::kDelivery);
             if (FAILED(result)) {
-                return std::unexpected(result);
+                return tl::unexpected(result);
             }
         } else if (phase == Phase::kDelivery) {
             wire::WindowsLoginDelivery delivery;
@@ -171,55 +171,55 @@ struct WindowsLoginInbox::State {
             const bool parsed = count && delivery.ParseFromArray(input.data(), static_cast<int>(count));
             SecureZeroMemory(input.data(), input.size());
             if (!parsed || WaitForSingleObject(peer.get(), 0) != WAIT_TIMEOUT) {
-                return std::unexpected(E_ACCESSDENIED);
+                return tl::unexpected(E_ACCESSDENIED);
             }
             const auto result = read(Phase::kMonitor);
             if (FAILED(result)) {
-                return std::unexpected(result);
+                return tl::unexpected(result);
             }
             returned = true;
             return std::optional<wire::WindowsLoginDelivery>(std::move(delivery));
         } else {
             // No second submission or additional command is valid on this lease.
-            return std::unexpected(E_ABORT);
+            return tl::unexpected(E_ABORT);
         }
         return std::optional<wire::WindowsLoginDelivery>{};
     }
 };
 WindowsLoginInbox::WindowsLoginInbox(std::unique_ptr<State> state) : state_(std::move(state)) {}
 WindowsLoginInbox::~WindowsLoginInbox() = default;
-std::expected<std::unique_ptr<WindowsLoginInbox>, HRESULT> WindowsLoginInbox::create(HWND window, UINT message, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept {
+tl::expected<std::unique_ptr<WindowsLoginInbox>, HRESULT> WindowsLoginInbox::create(HWND window, UINT message, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept {
     DWORD session = 0;
     if (!window || (scenario != CPUS_LOGON && scenario != CPUS_UNLOCK_WORKSTATION) ||
         !ProcessIdToSessionId(GetCurrentProcessId(), &session) || !openWindowsLoginUiPeer(GetCurrentProcessId(), session)) {
-        return std::unexpected(E_ACCESSDENIED);
+        return tl::unexpected(E_ACCESSDENIED);
     }
     try {
         auto state = std::make_unique<State>(window, message, session, scenario);
         const auto status = state->start();
         if (FAILED(status)) {
-            return std::unexpected(status);
+            return tl::unexpected(status);
         }
         return std::unique_ptr<WindowsLoginInbox>(new WindowsLoginInbox(std::move(state)));
     } catch (...) {
-        return std::unexpected(E_OUTOFMEMORY);
+        return tl::unexpected(E_OUTOFMEMORY);
     }
 }
 bool WindowsLoginInbox::matches(WPARAM cookie) const noexcept { return cookie == state_->cookie; }
-std::expected<std::optional<wire::WindowsLoginDelivery>, HRESULT> WindowsLoginInbox::receive() noexcept {
+tl::expected<std::optional<wire::WindowsLoginDelivery>, HRESULT> WindowsLoginInbox::receive() noexcept {
     try {
         return state_->receive();
     } catch (...) {
-        return std::unexpected(E_FAIL);
+        return tl::unexpected(E_FAIL);
     }
 }
-std::expected<UniqueHandle, HRESULT> WindowsLoginInbox::lease() const noexcept {
+tl::expected<UniqueHandle, HRESULT> WindowsLoginInbox::lease() const noexcept {
     if (state_->phase != State::Phase::kMonitor || WaitForSingleObject(state_->peer.get(), 0) != WAIT_TIMEOUT) {
-        return std::unexpected(E_ACCESSDENIED);
+        return tl::unexpected(E_ACCESSDENIED);
     }
     HANDLE handle = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), state_->pipe.get(), GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+        return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
     }
     return UniqueHandle(handle);
 }

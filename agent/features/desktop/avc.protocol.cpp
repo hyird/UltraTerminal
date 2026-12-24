@@ -31,9 +31,9 @@ std::size_t findNextStartCode(std::span<const std::uint8_t> bytes, std::size_t f
     return size;
 }
 } // namespace
-std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::span<const std::uint8_t> bytes, const std::string& previousCodec) {
+tl::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::span<const std::uint8_t> bytes, const std::string& previousCodec) {
     if (bytes.empty() || bytes.size() > protocol::kMaximumMessageBytes - 1024) {
-        return std::unexpected(VideoEncodeError::kFrameTooLarge);
+        return tl::unexpected(VideoEncodeError::kFrameTooLarge);
     }
     const auto prefix = [&bytes](std::size_t at) -> std::size_t {
         if (at + 3 <= bytes.size() && bytes[at] == 0 && bytes[at + 1] == 0) {
@@ -51,17 +51,17 @@ std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::spa
     for (std::size_t at = 0; at < bytes.size();) {
         const auto start = prefix(at);
         if (!start || at + start == bytes.size()) {
-            return std::unexpected(VideoEncodeError::kCodecFailure);
+            return tl::unexpected(VideoEncodeError::kCodecFailure);
         }
         const auto payload = at + start;
         const auto end = findNextStartCode(bytes, payload + 1);
         const auto type = bytes[payload] & 31;
         if ((bytes[payload] & 128) || !type || type >= 24) {
-            return std::unexpected(VideoEncodeError::kCodecFailure);
+            return tl::unexpected(VideoEncodeError::kCodecFailure);
         }
         if (type == 7) {
             if (end - payload < 4 || slice) {
-                return std::unexpected(VideoEncodeError::kCodecFailure);
+                return tl::unexpected(VideoEncodeError::kCodecFailure);
             }
             constexpr char hex[] = "0123456789ABCDEF";
             std::string codec = "avc1.";
@@ -70,13 +70,13 @@ std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::spa
                 codec += hex[bytes[payload + i] & 15];
             }
             if (sps && codec != description.codec) {
-                return std::unexpected(VideoEncodeError::kCodecFailure);
+                return tl::unexpected(VideoEncodeError::kCodecFailure);
             }
             description.codec = std::move(codec);
             sps = true;
         } else if (type == 8) {
             if (end - payload < 2 || slice) {
-                return std::unexpected(VideoEncodeError::kCodecFailure);
+                return tl::unexpected(VideoEncodeError::kCodecFailure);
             }
             pps = true;
         } else if (type == 5 || type == 1) {
@@ -88,7 +88,7 @@ std::expected<VideoFrameDescription, VideoEncodeError> describeAvcFrame(std::spa
     }
     if (!slice || description.codec.empty() || (description.keyFrame && (!sps || !pps || delta)) ||
         (!description.keyFrame && description.codec != previousCodec)) {
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
     return description;
 }

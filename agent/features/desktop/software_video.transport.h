@@ -1,9 +1,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <span>
+#include <tl/expected.hpp>
 
 #include "video.types.h"
 
@@ -17,13 +17,13 @@ class SoftwareVideoEncoder {
     void setRate(std::uint32_t framesPerSecond, std::uint32_t bitrate);
     SoftwareVideoEncoder(const SoftwareVideoEncoder&) = delete;
     SoftwareVideoEncoder& operator=(const SoftwareVideoEncoder&) = delete;
-    std::expected<EncodedVideoFrame, VideoEncodeError> encodeI420(std::span<const std::uint8_t> i420,
-                                                                  std::uint64_t timestampMicroseconds,
-                                                                  bool forceKeyFrame = false);
-    std::expected<EncodedVideoFrame, VideoEncodeError> encode(std::span<const std::uint8_t> bgra,
-                                                              std::size_t stride,
-                                                              std::uint64_t timestampMicroseconds,
-                                                              bool forceKeyFrame = false);
+    tl::expected<EncodedVideoFrame, VideoEncodeError> encodeI420(std::span<const std::uint8_t> i420,
+                                                                 std::uint64_t timestampMicroseconds,
+                                                                 bool forceKeyFrame = false);
+    tl::expected<EncodedVideoFrame, VideoEncodeError> encode(std::span<const std::uint8_t> bgra,
+                                                             std::size_t stride,
+                                                             std::uint64_t timestampMicroseconds,
+                                                             bool forceKeyFrame = false);
 
   private:
     struct State;

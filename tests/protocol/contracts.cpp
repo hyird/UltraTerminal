@@ -25,6 +25,40 @@ int main() {
         require(!protocol::validFilePathText(std::string("a\0b", 3), false), "NUL path accepted");
         require(!protocol::validFilePathText(std::string(protocol::kMaximumFilePathBytes + 1, 'a'), false), "Oversized path accepted");
         require(protocol::fileErrorCodeName(wire::FILE_ERROR_LIMIT_EXCEEDED) == "limit_exceeded", "Unexpected error code name");
+        for (const auto* cursor : {"", "d:C:\\", "f:back\\slash:tail", "d:目录", "f: "}) {
+            require(protocol::validFileListCursor(cursor), "Valid directory cursor rejected");
+        }
+        for (const auto* cursor : {"d", "d:", "F:name", "x:name", "file:name", "f:/abs", "d:a/b", "f:.", "d:..", "f:\xFF", "d:\xC0\xAF", "f:\xED\xA0\x80"}) {
+            require(!protocol::validFileListCursor(cursor), "Malformed directory cursor accepted");
+        }
+        require(!protocol::validFileListCursor(std::string("f:a\0b", 5)), "NUL in cursor accepted");
+        require(!protocol::validFileListCursor("f:" + std::string(protocol::kMaximumFileListNameBytes + 1, 'x')), "Oversized cursor name accepted");
+
+        wire::Envelope rejection;
+        rejection.set_protocol_version(protocol::kVersion);
+        rejection.set_sequence(1);
+        const std::string transferId(64, 'a');
+        rejection.mutable_file_transfer_rejected()->set_transfer_id(transferId);
+        const auto encoded = protocol::encodeMessage(rejection);
+        require(encoded.has_value(), "Valid transfer rejection refused");
+        const auto decoded = protocol::decodeMessageForRelay(*encoded);
+        require(decoded && decoded->message.file_transfer_rejected().transfer_id() == transferId && !decoded->omittedPayloadBytes, "Transfer rejection lost on relay");
+        rejection.set_session_id("desktop");
+        require(!protocol::encodeMessage(rejection), "Session-scoped transfer rejection accepted");
+        rejection.clear_session_id();
+        rejection.set_base_frame_id(1);
+        require(!protocol::encodeMessage(rejection), "Transfer rejection accepted frame metadata");
+        rejection.clear_base_frame_id();
+        rejection.mutable_file_transfer_rejected()->set_reason(wire::FileTransferRejected::SETUP_FAILED);
+        const auto failed = protocol::decodeMessage(rejection.SerializeAsString());
+        require(failed && failed->file_transfer_rejected().reason() == wire::FileTransferRejected::SETUP_FAILED, "Setup failure became a busy refusal");
+        rejection.mutable_file_transfer_rejected()->set_reason(static_cast<wire::FileTransferRejected::Reason>(99));
+        require(!protocol::decodeMessage(rejection.SerializeAsString()), "Unknown transfer rejection accepted");
+        rejection.mutable_file_transfer_rejected()->set_reason(wire::FileTransferRejected::BUSY);
+        for (const auto& id : {std::string{}, std::string(63, 'a'), std::string(65, 'b'), std::string(64, 'C'), std::string(64, 'g')}) {
+            rejection.mutable_file_transfer_rejected()->set_transfer_id(id);
+            require(!protocol::decodeMessage(rejection.SerializeAsString()), "Malformed transfer rejection ID accepted");
+        }
 
         wire::FileTransferFrame frame;
         require(!protocol::decodeFileTransferFrame(frame.SerializeAsString()), "Empty FileTransferFrame accepted");

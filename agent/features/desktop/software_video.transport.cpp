@@ -1,7 +1,6 @@
 #include "software_video.transport.h"
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -152,23 +151,23 @@ void SoftwareVideoEncoder::setRate(std::uint32_t framesPerSecond, std::uint32_t 
     state_->config.framesPerSecond = framesPerSecond;
     state_->config.bitrate = bitrate;
 }
-std::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encodeI420(std::span<const std::uint8_t> i420,
-                                                                                    std::uint64_t timestampMicroseconds,
-                                                                                    bool forceKeyFrame) {
+tl::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encodeI420(std::span<const std::uint8_t> i420,
+                                                                                   std::uint64_t timestampMicroseconds,
+                                                                                   bool forceKeyFrame) {
     auto& state = *state_;
     const auto width = state.config.width, height = state.config.height;
     const auto expectedBytes = static_cast<std::size_t>(width) * height * 3 / 2;
     if (i420.size() < expectedBytes) {
-        return std::unexpected(VideoEncodeError::kInvalidPixels);
+        return tl::unexpected(VideoEncodeError::kInvalidPixels);
     }
     if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<long long>::max()) ||
         (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
+        return tl::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     const bool requireKeyFrame = forceKeyFrame || state.refreshRequired;
     if (requireKeyFrame && state.encoder->ForceIntraFrame(true) != cmResultSuccess) {
         state.refreshRequired = true;
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
     state.lastTimestamp = timestampMicroseconds;
     SSourcePicture picture{};
@@ -186,77 +185,67 @@ std::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encodeI
     SFrameBSInfo info{};
     state.refreshRequired = true; // Any failed or oversized output forces a new independent baseline.
     if (state.encoder->EncodeFrame(&picture, &info) != cmResultSuccess) {
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
     if (info.eFrameType == videoFrameTypeSkip) {
-        return std::unexpected(VideoEncodeError::kFrameSkipped);
+        return tl::unexpected(VideoEncodeError::kFrameSkipped);
     }
     constexpr auto kMaximumVideoBytes = protocol::kMaximumMessageBytes - 1024;
     if (info.iFrameSizeInBytes <= 0 || static_cast<std::size_t>(info.iFrameSizeInBytes) > kMaximumVideoBytes ||
         info.iLayerNum <= 0 || info.iLayerNum > MAX_LAYER_NUM_OF_FRAME) {
-        return std::unexpected(VideoEncodeError::kFrameTooLarge);
+        return tl::unexpected(VideoEncodeError::kFrameTooLarge);
     }
     EncodedVideoFrame frame;
     frame.timestampMicroseconds = timestampMicroseconds;
     frame.keyFrame = info.eFrameType == videoFrameTypeIDR;
     if (requireKeyFrame && !frame.keyFrame) {
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
-    std::size_t totalBytes = 0;
+    const auto totalBytes = static_cast<std::size_t>(info.iFrameSizeInBytes);
+    frame.annexB.reserve(totalBytes);
     for (int i = 0; i < info.iLayerNum; ++i) {
         const auto& layer = info.sLayerInfo[i];
         if (layer.iNalCount < 0 || layer.iNalCount > MAX_NAL_UNITS_IN_LAYER || !layer.pBsBuf || !layer.pNalLengthInByte) {
-            return std::unexpected(VideoEncodeError::kCodecFailure);
+            return tl::unexpected(VideoEncodeError::kCodecFailure);
         }
+        std::size_t layerBytes = 0;
         for (int j = 0; j < layer.iNalCount; ++j) {
             const auto length = layer.pNalLengthInByte[j];
-            if (length <= 0 || totalBytes + static_cast<std::size_t>(length) > static_cast<std::size_t>(info.iFrameSizeInBytes)) {
-                return std::unexpected(VideoEncodeError::kFrameTooLarge);
+            if (length <= 0 || static_cast<std::size_t>(length) > totalBytes - frame.annexB.size() - layerBytes) {
+                return tl::unexpected(VideoEncodeError::kFrameTooLarge);
             }
-            totalBytes += static_cast<std::size_t>(length);
+            layerBytes += static_cast<std::size_t>(length);
         }
+        frame.annexB.append(reinterpret_cast<const char*>(layer.pBsBuf), layerBytes);
     }
-    if (totalBytes != static_cast<std::size_t>(info.iFrameSizeInBytes)) {
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+    if (frame.annexB.size() != totalBytes) {
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
-    frame.annexB.resize_and_overwrite(totalBytes, [&](char* dst, std::size_t) noexcept {
-        std::size_t outOffset = 0;
-        for (int i = 0; i < info.iLayerNum; ++i) {
-            const auto& layer = info.sLayerInfo[i];
-            std::size_t layerBytes = 0;
-            for (int j = 0; j < layer.iNalCount; ++j) {
-                layerBytes += static_cast<std::size_t>(layer.pNalLengthInByte[j]);
-            }
-            std::memcpy(dst + outOffset, layer.pBsBuf, layerBytes);
-            outOffset += layerBytes;
-        }
-        return totalBytes;
-    });
     const auto description = describeAvcFrame(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(frame.annexB.data()), frame.annexB.size()), state.codec);
     if (!description || description->keyFrame != frame.keyFrame) {
-        return std::unexpected(VideoEncodeError::kCodecFailure);
+        return tl::unexpected(VideoEncodeError::kCodecFailure);
     }
     state.codec = description->codec;
     frame.codec = state.codec;
     state.refreshRequired = false;
     return frame;
 }
-std::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encode(std::span<const std::uint8_t> bgra,
-                                                                                std::size_t stride,
-                                                                                std::uint64_t timestampMicroseconds,
-                                                                                bool forceKeyFrame) {
+tl::expected<EncodedVideoFrame, VideoEncodeError> SoftwareVideoEncoder::encode(std::span<const std::uint8_t> bgra,
+                                                                               std::size_t stride,
+                                                                               std::uint64_t timestampMicroseconds,
+                                                                               bool forceKeyFrame) {
     auto& state = *state_;
     const auto width = state.config.width, height = state.config.height;
     if (stride < static_cast<std::size_t>(width) * 4 || stride > 64 * 1024 * 1024 / height || bgra.size() < stride * height) {
-        return std::unexpected(VideoEncodeError::kInvalidPixels);
+        return tl::unexpected(VideoEncodeError::kInvalidPixels);
     }
     if (timestampMicroseconds > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
         (state.lastTimestamp && timestampMicroseconds <= *state.lastTimestamp)) {
-        return std::unexpected(VideoEncodeError::kInvalidTimestamp);
+        return tl::unexpected(VideoEncodeError::kInvalidTimestamp);
     }
     state.i420.resize(static_cast<std::size_t>(width) * height * 3 / 2);
     if (!convertVideoPixels(bgra, stride, width, height, VideoPixelFormat::kI420, state.i420)) {
-        return std::unexpected(VideoEncodeError::kInvalidPixels);
+        return tl::unexpected(VideoEncodeError::kInvalidPixels);
     }
     return encodeI420(state.i420, timestampMicroseconds, forceKeyFrame);
 }

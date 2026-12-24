@@ -205,7 +205,7 @@ class ScopedPseudoConsole {
 
 class WindowsTerminal final : public PlatformTerminal {
   public:
-    explicit WindowsTerminal(ruvia::event_loop loop)
+    explicit WindowsTerminal(ruvia::event_loop_ref loop)
         : input_(ruvia::asio_executor(loop)), output_(ruvia::asio_executor(loop)) {
         const auto kernel = GetModuleHandleW(L"kernel32.dll");
         create_ = reinterpret_cast<decltype(&CreatePseudoConsole)>(GetProcAddress(kernel, "CreatePseudoConsole"));
@@ -337,7 +337,7 @@ class WindowsTerminal final : public PlatformTerminal {
 
 class WinptyTerminal final : public PlatformTerminal {
   public:
-    explicit WinptyTerminal(ruvia::event_loop loop)
+    explicit WinptyTerminal(ruvia::event_loop_ref loop)
         : input_(ruvia::asio_executor(loop)), output_(ruvia::asio_executor(loop)) {
         WinptyError error;
         std::unique_ptr<winpty_config_t, WinptyConfigDeleter> config(winpty_config_new(0, error.put()));
@@ -439,7 +439,7 @@ class WinptyTerminal final : public PlatformTerminal {
 };
 } // namespace
 
-std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop loop) {
+std::unique_ptr<PlatformTerminal> PlatformTerminal::spawn(ruvia::event_loop_ref loop) {
     const auto kernel = GetModuleHandleW(L"kernel32.dll");
     if (kernel && GetProcAddress(kernel, "CreatePseudoConsole") && GetProcAddress(kernel, "ResizePseudoConsole") && GetProcAddress(kernel, "ClosePseudoConsole")) {
         return std::make_unique<WindowsTerminal>(std::move(loop));

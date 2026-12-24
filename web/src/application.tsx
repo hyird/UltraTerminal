@@ -1,5 +1,5 @@
 import { Navigate, Outlet, Route, Routes } from "react-router";
-import { DesktopProvider, useDesktops } from "./store/desktops";
+import { SessionProvider, useSessions } from "./store/sessions";
 import { useAuth } from "./store/auth";
 import { DeviceProvider } from "./store/devices";
 import { AppShell } from "./layout/app_shell";
@@ -12,9 +12,9 @@ import { SettingsPage } from "./pages/identity/telegram";
 function Workspace() {
   return (
     <DeviceProvider>
-      <DesktopProvider>
+      <SessionProvider>
         <AppShell />
-      </DesktopProvider>
+      </SessionProvider>
     </DeviceProvider>
   );
 }
@@ -26,7 +26,7 @@ function AdminOnly() {
   );
 }
 function SessionRoute() {
-  return useDesktops().entries.length ? null : (
+  return useSessions().entries.length ? null : (
     <Navigate to="/workbench/devices" replace />
   );
 }

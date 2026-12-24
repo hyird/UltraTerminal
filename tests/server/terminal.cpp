@@ -3,7 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/worker_pool.h>
 
 #include "features/terminal/terminal.runtime.h"
 #include "modules/devices/update.service.h"
@@ -73,7 +73,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
 
 int main() {
     try {
-        ruvia::event_loop_pool pool({.loop_count_ = 1});
+        ruvia::worker_pool pool({.loop_count_ = 1});
         pool.start();
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker())).take_value();

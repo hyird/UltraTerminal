@@ -1,9 +1,9 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
 
 #include <google/protobuf/io/coded_stream.h>
 
@@ -22,37 +22,37 @@ enum class MessageError { kTooLarge,
                           kMissingBody,
                           kInvalidField };
 template <typename Message>
-std::expected<Message, MessageError> parseBoundedProto(std::string_view bytes, std::size_t maximumBytes, bool rejectEmpty = true) {
+tl::expected<Message, MessageError> parseBoundedProto(std::string_view bytes, std::size_t maximumBytes, bool rejectEmpty = true) {
     if (maximumBytes == 0 || maximumBytes > kMaximumMessageBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+        return tl::unexpected(MessageError::kTooLarge);
     }
     if (bytes.size() > maximumBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+        return tl::unexpected(MessageError::kTooLarge);
     }
     if (rejectEmpty && bytes.empty()) {
-        return std::unexpected(MessageError::kMalformed);
+        return tl::unexpected(MessageError::kMalformed);
     }
     google::protobuf::io::CodedInputStream input(reinterpret_cast<const std::uint8_t*>(bytes.data()), static_cast<int>(bytes.size()));
     input.SetTotalBytesLimit(static_cast<int>(maximumBytes));
     input.SetRecursionLimit(kMaximumProtoRecursionDepth);
     Message message;
     if (!message.ParseFromCodedStream(&input) || !input.ConsumedEntireMessage()) {
-        return std::unexpected(MessageError::kMalformed);
+        return tl::unexpected(MessageError::kMalformed);
     }
     return message;
 }
 bool validIdentifier(std::string_view value) noexcept;
 bool validHexToken64(std::string_view value) noexcept;
-std::expected<void, MessageError> validateMessage(const wire::Envelope& message);
-std::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input);
+tl::expected<void, MessageError> validateMessage(const wire::Envelope& message);
+tl::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input);
 struct RelayEnvelope {
     wire::Envelope message;
     std::size_t omittedPayloadBytes = 0;
 };
-std::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes);
-std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_view bytes);
-std::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message);
-std::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message);
-std::expected<std::string, MessageError> encodeFramedMessageValidated(const wire::Envelope& message, std::size_t maximum = kMaximumMessageBytes);
+tl::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes);
+tl::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_view bytes);
+tl::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message);
+tl::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message);
+tl::expected<std::string, MessageError> encodeFramedMessageValidated(const wire::Envelope& message, std::size_t maximum = kMaximumMessageBytes);
 bool purposeMatches(wire::SessionKind kind, wire::ChannelPurpose purpose) noexcept;
 } // namespace ultraterimal::protocol

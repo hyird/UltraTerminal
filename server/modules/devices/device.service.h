@@ -1,27 +1,31 @@
 #pragma once
 #include <cstdint>
-#include <expected>
 #include <optional>
+#include <span>
 #include <string>
+#include <tl/expected.hpp>
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_transaction.h>
 #include <ruvia/task.h>
 
+#include "common/page.types.h"
 #include "device.types.h"
 #include "ultraterimal/protocol/message.protocol.h"
 
 namespace ultraterimal::server {
 class DeviceService {
   public:
-    ruvia::task<std::expected<DeviceInfo, DeviceCreateError>> createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform = "windows-x64") const;
-    ruvia::task<std::expected<std::string, EnrollmentCreateError>> createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const;
+    ruvia::task<tl::expected<DeviceInfo, DeviceCreateError>> createDevice(ruvia::db_executor db, std::string userId, std::string name, std::string platform = "windows-x64") const;
+    ruvia::task<std::optional<std::string>> createEnrollment(ruvia::db_executor db, std::string userId, std::string deviceId) const;
     ruvia::task<std::optional<std::string>> enrollmentDevice(ruvia::db_executor db, std::string code) const;
     ruvia::task<std::optional<DeviceRegistration>> registerDevice(ruvia::db_executor db, std::string code, std::string name) const;
     ruvia::task<std::optional<DeviceIdentity>> authenticate(ruvia::db_executor db, std::string credential) const;
     ruvia::task<bool> heartbeat(ruvia::db_executor db, DeviceIdentity device) const;
     ruvia::task<bool> capabilities(ruvia::db_executor db, DeviceIdentity device, std::string protobuf, std::string agentVersion = {}, std::string platform = {}) const;
-    ruvia::task<std::vector<DeviceInfo>> list(ruvia::db_executor db, std::string userId, bool administration = false) const;
+    // An optional token allowlist must be sorted and unique. Grants still apply.
+    ruvia::task<IdPage<DeviceInfo>> listPage(ruvia::db_executor db, std::string userId, bool administration, std::string afterId, std::span<const std::string> allowedIds = {}) const;
     ruvia::task<bool> rename(ruvia::db_executor db, std::string userId, std::string deviceId, std::string name) const;
     ruvia::task<bool> transferOwner(ruvia::db_executor db, std::string actorId, std::string deviceId, std::string targetUserId) const;
     ruvia::task<bool> remove(ruvia::db_executor db, std::string userId, std::string deviceId) const;
@@ -35,7 +39,8 @@ class DeviceService {
     ruvia::task<std::optional<RestartOperation>> restart(ruvia::db_executor db, std::string userId, std::string operationId) const;
     ruvia::task<bool> applyRestartResult(ruvia::db_executor db, DeviceIdentity device, wire::WindowsRestartResult result) const;
     ruvia::task<void> updateRestart(ruvia::db_executor db, std::string operationId, std::string status, std::optional<std::uint32_t> win32Error = std::nullopt) const;
-    ruvia::task<void> recoverRestarts(ruvia::db_executor db) const;
+    // Startup only, inside the transaction locking the gateway lease.
+    static ruvia::task<void> recoverRestarts(ruvia::db_transaction& tx);
     ruvia::task<std::optional<std::string>> platform(ruvia::db_executor db, std::string deviceId) const;
     ruvia::task<void> auditWindowsLogin(ruvia::db_executor db, std::string userId, std::string deviceId, std::string action, bool success) const;
 };

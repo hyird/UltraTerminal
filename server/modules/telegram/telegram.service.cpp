@@ -208,12 +208,21 @@ ruvia::task<std::optional<std::string>> TelegramService::decide(ruvia::db_execut
     },
                              kReadCommitted);
 }
-ruvia::task<std::vector<ApprovalInfo>> TelegramService::approvals(ruvia::db_executor db, UserIdentity user) const {
-    const auto sql = "SELECT id,device_id,CASE WHEN state IN ('pending','approved') AND (expires_at<=UTC_TIMESTAMP(6) OR NOT " + std::string(kValidApproval) + ") THEN 'cancelled' ELSE state END,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at) FROM connection_verifications WHERE user_id=? AND login_token_hash=? ORDER BY created_at DESC LIMIT 20";
-    const auto rows = co_await db.query(sql, user.id, user.loginHash);
-    std::vector<ApprovalInfo> result;
+ruvia::task<IdPage<ApprovalInfo>> TelegramService::approvals(ruvia::db_executor db, const UserIdentity& user, std::string afterId) const {
+    static const auto sql = "SELECT id,device_id,CASE WHEN state IN ('pending','approved') AND NOT " + std::string(kValidApproval) +
+                            " THEN 'cancelled' ELSE state END,write_control,TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',expires_at)"
+                            " FROM connection_verifications WHERE user_id=? AND login_token_hash=? AND id>?"
+                            " AND EXISTS (SELECT 1 FROM login_sessions l JOIN users u ON u.id=l.user_id WHERE l.token_hash=connection_verifications.login_token_hash"
+                            " AND l.user_id=connection_verifications.user_id AND l.expires_at>UTC_TIMESTAMP(6) AND NOT u.disabled) ORDER BY id LIMIT ?";
+    const auto rows = co_await db.query(sql, user.id, user.loginHash, afterId, kPageSize + 1);
+    IdPage<ApprovalInfo> result;
+    result.items.reserve(rows.size());
     for (const auto& row : rows) {
-        result.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbField<std::string>(row[2]), dbField<bool>(row[3]), dbField<std::int64_t>(row[4])});
+        if (result.items.size() == kPageSize) {
+            result.nextCursor = result.items.back().id;
+            break;
+        }
+        result.items.push_back({dbField<std::string>(row[0]), dbField<std::string>(row[1]), dbField<std::string>(row[2]), dbField<bool>(row[3]), dbField<std::int64_t>(row[4])});
     }
     co_return result;
 }

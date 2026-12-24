@@ -41,16 +41,17 @@ runs:
         sudo apt-get install -y bison flex nasm pkg-config autoconf automake libtool
         echo "VCPKG_MAX_CONCURRENCY=$(nproc)" >> "$GITHUB_ENV"
 
-    - uses: jdx/mise-action@v5.2.7
+    - uses: jdx/mise-action@v5.7.0
       with:
+        version: 2026.12.16
         install: false
         cache: false
 
     - name: Restore LLVM musl toolchain
       uses: actions/cache@v6.1.0
       with:
-        path: ~/.local/share/mise/installs
-        key: mise-tools-v1-${{ runner.os }}-${{ runner.arch }}-clang-cross-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}
+        path: ~/.local/share/mise/installs/github-cross-tools-clang-cross
+        key: clang-cross-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain-release }}-${{ inputs.toolchain-sha256 }}
 
     - name: Install build tools and verified toolchain
       shell: bash
@@ -65,6 +66,10 @@ runs:
         mise use --global cmake@latest ninja@latest ccache@latest \
           "github:cross-tools/clang-cross[asset_pattern=x86_64-unknown-linux-musl.tar.xz,strip_components=0,bin_path=x86_64-unknown-linux-musl/bin,checksum=sha256:$TOOLCHAIN_SHA256]@$TOOLCHAIN_RELEASE"
         root="$(mise where github:cross-tools/clang-cross)/x86_64-unknown-linux-musl"
+        mise exec -- cmake --version
+        mise exec -- ninja --version
+        mise exec -- ccache --version
+        "$root/bin/x86_64-unknown-linux-musl-clang++" --version
         {
           echo "ULTRATERIMAL_MUSL_ROOT=$root"
           echo "CC=$root/bin/x86_64-unknown-linux-musl-clang"

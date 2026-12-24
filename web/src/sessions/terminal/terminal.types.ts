@@ -1,14 +1,3 @@
-export interface TerminalChannelGrant {
-  id: string;
-  purpose: 5;
-  ticket: string;
-}
-
-export interface TerminalTicket {
-  id: string;
-  channel: TerminalChannelGrant;
-}
-
 export type TerminalStatus =
   "connecting" | "connected" | "exited" | "disconnected";
 

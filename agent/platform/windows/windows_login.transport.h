@@ -16,5 +16,5 @@ struct PreparedWindowsLogon {
     std::wstring account;
     std::wstring sid;
 };
-std::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std::filesystem::path& path, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
+tl::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std::filesystem::path& path, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
 } // namespace ultraterimal::agent

@@ -12,7 +12,7 @@ async function until(predicate: () => boolean): Promise<void> {
 }
 function harness(
   options: {
-    fastDecodeTimeout?: boolean;
+    manualDecodeTimeout?: boolean;
     stalledSupportCodec?: string;
     deferredCodecDetection?: boolean;
     manualPerformance?: boolean;
@@ -185,18 +185,27 @@ function harness(
   };
   let clock = 0;
   const publications: (() => void)[] = [];
+  let decodeDeadline: (() => void) | undefined;
+  if (options.manualDecodeTimeout) {
+    const nativeClear = globalThis.clearTimeout;
+    replace("clearTimeout", (id: Parameters<typeof clearTimeout>[0]) => {
+      if (id === -1) decodeDeadline = undefined;
+      else nativeClear(id);
+    });
+  }
   if (options.manualPerformance) replace("performance", { now: () => clock });
-  if (options.fastDecodeTimeout || options.manualPerformance) {
+  if (options.manualDecodeTimeout || options.manualPerformance) {
     const nativeTimeout = globalThis.setTimeout;
     replace("setTimeout", (callback: () => void, delay?: number) => {
       if (options.manualPerformance && delay === 1000) {
         publications.push(callback);
         return 0;
       }
-      return nativeTimeout(
-        callback,
-        options.fastDecodeTimeout && delay === 4000 ? 10 : delay,
-      );
+      if (options.manualDecodeTimeout && delay === 4000) {
+        decodeDeadline = callback;
+        return -1;
+      }
+      return nativeTimeout(callback, delay);
     });
   }
   replace("WebSocket", Socket);
@@ -286,8 +295,16 @@ function harness(
       id: "session",
       writeControl: false,
       channels: [
-        { id: "control", purpose: 2, ticket: "control-ticket" },
-        { id: "video", purpose: 3, ticket: "video-ticket" },
+        {
+          id: "control",
+          purpose: wire.ChannelPurpose.DESKTOP_INPUT,
+          ticket: "control-ticket",
+        },
+        {
+          id: "video",
+          purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+          ticket: "video-ticket",
+        },
       ],
     },
     canvas as unknown as HTMLCanvasElement,
@@ -345,14 +362,14 @@ function harness(
   ) => {
     control.push({
       channelReady: {
-        purpose: 2,
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
         desktopOptimizationContract: controlContract,
         continuousFrames,
       },
     });
     video.push({
       channelReady: {
-        purpose: 3,
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
         desktopOptimizationContract: videoContract,
         continuousFrames,
       },
@@ -398,6 +415,12 @@ function harness(
     advanceClock(milliseconds: number) {
       clock += milliseconds;
     },
+    expireDecoder() {
+      const expire = decodeDeadline;
+      if (!expire) throw new Error("No pending decoder timeout");
+      decodeDeadline = undefined;
+      expire();
+    },
     publishPerformance() {
       const publish = publications.shift();
       if (!publish) throw new Error("No pending performance publication");
@@ -438,12 +461,16 @@ test("DesktopSession only reports paired after both channels are ready", async (
       alpha: false,
       desynchronized: false,
     });
-    h.control.push({ channelReady: { purpose: 2 } });
+    h.control.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_INPUT },
+    });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(h.statuses.some((status) => status.includes("通道已配对"))).toBe(
       false,
     );
-    h.video.push({ channelReady: { purpose: 3 } });
+    h.video.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_VIDEO },
+    });
     await until(() =>
       h.statuses.some((status) => status.includes("通道已配对")),
     );
@@ -463,13 +490,19 @@ test("DesktopSession rejects non-H.264 video configurations and requests reconne
     await unsupported.dispose();
   }
 
-  const stalled = harness({ fastDecodeTimeout: true });
+  const stalled = harness({ manualDecodeTimeout: true });
   try {
-    stalled.control.push({ channelReady: { purpose: 2 } });
-    stalled.video.push({ channelReady: { purpose: 3 } });
+    stalled.control.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_INPUT },
+    });
+    stalled.video.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_VIDEO },
+    });
     stalled.config(1);
     await until(() => stalled.decoders.length === 1);
     stalled.frame(1, 1);
+    await until(() => stalled.decoders[0]?.chunks.length === 1);
+    stalled.expireDecoder();
     await until(() => stalled.endings.length === 1);
     expect(stalled.endings).toEqual([true]);
     expect(stalled.statuses.at(-1)).toContain("视频解码首帧超时");
@@ -480,13 +513,21 @@ test("DesktopSession rejects non-H.264 video configurations and requests reconne
 
 test("DesktopSession fails cleanly when decoder probe stalls", async () => {
   const h = harness({
-    fastDecodeTimeout: true,
+    manualDecodeTimeout: true,
     stalledSupportCodec: "avc1.42E033",
   });
   try {
-    h.control.push({ channelReady: { purpose: 2 } });
-    h.video.push({ channelReady: { purpose: 3 } });
+    h.control.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_INPUT },
+    });
+    h.video.push({
+      channelReady: { purpose: wire.ChannelPurpose.DESKTOP_VIDEO },
+    });
     h.config(1);
+    await until(() =>
+      h.probedConfigs.some((config) => config.codec === "avc1.42E033"),
+    );
+    h.expireDecoder();
     await until(() => h.endings.length === 1);
     expect(h.endings).toEqual([true]);
     expect(h.statuses.at(-1)).toContain("视频解码首帧超时");
@@ -668,10 +709,16 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
   const legacy = harness();
   try {
     legacy.control.push({
-      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
+        desktopOptimizationContract: 2,
+      },
     });
     legacy.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     legacy.config(1, 2, "avc1.42E033", 256, 128, false, 3);
     await until(() => legacy.decoders.length === 1);
@@ -685,13 +732,16 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
   try {
     capable.control.push({
       channelReady: {
-        purpose: 2,
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
         desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     capable.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     capable.config(1, 2, "avc1.42E033", 256, 128, false, 3);
     await until(() =>
@@ -731,10 +781,16 @@ test("DesktopSession preserves displayed canvas size across second VideoConfig a
   const h = harness();
   try {
     h.control.push({
-      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
+        desktopOptimizationContract: 2,
+      },
     });
     h.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     h.config(1, 2, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
@@ -762,10 +818,16 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
   const h = harness({ manualPerformance: true });
   try {
     h.control.push({
-      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
+        desktopOptimizationContract: 2,
+      },
     });
     h.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     h.config(1, 2, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
@@ -805,10 +867,16 @@ test("DesktopSession reports customResolution support from VideoConfig sessionFe
   const h = harness();
   try {
     h.control.push({
-      channelReady: { purpose: 2, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
+        desktopOptimizationContract: 2,
+      },
     });
     h.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     h.config(1, 2, "avc1.42E033", 1280, 800, false, 1);
     await until(() => h.modeUpdates.length === 1);
@@ -879,13 +947,16 @@ test("DesktopSession stops remote audio when codec is unsupported and replays ea
   try {
     unsupported.control.push({
       channelReady: {
-        purpose: 2,
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
         desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     unsupported.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     unsupported.config(1, 2, "avc1.42E033", 256, 128, false, 3);
     await until(() =>
@@ -913,13 +984,16 @@ test("DesktopSession stops remote audio when codec is unsupported and replays ea
   try {
     early.control.push({
       channelReady: {
-        purpose: 2,
+        purpose: wire.ChannelPurpose.DESKTOP_INPUT,
         desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     early.video.push({
-      channelReady: { purpose: 3, desktopOptimizationContract: 2 },
+      channelReady: {
+        purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
+        desktopOptimizationContract: 2,
+      },
     });
     // AudioConfig arrives before VideoConfig sets agentDesktopAudio.
     early.control.push({

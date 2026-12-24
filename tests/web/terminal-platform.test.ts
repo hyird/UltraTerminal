@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { ultraterimal } from "../../web/src/generated/session";
-import { joinRemotePath } from "../../web/src/pages/desktop/files.api";
-import { onboardingCommand } from "../../web/src/pages/devices/device.install";
+import { joinRemotePath } from "../../web/src/modules/files/files.api";
+import { onboardingCommand } from "../../web/src/modules/devices/device.install";
 import { TerminalSession } from "../../web/src/sessions/terminal/terminal.session";
 import type { TerminalStatus } from "../../web/src/sessions/terminal/terminal.types";
 
@@ -137,7 +137,11 @@ test("TerminalSession handles open, ready, resize, chunked input, output and exi
     const session = new TerminalSession(
       {
         id: "session-1",
-        channel: { id: "chan-1", purpose: 5, ticket: "ticket-secret" },
+        channel: {
+          id: "chan-1",
+          purpose: wire.ChannelPurpose.SSH_STREAM,
+          ticket: "ticket-secret",
+        },
       },
       {
         onStatus: (status) => statuses.push(status),
@@ -199,7 +203,11 @@ test("TerminalSession handles send errors, unexpected messages, and re-entrant f
     session = new TerminalSession(
       {
         id: "session-1",
-        channel: { id: "chan-1", purpose: 5, ticket: "ticket-secret" },
+        channel: {
+          id: "chan-1",
+          purpose: wire.ChannelPurpose.SSH_STREAM,
+          ticket: "ticket-secret",
+        },
       },
       {
         onStatus: (status) => statuses.push(status),

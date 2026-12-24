@@ -1,15 +1,15 @@
 #include "update.transport.h"
 
-#include <array>
-#include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #include <windows.h>
 
 #include <msi.h>
 
 #include "config/version.config.h"
+#include "platform/update_journal.transport.h"
 #include "service.runtime.h"
 #include "system_restart.transport.h"
 
@@ -23,15 +23,6 @@ struct Handle {
         }
     }
 };
-void writeResult(const std::filesystem::path& root, std::uint32_t code) {
-    const auto temporary = root / ".update/result.tmp";
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    output << code;
-    output.close();
-    if (!output || !MoveFileExW(temporary.c_str(), (root / ".update/result").c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw std::runtime_error("Cannot retain update result");
-    }
-}
 void automaticService() {
     const auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!manager) {
@@ -49,26 +40,14 @@ void automaticService() {
 }
 } // namespace
 bool launchAgentUpdate(const std::filesystem::path& executable, const wire::AgentUpdate& update) {
-    if (!nativeSystemRestartPlatform().isSessionZeroLocalSystem() || !protocol::newerUpdate(update, kAgentVersion)) {
+    if (!nativeSystemRestartPlatform().isSessionZeroLocalSystem() || !protocol::validHexToken64(update.operation_id()) || !protocol::newerUpdate(update, kAgentVersion)) {
         return false;
     }
     const auto root = executable.parent_path();
     const auto directory = root / ".update";
-    std::filesystem::create_directory(directory);
-    if ((GetFileAttributesW(directory.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return false;
-    }
     const auto helper = directory / "updater.exe";
     // A running updater locks its image. Refuse concurrent replacement.
     std::filesystem::copy_file(executable, helper, std::filesystem::copy_options::overwrite_existing);
-    std::ofstream request(directory / "request", std::ios::binary | std::ios::trunc);
-    if (!update.SerializeToOstream(&request)) {
-        return false;
-    }
-    request.close();
-    if (!request) {
-        return false;
-    }
     std::wstring command = L"\"" + helper.native() + L"\" --apply-update";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -90,13 +69,11 @@ struct WindowsAgentUpdate::State {
             !nativeSystemRestartPlatform().isSessionZeroLocalSystem() || directory.filename() != L".update") {
             throw std::runtime_error("Update process unavailable");
         }
-        std::ifstream input(directory / "request", std::ios::binary);
-        std::string bytes(1025, '\0');
-        input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        bytes.resize(static_cast<std::size_t>(input.gcount()));
-        if (bytes.size() > 1024 || !request.ParseFromString(bytes) || !protocol::newerUpdate(request, kAgentVersion)) {
+        auto operation = UpdateJournal(directory).launchRequest();
+        if (!operation || !protocol::newerUpdate(*operation, kAgentVersion)) {
             throw std::runtime_error("Invalid update request");
         }
+        request = std::move(*operation);
     }
 };
 WindowsAgentUpdate::WindowsAgentUpdate() : state_(std::make_unique<State>()) {}
@@ -105,7 +82,7 @@ std::filesystem::path WindowsAgentUpdate::root() const { return state_->director
 const wire::AgentUpdate& WindowsAgentUpdate::request() const { return state_->request; }
 void WindowsAgentUpdate::failed(std::uint32_t code) noexcept {
     try {
-        writeResult(root(), code);
+        UpdateJournal(state_->directory).finish(request().operation_id(), code);
     } catch (...) {
     }
 }
@@ -126,11 +103,11 @@ int WindowsAgentUpdate::install() {
         installAttempted = true;
         MsiSetInternalUI(INSTALLUILEVEL_NONE, nullptr);
         result = MsiInstallProductW((directory / "package.msi").c_str(), L"REBOOT=ReallySuppress");
-        writeResult(installed, result);
         automaticService();
         startService();
+        UpdateJournal(directory).finish(request().operation_id(), result);
     } catch (...) {
-        failed(result == ERROR_SUCCESS ? ERROR_SERVICE_NOT_ACTIVE : result);
+        failed(result == ERROR_SUCCESS || result == ERROR_SUCCESS_REBOOT_REQUIRED ? ERROR_SERVICE_NOT_ACTIVE : result);
         if (installAttempted) {
             try {
                 automaticService();
@@ -141,17 +118,5 @@ int WindowsAgentUpdate::install() {
         return 1;
     }
     return result == ERROR_SUCCESS || result == ERROR_SUCCESS_REBOOT_REQUIRED ? 0 : 1;
-}
-std::optional<std::uint32_t> takeAgentUpdateResult(const std::filesystem::path& root) {
-    const auto file = root / ".update/result";
-    std::ifstream input(file);
-    std::uint32_t result = 0;
-    if (!(input >> result)) {
-        return {};
-    }
-    input.close();
-    std::error_code ec;
-    std::filesystem::remove(file, ec);
-    return result;
 }
 } // namespace ultraterimal::agent

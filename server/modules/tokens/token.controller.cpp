@@ -9,22 +9,23 @@
 
 namespace ultraterimal::server {
 namespace {
-ruvia::array<ruvia::string> toRuviaArray(const std::vector<std::string>& items) {
-    ruvia::array<ruvia::string> out;
+ruvia::model_array<ruvia::model_string> toRuviaArray(const std::vector<std::string>& items) {
+    ruvia::model_array<ruvia::model_string> out;
     out.reserve(items.size());
     for (const auto& item : items) {
-        out.push_back(ruvia::string(item));
+        out.push_back(ruvia::model_string(item));
     }
     return out;
 }
 } // namespace
 
-ruvia::task<ruvia::http_response> TokenController::list(ruvia::context& context) {
+ruvia::task<ruvia::http_response> TokenController::list(ruvia::context& context, const IdPageQuery& query) {
     const auto& user = context.state().get<UserIdentity>();
-    const auto items = co_await context.worker_state<ServerRuntime>().tokens.list(ruvia::db(context), user.id);
-    ruvia::array<TokenItem> response;
-    response.reserve(items.size());
-    for (const auto& token : items) {
+    const auto page = co_await context.worker_state<ServerRuntime>().tokens.list(ruvia::db(context), user.id, optionalTextValue(query.get<"after">()));
+    TokenPageResponse response;
+    auto& items = response.ensure<"items">();
+    items.reserve(page.items.size());
+    for (const auto& token : page.items) {
         TokenItem row;
         row.set<"id">(token.id)
             .set<"name">(token.name)
@@ -42,7 +43,10 @@ ruvia::task<ruvia::http_response> TokenController::list(ruvia::context& context)
         } else {
             row.set_null<"last_used_at">();
         }
-        response.push_back(std::move(row));
+        items.push_back(std::move(row));
+    }
+    if (page.nextCursor) {
+        response.set<"next_cursor">(*page.nextCursor);
     }
     co_return jsonResponse(context, response);
 }
@@ -55,6 +59,7 @@ ruvia::task<ruvia::http_response> TokenController::create(ruvia::context& contex
     }
     std::vector<std::string> deviceIds;
     if (const auto& ids = body.get<"device_ids">()) {
+        deviceIds.reserve(ids->size());
         for (const auto& id : *ids) {
             deviceIds.emplace_back(id.view());
         }
@@ -62,10 +67,10 @@ ruvia::task<ruvia::http_response> TokenController::create(ruvia::context& contex
     const auto created = co_await context.worker_state<ServerRuntime>().tokens.create(
         ruvia::db(context), user.id, textValue(body.get<"name">()), std::move(scopes), std::move(deviceIds), body.get<"expires_in_days">());
     if (!created) {
-        if (created.error() == TokenCreateError::kLimitReached) {
-            co_return context.error({.status_ = ruvia::http_status::conflict, .code_ = "token_limit", .message_ = "API token limit reached"});
+        if (created.error() == TokenCreateError::kUserUnavailable) {
+            co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "access_denied", .message_ = "Account unavailable"});
         }
-        co_return context.error({.status_ = ruvia::http_status::bad_request, .code_ = "token_rejected", .message_ = "Invalid token configuration"});
+        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "token_rejected", .message_ = "Invalid token configuration"});
     }
 
     CreateTokenResponse response;
@@ -88,7 +93,7 @@ ruvia::task<ruvia::http_response> TokenController::revoke(ruvia::context& contex
     const auto& user = context.state().get<UserIdentity>();
     const bool ok = co_await context.worker_state<ServerRuntime>().tokens.revoke(ruvia::db(context), user.id, textValue(body.get<"id">()));
     if (!ok) {
-        co_return context.error({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Token not found"});
+        co_return context.error_response({.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "Token not found"});
     }
     co_return jsonResponse(context, okResponse());
 }

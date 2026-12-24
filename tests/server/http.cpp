@@ -3,6 +3,7 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
@@ -12,15 +13,16 @@
 #include <ruvia/test_app.h>
 
 #include "middleware/csrf.h"
+#include "modules/identity/identity.types.h"
 
 namespace {
 RUVIA_MODEL(CreatedResponse, RUVIA_REQUIRED_FIELD(created, bool));
 RUVIA_MODEL(DiscardedResponse, RUVIA_REQUIRED_FIELD(discarded, bool));
 RUVIA_MODEL(EchoRequest,
-            RUVIA_REQUIRED_FIELD(name, ruvia::string, RUVIA_NOT_EMPTY("name required"), RUVIA_MAX_BYTES(16, "name too long"), RUVIA_CUSTOM(ultraterimal::server::noNul, "invalid character")));
-RUVIA_MODEL(EchoResponse, RUVIA_REQUIRED_FIELD(name, ruvia::string));
+            RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_NOT_EMPTY("name required"), RUVIA_MAX_BYTES(16, "name too long"), RUVIA_CUSTOM(ultraterimal::server::noNul, "invalid character")));
+RUVIA_MODEL(EchoResponse, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 RUVIA_MODEL(LookupQuery,
-            RUVIA_REQUIRED_FIELD(id, ruvia::string, RUVIA_NOT_EMPTY("id required"), RUVIA_MAX_BYTES(16, "id too long"), RUVIA_CUSTOM(ultraterimal::server::noNul, "invalid character")));
+            RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_NOT_EMPTY("id required"), RUVIA_MAX_BYTES(16, "id too long"), RUVIA_CUSTOM(ultraterimal::server::noNul, "invalid character")));
 class ResponseController final {
   public:
     RUVIA_CONTROLLER_GROUP("/response-contract", ultraterimal::server::BrowserCsrf)
@@ -28,6 +30,7 @@ class ResponseController final {
     RUVIA_GET("/created", created);
     RUVIA_GET("/replaced", replaced);
     RUVIA_GET("/lookup", lookup, ruvia::query_model<LookupQuery>);
+    RUVIA_GET("/page", page, ruvia::strict_query_model<ultraterimal::server::IdPageQuery>);
     RUVIA_POST("/echo", echo, ruvia::strict_json_body<EchoRequest>);
     RUVIA_ROUTES_END
 
@@ -43,11 +46,16 @@ class ResponseController final {
         response.set<"discarded">(true);
         auto discarded = ultraterimal::server::jsonResponse(context, response);
         (void)discarded;
-        co_return context.error({.status_ = ruvia::http_status::forbidden, .code_ = "denied", .message_ = "Denied"});
+        co_return context.error_response({.status_ = ruvia::http_status::forbidden, .code_ = "denied", .message_ = "Denied"});
     }
     ruvia::task<ruvia::http_response> lookup(ruvia::context& context, const LookupQuery& query) {
         EchoResponse response;
         response.set<"name">(query.get<"id">().view());
+        co_return ultraterimal::server::jsonResponse(context, response);
+    }
+    ruvia::task<ruvia::http_response> page(ruvia::context& context, const ultraterimal::server::IdPageQuery&) {
+        ultraterimal::server::AccountPageResponse response;
+        (void)response.ensure<"items">();
         co_return ultraterimal::server::jsonResponse(context, response);
     }
     ruvia::task<ruvia::http_response> echo(ruvia::context& context, const EchoRequest& body) {
@@ -124,6 +132,14 @@ int main() {
         require(validQuery.status() == ruvia::http_status::ok && validQuery.body() == "{\"name\":\"abc\"}", "query_model failed");
         const auto missingQuery = app.dispatch(ruvia::test_request::get("/response-contract/lookup"));
         require(missingQuery.status() == ruvia::http_status::bad_request, "query_model did not reject missing required param");
+        const auto first = app.dispatch(ruvia::test_request::get("/response-contract/page"));
+        require(first.status() == ruvia::http_status::ok && first.body() == R"({"items":[]})", "An empty final page must omit next_cursor");
+        const auto last = app.dispatch(ruvia::test_request::get("/response-contract/page?after=" + std::string(128, 'a')));
+        require(last.status() == ruvia::http_status::ok, "Maximum length cursor rejected");
+        for (const auto& query : std::array<std::string, 5>{"after=", "after=a%00b", "after=a&after=b", "after=" + std::string(129, 'a'), "cursor=a"}) {
+            const auto invalid = app.dispatch(ruvia::test_request::get("/response-contract/page?" + query));
+            require(invalid.status() == ruvia::http_status::bad_request, "Malformed page query accepted");
+        }
         std::cout << "HTTP status, JSON, CSRF, security headers, strict_json_body and query_model contracts passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

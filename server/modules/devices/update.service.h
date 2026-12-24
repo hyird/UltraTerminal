@@ -12,9 +12,9 @@
 
 namespace ultraterimal::server {
 RUVIA_MODEL(AgentReleaseManifest,
-            RUVIA_REQUIRED_FIELD(file, ruvia::string),
-            RUVIA_REQUIRED_FIELD(version, ruvia::string),
-            RUVIA_REQUIRED_FIELD(sha256, ruvia::string));
+            RUVIA_REQUIRED_FIELD(file, ruvia::model_string),
+            RUVIA_REQUIRED_FIELD(version, ruvia::model_string),
+            RUVIA_REQUIRED_FIELD(sha256, ruvia::model_string));
 struct AgentRelease {
     wire::AgentUpdate update;
     std::filesystem::path file;

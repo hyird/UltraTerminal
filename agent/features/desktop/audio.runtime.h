@@ -4,7 +4,7 @@
 #include <memory>
 #include <optional>
 
-#include <ruvia/event_loop.h>
+#include <ruvia/event_loop_ref.h>
 
 #include "ultraterimal/protocol/message.protocol.h"
 
@@ -19,13 +19,14 @@ struct DesktopAudioUpdate {
 // AudioConfig / AudioFrame updates to the owning desktop worker event loop.
 class DesktopAudioRuntime {
   public:
-    explicit DesktopAudioRuntime(ruvia::event_loop loop);
+    explicit DesktopAudioRuntime(ruvia::event_loop_ref loop);
     ~DesktopAudioRuntime();
     DesktopAudioRuntime(const DesktopAudioRuntime&) = delete;
     DesktopAudioRuntime& operator=(const DesktopAudioRuntime&) = delete;
 
     void setEnabled(bool enabled);
     void stop();
+    asio::awaitable<void> shutdown();
     asio::awaitable<std::optional<DesktopAudioUpdate>> next();
 
   private:

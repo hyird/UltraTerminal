@@ -178,30 +178,30 @@ wire::WindowsLoginResult windowsLoginSettings(const std::filesystem::path& path,
     }
     return result;
 }
-std::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std::filesystem::path& path, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept {
+tl::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std::filesystem::path& path, CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept {
     if (scenario != CPUS_LOGON && scenario != CPUS_UNLOCK_WORKSTATION) {
-        return std::unexpected(E_INVALIDARG);
+        return tl::unexpected(E_INVALIDARG);
     }
     try {
         if (!path.is_absolute()) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         const auto attributes = GetFileAttributesW(path.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
-            return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+            return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
         }
         if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
-            return std::unexpected(E_ACCESSDENIED);
+            return tl::unexpected(E_ACCESSDENIED);
         }
         Secret plain{loadCredential(path)};
         wire::WindowsLoginRequest stored;
         RequestSecret storedSecret{stored};
         if (!stored.ParseFromString(plain.bytes) || !validStoredRequest(stored)) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         WideSecret domain, username, password;
         if (!decodeText(stored.domain(), domain) || !decodeText(stored.username(), username) || !decodeText(stored.password(), password)) {
-            return std::unexpected(E_INVALIDARG);
+            return tl::unexpected(E_INVALIDARG);
         }
         std::wstring account;
         auto logonDomain = domain.view();
@@ -210,7 +210,7 @@ std::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std:
         if (separator != std::wstring_view::npos) {
             if (!logonDomain.empty() || separator == 0 || separator + 1 == logonUsername.size() ||
                 logonUsername.find(L'\\', separator + 1) != std::wstring_view::npos) {
-                return std::unexpected(E_INVALIDARG);
+                return tl::unexpected(E_INVALIDARG);
             }
             logonDomain = logonUsername.substr(0, separator);
             logonUsername.remove_prefix(separator + 1);
@@ -219,7 +219,7 @@ std::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std:
         DWORD computerLength = static_cast<DWORD>(computer.size());
         if ((logonDomain.empty() && logonUsername.find(L'@') == std::wstring_view::npos) || logonDomain == L".") {
             if (!GetComputerNameW(computer.data(), &computerLength)) {
-                return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+                return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
             }
             logonDomain = {computer.data(), computerLength};
         }
@@ -233,26 +233,26 @@ std::expected<PreparedWindowsLogon, HRESULT> prepareSavedWindowsLogon(const std:
         std::array<wchar_t, 256> referenced{};
         SID_NAME_USE kind{};
         if (!LookupAccountNameW(nullptr, account.c_str(), sid.data(), &sidSize, referenced.data(), &referencedSize, &kind)) {
-            return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+            return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
         }
         if (kind != SidTypeUser || !IsValidSid(sid.data())) {
-            return std::unexpected(E_ACCESSDENIED);
+            return tl::unexpected(E_ACCESSDENIED);
         }
         LPWSTR rawSid = nullptr;
         if (!ConvertSidToStringSidW(sid.data(), &rawSid)) {
-            return std::unexpected(HRESULT_FROM_WIN32(GetLastError()));
+            return tl::unexpected(HRESULT_FROM_WIN32(GetLastError()));
         }
         const auto release = [](wchar_t* value) { LocalFree(value); };
         const std::unique_ptr<wchar_t, decltype(release)> ownedSid(rawSid, release);
         auto buffer = serializeWindowsLogon(logonDomain, logonUsername, password.view(), scenario);
         if (!buffer) {
-            return std::unexpected(buffer.error());
+            return tl::unexpected(buffer.error());
         }
         return PreparedWindowsLogon{std::move(*buffer), std::move(account), std::wstring(ownedSid.get())};
     } catch (const std::bad_alloc&) {
-        return std::unexpected(E_OUTOFMEMORY);
+        return tl::unexpected(E_OUTOFMEMORY);
     } catch (...) {
-        return std::unexpected(E_FAIL);
+        return tl::unexpected(E_FAIL);
     }
 }
 } // namespace ultraterimal::agent

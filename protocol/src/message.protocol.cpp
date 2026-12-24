@@ -16,6 +16,50 @@
 #include "ultraterimal/protocol/update.protocol.h"
 
 namespace ultraterimal::protocol {
+bool validUtf8(std::string_view text) noexcept {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80u) {
+            ++i;
+            continue;
+        }
+        std::size_t cont = 0;
+        std::uint32_t cp = 0;
+        std::uint32_t minCp = 0;
+        if ((c & 0xE0u) == 0xC0u) {
+            cont = 1;
+            cp = c & 0x1Fu;
+            minCp = 0x80u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            cont = 2;
+            cp = c & 0x0Fu;
+            minCp = 0x800u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            cont = 3;
+            cp = c & 0x07u;
+            minCp = 0x10000u;
+        } else {
+            return false;
+        }
+        if (i + cont >= text.size()) {
+            return false;
+        }
+        for (std::size_t j = 1; j <= cont; ++j) {
+            const auto b = static_cast<unsigned char>(text[i + j]);
+            if ((b & 0xC0u) != 0x80u) {
+                return false;
+            }
+            cp = (cp << 6) | (b & 0x3Fu);
+        }
+        if (cp < minCp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            return false;
+        }
+        i += cont + 1;
+    }
+    return true;
+}
+
 bool validIdentifier(std::string_view value) noexcept {
     return !value.empty() && value.size() <= 128 && std::all_of(value.begin(), value.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
@@ -31,6 +75,23 @@ bool identifier(std::string_view value) { return validIdentifier(value); }
 bool restartOperationId(std::string_view value) { return validHexToken64(value); }
 bool restartDeviceId(std::string_view value) {
     return value.size() == 66 && value.substr(0, 2) == "d-" && restartOperationId(value.substr(2));
+}
+bool validUpdateResult(const wire::AgentUpdateResult& result) {
+    if (!validHexToken64(result.operation_id())) {
+        return false;
+    }
+    constexpr std::uint32_t kMsiRebootRequired = 3010;
+    switch (result.status()) {
+    case wire::AgentUpdateResult::STARTED:
+    case wire::AgentUpdateResult::BUSY:
+        return result.exit_code() == 0;
+    case wire::AgentUpdateResult::COMPLETED:
+        return result.exit_code() == 0 || result.exit_code() == kMsiRebootRequired;
+    case wire::AgentUpdateResult::FAILED:
+        return true;
+    default:
+        return false;
+    }
 }
 bool dimensions(std::uint32_t width, std::uint32_t height) {
     return width > 0 && height > 0 && width <= 16384 && height <= 16384;
@@ -62,7 +123,7 @@ bool browserTiming(const wire::DesktopBrowserTiming& timing) {
            timing.canvas_submit_microseconds() <= kMaximumDurationMicroseconds;
 }
 } // namespace
-std::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input) {
+tl::expected<void, MessageError> validateInputEvent(const wire::InputEvent& input) {
     bool valid = false;
     const bool noPosition = input.x() == 0 && input.y() == 0;
     switch (input.kind()) {
@@ -88,7 +149,7 @@ std::expected<void, MessageError> validateInputEvent(const wire::InputEvent& inp
         break;
     }
     if (!valid) {
-        return std::unexpected(MessageError::kInvalidField);
+        return tl::unexpected(MessageError::kInvalidField);
     }
     return {};
 }
@@ -103,17 +164,17 @@ bool purposeMatches(wire::SessionKind kind, wire::ChannelPurpose purpose) noexce
     }
 }
 namespace {
-std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m, std::optional<std::size_t> omittedPayloadBytes = std::nullopt) {
+tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m, std::optional<std::size_t> omittedPayloadBytes = std::nullopt) {
     if (m.protocol_version() != kVersion) {
-        return std::unexpected(MessageError::kVersion);
+        return tl::unexpected(MessageError::kVersion);
     }
     if (m.body_case() == wire::Envelope::BODY_NOT_SET) {
-        return std::unexpected(MessageError::kMissingBody);
+        return tl::unexpected(MessageError::kMissingBody);
     }
     if ((!m.session_id().empty() && !identifier(m.session_id())) || (!m.channel_id().empty() && !identifier(m.channel_id())) || m.sequence() == 0) {
-        return std::unexpected(MessageError::kInvalidField);
+        return tl::unexpected(MessageError::kInvalidField);
     }
-    const auto invalid = [] { return std::unexpected(MessageError::kInvalidField); };
+    const auto invalid = [] { return tl::unexpected(MessageError::kInvalidField); };
     const auto noHeaderMeta = [&] {
         return m.session_id().empty() && m.channel_id().empty() && !m.generation() && !m.frame_id() && !m.base_frame_id();
     };
@@ -128,6 +189,8 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         case wire::Envelope::kAgentLogs:
         case wire::Envelope::kAgentLogAck:
         case wire::Envelope::kAgentUpdate:
+        case wire::Envelope::kAgentUpdateResult:
+        case wire::Envelope::kAgentUpdateAck:
         case wire::Envelope::kWindowsLoginRequest:
         case wire::Envelope::kWindowsLoginResult:
         case wire::Envelope::kWindowsRestartRequest:
@@ -137,6 +200,7 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         case wire::Envelope::kFileStatRequest:
         case wire::Envelope::kFileStatResult:
         case wire::Envelope::kFileTransferStart:
+        case wire::Envelope::kFileTransferRejected:
         case wire::Envelope::kExecCommandRequest:
         case wire::Envelope::kExecCommandResult:
         case wire::Envelope::kDesktopSnapshotStart:
@@ -166,8 +230,20 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
             return invalid();
         }
         break;
+    case wire::Envelope::kHeartbeat:
+        break;
     case wire::Envelope::kAgentUpdate:
-        if (!validUpdate(m.agent_update())) {
+        if (m.agent_update().operation_id().empty() || !validUpdate(m.agent_update())) {
+            return invalid();
+        }
+        break;
+    case wire::Envelope::kAgentUpdateResult:
+        if (!validUpdateResult(m.agent_update_result())) {
+            return invalid();
+        }
+        break;
+    case wire::Envelope::kAgentUpdateAck:
+        if (!validHexToken64(m.agent_update_ack().operation_id())) {
             return invalid();
         }
         break;
@@ -450,21 +526,33 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
             return invalid();
         }
         break;
-    case wire::Envelope::kFileListRequest:
-        if (!m.file_list_request().request_id() || !validFilePathText(m.file_list_request().path(), true)) {
+    case wire::Envelope::kFileListRequest: {
+        const auto& request = m.file_list_request();
+        if (!request.request_id() || !validFilePathText(request.path(), true) || !validUtf8(request.path()) || !validFileListCursor(request.after())) {
             return invalid();
         }
         break;
+    }
     case wire::Envelope::kFileListResult: {
         const auto& result = m.file_list_result();
         if (!result.request_id() || !wire::FileErrorCode_IsValid(result.error()) ||
             (result.success() && result.error() != wire::FILE_ERROR_NONE) ||
             !validFilePathText(result.normalized_path(), true) || !validFilePathText(result.parent_path(), true) ||
-            static_cast<std::size_t>(result.entries_size()) > kMaximumFileListEntries) {
+            !validUtf8(result.normalized_path()) || !validUtf8(result.parent_path()) ||
+            static_cast<std::size_t>(result.entries_size()) > kMaximumFileListEntries || result.ByteSizeLong() > kMaximumFileListControlBytes ||
+            !validFileListCursor(result.next_cursor())) {
             return invalid();
         }
+        auto previous = fileListCursorKey({});
         for (const auto& entry : result.entries()) {
-            if (entry.name().empty() || entry.name().size() > 512 || entry.name().find('\0') != std::string::npos) {
+            if (!validFileListName(entry.name()) || !(previous < fileListKey(entry))) {
+                return invalid();
+            }
+            previous = fileListKey(entry);
+        }
+        if (!result.next_cursor().empty()) {
+            const auto next = fileListCursorKey(result.next_cursor());
+            if (!result.success() || result.entries_size() == 0 || next.directory != previous.directory || next.name != previous.name) {
                 return invalid();
             }
         }
@@ -492,6 +580,11 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         }
         break;
     }
+    case wire::Envelope::kFileTransferRejected:
+        if (!validTransferId(m.file_transfer_rejected().transfer_id()) || !wire::FileTransferRejected_Reason_IsValid(m.file_transfer_rejected().reason())) {
+            return invalid();
+        }
+        break;
     case wire::Envelope::kExecCommandRequest:
         if (!validExecCommandRequest(m.exec_command_request())) {
             return invalid();
@@ -544,7 +637,7 @@ std::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m
         break;
     }
     default:
-        break;
+        return invalid();
     }
     return {};
 }
@@ -700,25 +793,25 @@ bool parseSubMessageSkippingBytesField(const std::uint8_t* subBegin, const std::
     return mergeBoundedSlice(*target, pending, subEnd, kMaximumProtoRecursionDepth - 1);
 }
 } // namespace
-std::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
+tl::expected<void, MessageError> validateMessage(const wire::Envelope& m) {
     if (m.ByteSizeLong() > kMaximumMessageBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+        return tl::unexpected(MessageError::kTooLarge);
     }
     return validateEnvelopeFields(m);
 }
-std::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes) {
+tl::expected<wire::Envelope, MessageError> decodeMessage(std::string_view bytes) {
     auto message = parseBoundedProto<wire::Envelope>(bytes, kMaximumMessageBytes, false);
     if (!message) {
-        return std::unexpected(message.error());
+        return tl::unexpected(message.error());
     }
     if (auto result = validateEnvelopeFields(*message); !result) {
-        return std::unexpected(result.error());
+        return tl::unexpected(result.error());
     }
     return message;
 }
-std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_view bytes) {
+tl::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_view bytes) {
     if (bytes.size() > kMaximumMessageBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+        return tl::unexpected(MessageError::kTooLarge);
     }
     const auto* begin = reinterpret_cast<const std::uint8_t*>(bytes.data());
     const auto* end = begin + bytes.size();
@@ -730,7 +823,7 @@ std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_vie
         const std::uint8_t* fieldStart = cursor.ptr;
         std::uint32_t tag = 0;
         if (!cursor.readTag(tag)) {
-            return std::unexpected(MessageError::kMalformed);
+            return tl::unexpected(MessageError::kMalformed);
         }
         const int fieldNumber = static_cast<int>(tag >> 3);
         const std::uint32_t wireType = tag & 7u;
@@ -740,11 +833,11 @@ std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_vie
              fieldNumber == wire::Envelope::kAudioFrameFieldNumber)) {
             sawMedia = true;
             if (!mergeBoundedSlice(out.message, pending, fieldStart, kMaximumProtoRecursionDepth)) {
-                return std::unexpected(MessageError::kMalformed);
+                return tl::unexpected(MessageError::kMalformed);
             }
             std::uint64_t length = 0;
             if (!cursor.readVarint64(length) || length > cursor.remaining()) {
-                return std::unexpected(MessageError::kMalformed);
+                return tl::unexpected(MessageError::kMalformed);
             }
             const std::uint8_t* subBegin = cursor.ptr;
             const std::uint8_t* subEnd = subBegin + static_cast<std::size_t>(length);
@@ -754,32 +847,32 @@ std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_vie
                     out.omittedPayloadBytes = 0;
                 }
                 if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_video_frame(), wire::VideoFrame::kDataFieldNumber, out.omittedPayloadBytes)) {
-                    return std::unexpected(MessageError::kMalformed);
+                    return tl::unexpected(MessageError::kMalformed);
                 }
             } else if (fieldNumber == wire::Envelope::kCursorUpdateFieldNumber) {
                 if (out.message.body_case() != wire::Envelope::kCursorUpdate) {
                     out.omittedPayloadBytes = 0;
                 }
                 if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_cursor_update(), wire::CursorUpdate::kRgbaFieldNumber, out.omittedPayloadBytes)) {
-                    return std::unexpected(MessageError::kMalformed);
+                    return tl::unexpected(MessageError::kMalformed);
                 }
             } else {
                 if (out.message.body_case() != wire::Envelope::kAudioFrame) {
                     out.omittedPayloadBytes = 0;
                 }
                 if (!parseSubMessageSkippingBytesField(subBegin, subEnd, out.message.mutable_audio_frame(), wire::AudioFrame::kDataFieldNumber, out.omittedPayloadBytes)) {
-                    return std::unexpected(MessageError::kMalformed);
+                    return tl::unexpected(MessageError::kMalformed);
                 }
             }
             pending = cursor.ptr;
             continue;
         }
         if (!skipWireValue(cursor, tag, 0)) {
-            return std::unexpected(MessageError::kMalformed);
+            return tl::unexpected(MessageError::kMalformed);
         }
     }
     if (!mergeBoundedSlice(out.message, sawMedia ? pending : begin, end, kMaximumProtoRecursionDepth)) {
-        return std::unexpected(MessageError::kMalformed);
+        return tl::unexpected(MessageError::kMalformed);
     }
     std::optional<std::size_t> omitted;
     if (out.message.has_video_frame() || out.message.has_cursor_update() || out.message.has_audio_frame()) {
@@ -788,59 +881,47 @@ std::expected<RelayEnvelope, MessageError> decodeMessageForRelay(std::string_vie
         out.omittedPayloadBytes = 0;
     }
     if (auto result = validateEnvelopeFields(out.message, omitted); !result) {
-        return std::unexpected(result.error());
+        return tl::unexpected(result.error());
     }
     return out;
 }
-std::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message) {
+tl::expected<std::string, MessageError> encodeMessageValidated(const wire::Envelope& message) {
     const std::size_t size = message.ByteSizeLong();
     if (size > kMaximumMessageBytes) {
-        return std::unexpected(MessageError::kTooLarge);
+        return tl::unexpected(MessageError::kTooLarge);
     }
     if (size == 0 || !message.IsInitialized()) {
-        return std::unexpected(MessageError::kMalformed);
+        return tl::unexpected(MessageError::kMalformed);
     }
-    std::string bytes;
-    bool serialized = false;
-    bytes.resize_and_overwrite(size, [&](char* data, std::size_t n) noexcept {
-        auto* start = reinterpret_cast<std::uint8_t*>(data);
-        auto* end = message.SerializeWithCachedSizesToArray(start);
-        serialized = end == start + n;
-        return serialized ? n : std::size_t{0};
-    });
-    if (!serialized) {
-        return std::unexpected(MessageError::kMalformed);
+    std::string bytes(size, '\0');
+    auto* start = reinterpret_cast<std::uint8_t*>(bytes.data());
+    if (message.SerializeWithCachedSizesToArray(start) != start + size) {
+        return tl::unexpected(MessageError::kMalformed);
     }
     return bytes;
 }
-std::expected<std::string, MessageError> encodeFramedMessageValidated(const wire::Envelope& message, std::size_t maximum) {
+tl::expected<std::string, MessageError> encodeFramedMessageValidated(const wire::Envelope& message, std::size_t maximum) {
     const std::size_t size = message.ByteSizeLong();
     const auto header = encodeStreamHeader(size, maximum);
     if (!header) {
-        return std::unexpected(header.error());
+        return tl::unexpected(header.error());
     }
     if (!message.IsInitialized()) {
-        return std::unexpected(MessageError::kMalformed);
+        return tl::unexpected(MessageError::kMalformed);
     }
-    std::string bytes;
-    bool serialized = false;
-    bytes.resize_and_overwrite(kStreamHeaderBytes + size, [&](char* data, std::size_t n) noexcept {
-        for (std::size_t i = 0; i < kStreamHeaderBytes; ++i) {
-            data[i] = static_cast<char>((*header)[i]);
-        }
-        auto* start = reinterpret_cast<std::uint8_t*>(data + kStreamHeaderBytes);
-        auto* end = message.SerializeWithCachedSizesToArray(start);
-        serialized = end == start + size;
-        return serialized ? n : std::size_t{0};
-    });
-    if (!serialized) {
-        return std::unexpected(MessageError::kMalformed);
+    std::string bytes(kStreamHeaderBytes + size, '\0');
+    for (std::size_t i = 0; i < kStreamHeaderBytes; ++i) {
+        bytes[i] = static_cast<char>((*header)[i]);
+    }
+    auto* start = reinterpret_cast<std::uint8_t*>(bytes.data() + kStreamHeaderBytes);
+    if (message.SerializeWithCachedSizesToArray(start) != start + size) {
+        return tl::unexpected(MessageError::kMalformed);
     }
     return bytes;
 }
-std::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message) {
+tl::expected<std::string, MessageError> encodeMessage(const wire::Envelope& message) {
     if (auto result = validateEnvelopeFields(message); !result) {
-        return std::unexpected(result.error());
+        return tl::unexpected(result.error());
     }
     return encodeMessageValidated(message);
 }

@@ -20,8 +20,11 @@ import {
   loadTelegram,
   securityInfo,
   unbindTelegram,
-} from "./identity.service";
-import type { SecurityInfo, TelegramInfo } from "./identity.types";
+} from "../../modules/identity/identity.service";
+import type {
+  SecurityInfo,
+  TelegramInfo,
+} from "../../modules/identity/identity.types";
 import { ProofFields } from "./proof";
 import { ApiTokensSection } from "./tokens";
 type Action =

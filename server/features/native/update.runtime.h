@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/task.h>
 
 #include "common/database.h"
@@ -48,17 +49,9 @@ ruvia::task<void> serveAgentUpdateWithPlatform(Context& context, Connection& soc
     std::uint64_t offset = 0;
     while (offset < requested.size()) {
         auto dataResult = co_await context.run_blocking([file, count = std::min<std::uint64_t>(protocol::kUpdateChunkBytes, requested.size() - offset)] {
-            std::string bytes;
-            bool ok = true;
-            bytes.resize_and_overwrite(static_cast<std::size_t>(count), [&](char* dst, std::size_t n) {
-                file->read(dst, static_cast<std::streamsize>(n));
-                if (static_cast<std::size_t>(file->gcount()) != n) {
-                    ok = false;
-                    return std::size_t{0};
-                }
-                return n;
-            });
-            if (!ok) {
+            std::string bytes(static_cast<std::size_t>(count), '\0');
+            file->read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (static_cast<std::size_t>(file->gcount()) != bytes.size()) {
                 throw std::runtime_error("Update package truncated");
             }
             return bytes;
