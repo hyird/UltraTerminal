@@ -1,5 +1,6 @@
 #pragma once
 #include <dirent.h>
+#include <filesystem>
 #include <string_view>
 #include <unistd.h>
 #include <utility>
@@ -54,5 +55,8 @@ bool relocateFdAboveStdio(int& fd) noexcept;
 
 void sleepMilliseconds(unsigned milliseconds) noexcept;
 const char* findSystemctlPath() noexcept;
+bool launchUpdateUnit(const std::filesystem::path& executable);
+bool serviceUsesImage(const std::filesystem::path& executable);
+bool restartAgentService();
 bool isSystemdNotifyEnv(std::string_view entry) noexcept;
 } // namespace ultraterimal::agent

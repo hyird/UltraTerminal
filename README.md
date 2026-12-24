@@ -103,8 +103,8 @@ bun run build
 
 - `/api/users`、`/api/tokens`、`/api/approvals` 返回 `items`，`/api/devices` 和 MCP `devices_list` 返回 `devices`。首请求不传 `after`；若响应包含 `next_cursor`，将其原样作为下次请求的 `after`，直至不再返回游标。每页只包含当前有权查看的数据。浏览器收到完整设备或申请快照后才替换对应列表。
 - `/api/devices/files/list` 和 MCP `file_list` 同样使用 `after` 和 `next_cursor`，翻页时保持设备和目录不变。目录优先，按名称排序；目录变化后刷新可从头读取。MCP `file_read` 支持从任意行开始，单次最多返回 256 KiB 文本；有后续内容时将 `next_offset_bytes` 作为下一次的 `offset_bytes`，不再同时传 `offset_line`。
-- 账户、令牌、设备、注册码、终端、状态订阅与文件传输不按固定总数拒绝；独占桌面、认证限流、消息和归档安全限制仍生效。普通文件分块传输，同设备集中建连时按序排队，配对后立即让出握手名额。队列或设备资源繁忙返回 HTTP 429，专用连接建立失败返回 HTTP 502。反向代理也应配置合适的上传大小、流式转发与超时策略。
-- Agent 更新请求返回操作 ID；重复请求同一发布包不会并发安装。Agent 重连后重发尚未确认的安装结果，网关持久化终态后才确认，不以诊断日志判断成功。超过 15 分钟未收到结果的操作记为未知，迟到结果只更新原操作。
+- 账户、令牌、设备、注册码、终端、状态订阅与文件传输不按固定总数拒绝；独占桌面、认证限流、消息和归档安全限制仍生效。普通文件分块传输，同设备集中建连时按序排队，配对后立即让出握手名额。Web 与 MCP 在配对或首帧超时后可在原时限内换新传输 ID 重建一次；明确拒绝、取消或已开始传输的数据不自动重试。队列或设备资源繁忙返回 HTTP 429，专用连接建立失败返回 HTTP 502。反向代理也应配置合适的上传大小、流式转发与超时策略。
+- Agent 更新请求返回操作 ID；重复请求同一发布包不会并发安装。安装结果在重连后重发，网关只在目标版本以原设备身份连接并报告成功后确认升级。超过 15 分钟未收到结果的操作记为未知，迟到结果只更新原操作。旧版回执须有可关联的操作 ID 和真实退出码；成功还需版本、包大小与 SHA256 匹配，不以日志判断成功。
 
 配置文件为 JSON，相对路径按配置文件所在目录解析，含数据库凭据的配置须限制为服务账户与管理员可读：
 
@@ -166,6 +166,8 @@ location / {
 在控制台“我的设备”中添加设备（选择 `Windows x64` 或 `Linux x64`）并生成一次性安装命令：
 - **Windows**：以管理员 PowerShell 执行 `irm .../api/install.ps1 | iex`，自动安装 MSI 并注册启动 `UltraterimalAgent` 服务。
 - **Linux x64**：以 root 或 `sudo` 执行 `curl -fsSL '.../api/install.sh?...' | sudo sh`，下载静态二进制到 `/opt/ultraterimal/agent` 并注册启动 `ultraterimal-agent.service`。
+
+在线更新由 Agent 服务通过原生加密连接下载并校验发布包，独立安装进程只复验本地文件，不读取或备份设备凭据。Windows 安装后恢复服务自动启动及服务 SID；Linux 需要 `systemd-run` 和 `systemctl`，独立更新单元重启服务并核对实际运行的程序，切换失败时回滚并尝试恢复原服务。
 
 服务读取同目录 `agent.json`（字段：`host`、`address`、`port`、`device_id`、`ca_file`、`credential_file`；Linux 支持 `"ca_file": "system"` 使用系统根证书）。常用 CLI：
 

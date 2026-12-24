@@ -28,7 +28,8 @@ ultraterimal_agent_test(command_line LABEL unit)
 ultraterimal_agent_test(log LABEL unit)
 ultraterimal_agent_test(connection_config LABEL unit)
 ultraterimal_agent_test(control_lifecycle LABEL unit TIMEOUT 10)
-ultraterimal_agent_test(update_delivery LABEL unit TIMEOUT 10)
+ultraterimal_agent_test(update_delivery LABEL unit TIMEOUT 10 LIBRARIES ultraterimal-agent-core OpenSSL::Crypto)
+ultraterimal_agent_test(update_package LABEL unit TIMEOUT 10)
 ultraterimal_agent_test(terminal)
 ultraterimal_agent_test(zip LABEL unit TIMEOUT 10 LIBRARIES ultraterimal-agent-core ZLIB::ZLIB)
 ultraterimal_agent_test(exec LABEL unit TIMEOUT 15)
@@ -38,19 +39,21 @@ set_tests_properties(agent.probe PROPERTIES PASS_REGULAR_EXPRESSION "gateway_con
 add_test(NAME agent.service_console_rejected COMMAND ultraterimal-agent --service)
 set_tests_properties(agent.service_console_rejected PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
 
-if(WIN32)
-    # Link the historical version directly instead of pulling the release version
-    # object from the core archive. Never rewrite the source or release binary.
-    block()
-        set(agent_version 1.0.68)
-        configure_file("${PROJECT_SOURCE_DIR}/agent/config/version.config.cpp.in" version.config.cpp @ONLY)
-        add_executable(agent-upgrade-fixture EXCLUDE_FROM_ALL
-            "${PROJECT_SOURCE_DIR}/agent/main.cpp" "${PROJECT_SOURCE_DIR}/agent/platform/windows/agent.manifest"
-            "${CMAKE_CURRENT_BINARY_DIR}/version.config.cpp")
+# Link the historical version directly instead of pulling the release version
+# object from the core archive. Never rewrite the source or release binary.
+block()
+    set(agent_version 1.0.68)
+    configure_file("${PROJECT_SOURCE_DIR}/agent/config/version.config.cpp.in" version.config.cpp @ONLY)
+    add_executable(agent-upgrade-fixture EXCLUDE_FROM_ALL
+        "${PROJECT_SOURCE_DIR}/agent/main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/version.config.cpp")
+    if(WIN32)
+        target_sources(agent-upgrade-fixture PRIVATE "${PROJECT_SOURCE_DIR}/agent/platform/windows/agent.manifest")
         agent_version_resource(agent-upgrade-fixture VFT_APP VFT2_UNKNOWN "Ultraterimal Windows Agent")
-        target_link_libraries(agent-upgrade-fixture PRIVATE ultraterimal-agent-core)
-    endblock()
+    endif()
+    target_link_libraries(agent-upgrade-fixture PRIVATE ultraterimal-agent-core)
+endblock()
 
+if(WIN32)
     set_tests_properties(agent.terminal PROPERTIES TIMEOUT 45)
     ultraterimal_agent_test(deadline_timer LABEL unit TIMEOUT 10)
     ultraterimal_agent_test(send_queue LABEL unit TIMEOUT 10)

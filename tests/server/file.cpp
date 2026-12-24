@@ -14,14 +14,191 @@
 
 namespace {
 using namespace ultraterimal::server;
+using namespace std::chrono_literals;
+namespace wire = ultraterimal::wire;
+namespace protocol = ultraterimal::protocol;
+using Start = wire::FileTransferStart;
+using Rejection = wire::FileTransferRejected;
+
 void require(bool ok, const char* message) {
     if (!ok) {
         throw std::runtime_error(message);
     }
 }
-ruvia::task<void> exercise(ruvia::worker_ref worker, ruvia::worker_ref peer) {
+
+ruvia::task<void> exerciseLegacyBurst(ruvia::worker_ref worker) {
     FileTransferHub hub;
-    using Rejection = ultraterimal::wire::FileTransferRejected;
+    ControlConnection control(worker);
+    control.ready = true;
+    control.capabilities.set_file_transfer(true);
+    const std::string device = "alice";
+    const FileSessionOpenOptions options{Start::UPLOAD, false, 1s, 1ms};
+    std::vector<std::shared_ptr<FileTransferBridge>> draining;
+    std::string dropped;
+    unsigned starts = 0;
+    for (unsigned file = 0; file < 9; ++file) {
+        const auto name = "part-" + std::to_string(file);
+        const auto path = "/tmp/" + name;
+        auto opened = co_await hub.open(worker, device, path, options, {}, [&](const std::string& target, Start request, ruvia::stop_token stop) -> ruvia::task<DispatchResult<void>> {
+            ++starts;
+            require(control.enqueueFileTransfer(std::move(request)), "Control queue rejected the upload");
+            const auto bytes = co_await control.receive(stop);
+            require(bytes.has_value(), "Control queue lost Start");
+            const auto envelope = protocol::decodeMessage(*bytes);
+            require(envelope && envelope->has_file_transfer_start(), "Invalid Start on the control connection");
+            const auto& start = envelope->file_transfer_start();
+            require(target == device && start.direction() == Start::UPLOAD && start.path() == path && !start.overwrite(), "Recovery changed the upload target or overwrite permission");
+
+            // 1.0.75/78 consume Start without Hello or Rejected if eight
+            // completed tasks are still waiting for transport shutdown.
+            if (draining.size() == 8) {
+                dropped = start.transfer_id();
+                draining.clear();
+                co_return DispatchResult<void>{};
+            }
+            if (!dropped.empty()) {
+                Rejection late;
+                late.set_transfer_id(dropped);
+                require(start.transfer_id() != dropped && !hub.pair(dropped, device, worker) && !hub.reject(late, device), "The dropped ID survived until redispatch");
+            }
+            auto agent = hub.pair(start.transfer_id(), target, worker);
+            require(agent && !hub.pair(start.transfer_id(), target, worker), "A second socket claimed the recovered ID");
+            wire::FileTransferFrame ready;
+            ready.mutable_meta()->set_filename(name);
+            require(agent->toHttp.push(ready.SerializeAsString()), "The authorized upload could not become ready");
+            draining.push_back(std::move(agent));
+            co_return DispatchResult<void>{};
+        });
+        require(opened.status == FileSessionOpenStatus::kOk && opened.meta.filename() == name && opened.lease.bridge == draining.back(), "A sequential upload failed to recover after silent admission loss");
+    }
+    require(!dropped.empty() && starts == 10, "The burst did not recover with exactly one fresh Start");
+}
+
+ruvia::task<void> exerciseMetadataRecovery(ruvia::worker_ref worker) {
+    FileTransferHub hub;
+    const std::string device = "alice", path = "/tmp/part";
+    const FileSessionOpenOptions options{Start::UPLOAD, true, 1ms, 1s};
+    std::shared_ptr<FileTransferBridge> stale;
+    std::shared_ptr<FileTransferBridge> agent;
+    unsigned starts = 0;
+    auto opened = co_await hub.open(worker, device, path, options, {}, [&](const std::string& target, Start start, ruvia::stop_token) -> ruvia::task<DispatchResult<void>> {
+        ++starts;
+        require(start.path() == path && start.overwrite(), "Lost explicit overwrite permission");
+        agent = hub.pair(start.transfer_id(), target, worker);
+        require(agent != nullptr, "Failed to pair before metadata");
+        if (!stale) {
+            stale = agent;
+        } else {
+            wire::FileTransferFrame ready;
+            ready.mutable_meta()->set_filename("part");
+            require(stale->transferId != agent->transferId && !stale->toHttp.push(ready.SerializeAsString()), "Late metadata reached the replacement upload");
+            require(agent->toHttp.push(ready.SerializeAsString()), "Replacement metadata rejected");
+        }
+        co_return DispatchResult<void>{};
+    });
+    require(opened.status == FileSessionOpenStatus::kOk && starts == 2 && opened.lease.bridge == agent, "Missing upload metadata did not rebuild the handshake");
+
+    // The successful lease is the only route to the sink, even if the
+    // receipt is lost after both 64 KiB chunks and Finish have been sent.
+    auto& sender = *opened.lease.bridge->toAgent;
+    wire::FileTransferFrame frame;
+    frame.mutable_chunk()->set_data(std::string(protocol::kFileTransferChunkBytes, 'a'));
+    require(sender.push(frame.SerializeAsString()) && sender.push(frame.SerializeAsString()), "Recovered upload lost its data stream");
+    auto* finish = frame.mutable_finish();
+    finish->set_success(true);
+    finish->set_bytes_transferred(128 * 1024);
+    require(sender.push(frame.SerializeAsString()), "Recovered upload lost its commit request");
+    agent->close();
+    require((co_await stale->toAgent->receive()).status() == ruvia::wait_status::closed, "Old sink received upload data or a commit");
+    unsigned commits = 0;
+    std::size_t received = 0;
+    while (true) {
+        const auto message = co_await agent->toAgent->receive();
+        if (!message.has_value()) {
+            break;
+        }
+        const auto parsed = protocol::decodeFileTransferFrame(message.value());
+        require(parsed && (parsed->has_chunk() || parsed->has_finish()), "Unexpected upload frame");
+        if (parsed->has_chunk()) {
+            received += parsed->chunk().data().size();
+        } else {
+            require(parsed->finish().success() && parsed->finish().bytes_transferred() == received, "Commit did not follow the complete upload");
+            ++commits;
+        }
+    }
+    require(received == 128 * 1024 && commits == 1 && starts == 2 && !(co_await agent->toHttp.receive()).has_value(), "A lost receipt caused a replay or a false confirmation");
+}
+
+ruvia::task<void> exerciseTerminalOutcomes(ruvia::worker_ref worker) {
+    FileTransferHub hub;
+    const std::string device = "alice", path = "/tmp/part";
+    const FileSessionOpenOptions options{Start::UPLOAD, false, 1s, 1ms};
+    const auto expect = [&](auto respond, FileSessionOpenStatus status, wire::FileErrorCode error = wire::FILE_ERROR_NONE) -> ruvia::task<void> {
+        unsigned starts = 0;
+        std::string id;
+        auto opened = co_await hub.open(worker, device, path, options, {}, [&](const std::string&, Start start, ruvia::stop_token) -> ruvia::task<DispatchResult<void>> {
+            ++starts;
+            id = start.transfer_id();
+            co_return respond(id);
+        });
+        require(starts == 1 && !opened.lease.bridge && opened.status == status && opened.agentError == error && !hub.pair(id, device, worker), "An explicit failure was retried, changed, or left claimable");
+    };
+    for (const auto reason : {Rejection::BUSY, Rejection::SETUP_FAILED}) {
+        co_await expect([&](const std::string& id) {
+            Rejection rejection;
+            rejection.set_transfer_id(id);
+            rejection.set_reason(reason);
+            require(hub.reject(rejection, device), "Control rejection was ignored");
+            return DispatchResult<void>{};
+        },
+                        reason == Rejection::BUSY ? FileSessionOpenStatus::kDeviceBusy : FileSessionOpenStatus::kAborted);
+    }
+    co_await expect([](const std::string&) -> DispatchResult<void> { return tl::unexpected(DispatchError::kQueueFull); }, FileSessionOpenStatus::kDispatchFailed);
+    co_await expect([](const std::string&) -> DispatchResult<void> { return tl::unexpected(DispatchError::kUnavailable); }, FileSessionOpenStatus::kDeviceUnavailable);
+
+    wire::FileTransferFrame first;
+    const auto reply = [&](const std::string& id) {
+        auto agent = hub.pair(id, device, worker);
+        require(agent && agent->toHttp.push(first.SerializeAsString()), "Could not deliver first frame");
+        return DispatchResult<void>{};
+    };
+    for (const auto error : {wire::FILE_ERROR_ALREADY_EXISTS, wire::FILE_ERROR_BUSY, wire::FILE_ERROR_CANCELLED}) {
+        first.mutable_finish()->set_error(error);
+        co_await expect(reply, FileSessionOpenStatus::kAgentError, error);
+    }
+    first.mutable_chunk()->set_data("unexpected");
+    co_await expect(reply, FileSessionOpenStatus::kProtocolError);
+    first.mutable_meta()->set_filename("part");
+    first.mutable_meta()->set_archive_zip(true);
+    co_await expect(reply, FileSessionOpenStatus::kProtocolError);
+
+    unsigned starts = 0;
+    std::string last;
+    const auto silent = [&](const std::string&, Start start, ruvia::stop_token) -> ruvia::task<DispatchResult<void>> {
+        ++starts;
+        last = start.transfer_id();
+        co_return DispatchResult<void>{};
+    };
+    const auto expired = co_await hub.open(worker, device, path, options, {}, silent);
+    require(expired.status == FileSessionOpenStatus::kTimeout && starts == 2 && !hub.pair(last, device, worker), "Silence exhausted neither the attempts nor the last ID");
+
+    ruvia::stop_source stop;
+    const FileSessionOpenOptions download{Start::DOWNLOAD, false, 1s, 1s};
+    starts = 0;
+    const auto cancelled = co_await hub.open(worker, device, path, download, stop.token(), [&](const std::string& target, Start start, ruvia::stop_token token) {
+        require(worker.post([&stop] { stop.request_stop(); }).accepted(), "Could not schedule cancellation");
+        return silent(target, std::move(start), std::move(token));
+    });
+    require(cancelled.status == FileSessionOpenStatus::kAborted && starts == 1 && !hub.pair(last, device, worker), "Cancellation restarted or leaked a pending handshake");
+    const auto stopped = co_await hub.open(worker, device, path, options, stop.token(), silent);
+    require(stopped.status == FileSessionOpenStatus::kAborted && starts == 1, "A pre-cancelled request reached the device");
+}
+
+ruvia::task<void> exercise(ruvia::worker_ref worker, ruvia::worker_ref peer) {
+    co_await exerciseLegacyBurst(worker);
+    co_await exerciseMetadataRecovery(worker);
+    co_await exerciseTerminalOutcomes(worker);
+    FileTransferHub hub;
     const auto reject = [&](const std::string& id, const std::string& device, Rejection::Reason reason = Rejection::BUSY) {
         Rejection message;
         message.set_transfer_id(id);

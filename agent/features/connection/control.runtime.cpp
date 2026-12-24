@@ -145,7 +145,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
         explicit Connection(State& state)
             : replies(state.loop.worker()), tasks(state.loop, state.loopPool, [&state] { state.disconnect(); }),
               actions{tasks, replies, state.config, state.executable}, sessions(tasks, replies, state.statistics, state.logs),
-              updates(state.loop.worker(), state.executable, replies, state.logs) {}
+              updates(state.loop, state.executable, state.config, replies, state.logs) {}
         void cancel() {
             replies.close();
             tasks.cancel();

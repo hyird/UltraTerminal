@@ -84,6 +84,9 @@ class MailboxWait final : private ruvia::worker_completion_node {
 };
 } // namespace detail
 
+enum class MailboxTimeout { kKeepOpen,
+                            kCloseIfEmpty };
+
 // One reader on its owning Worker; nonblocking producers from any thread.
 // A stream may also have one backpressured writer. Close drains accepted
 // records (including the peer's final status); discard aborts the stream.
@@ -172,7 +175,7 @@ class Mailbox final {
         std::lock_guard lock(state_->mutex);
         return !state_->closed && state_->count < state_->capacity() && state_->pushLocked(T(value));
     }
-    ruvia::task<ruvia::wait_result<T>> receive(ruvia::operation_options options = {}) {
+    ruvia::task<ruvia::wait_result<T>> receive(ruvia::operation_options options = {}, MailboxTimeout onTimeout = MailboxTimeout::kKeepOpen) {
         using Result = ruvia::wait_result<T>;
         auto& state = *state_;
         if (!state.reader.is_current()) {
@@ -184,7 +187,15 @@ class Mailbox final {
         std::unique_lock lock(state.mutex);
         if (!state.count && !state.closed) {
             const auto status = co_await Wait(lock, state.readable, state.reader, std::move(options));
-            if (status != ruvia::wait_status::value) {
+            if (status == ruvia::wait_status::timed_out && onTimeout == MailboxTimeout::kCloseIfEmpty) {
+                // A producer may have won the lock between timer wake and resume.
+                // Keep an accepted reply (and its stream), or atomically retire
+                // the empty endpoint before allowing a replacement.
+                if (!state.count && !state.closed) {
+                    state.closeLocked(ruvia::wait_status::closed);
+                    co_return Result::from_status(status);
+                }
+            } else if (status != ruvia::wait_status::value) {
                 co_return Result::from_status(status);
             }
         }

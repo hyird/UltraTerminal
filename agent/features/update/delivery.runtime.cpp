@@ -1,39 +1,35 @@
 #include "delivery.runtime.h"
 
 #include <chrono>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 
 #include <ruvia/blocking_pool.h>
 
+#include "config/version.config.h"
 #include "features/connection/deadline.runtime.h"
-#include "platform/platform.transport.h"
 #include "platform/update_journal.transport.h"
+#include "update.runtime.h"
 
 namespace ultraterimal::agent {
 namespace {
 struct UpdateProgress {
-    bool launched = false;
+    bool reserved = false;
     UpdateJournal::Pending pending;
 };
 
 UpdateProgress advance(const std::filesystem::path& executable, const wire::Envelope* command) {
     UpdateJournal journal(executable.parent_path() / ".update");
-    bool launched = false;
     if (command && command->has_agent_update_ack()) {
         journal.acknowledge(command->agent_update_ack().operation_id());
     } else if (command && journal.reserve(command->agent_update())) {
-        const auto& update = command->agent_update();
-        try {
-            launched = launchAgentUpdate(executable, update);
-        } catch (const std::filesystem::filesystem_error&) {
-            // A failed image copy is a terminal launch failure, not a retry.
+        if (protocol::newerUpdate(command->agent_update(), kAgentVersion)) {
+            return {true, {}};
         }
-        if (!launched) {
-            journal.finish(update.operation_id(), 1);
-        }
+        journal.finish(command->agent_update().operation_id(), 1);
     }
-    return {launched, journal.pending()};
+    return {false, journal.pending()};
 }
 } // namespace
 
@@ -53,7 +49,7 @@ ruvia::task<void> UpdateDelivery::run() {
     bool poll = !executable_.empty();
     ScopedDeadline retry;
     auto replayAt = std::chrono::steady_clock::now();
-    while (!replies_.closed()) {
+    while (!replies_.closed() && !stop_.stop_requested()) {
         if (inbox_.empty() && !poll) {
             co_await wake_.wait();
             continue;
@@ -66,16 +62,13 @@ ruvia::task<void> UpdateDelivery::run() {
         }
         auto work = ruvia::run_blocking_joined(wake_.worker(), [path = executable_, command] { return advance(path, command.get()); });
         auto outcome = co_await std::move(work);
-        if (replies_.closed()) {
-            co_return;
-        }
         if (outcome.status() == ruvia::blocking_status::queue_full) {
             // No command ran. Leave it queued, but let shutdown interrupt backpressure.
             retry.arm(1s, [&] {
                 poll = true;
                 wake_.notify();
             });
-            while (!poll && !replies_.closed()) {
+            while (!poll && !replies_.closed() && !stop_.stop_requested()) {
                 co_await wake_.wait();
             }
             continue;
@@ -87,12 +80,27 @@ ruvia::task<void> UpdateDelivery::run() {
                 sent_.erase(command->agent_update_ack().operation_id());
             }
         }
-        if (progress.launched) {
-            wire::Envelope response;
-            response.mutable_agent_update_result()->set_operation_id(command->agent_update().operation_id());
-            response.mutable_agent_update_result()->set_status(wire::AgentUpdateResult::STARTED);
-            replies_.enqueue(std::move(response));
-            logs_.record(wire::AgentLog::UPDATE_STARTED);
+        if (progress.reserved) {
+            std::exception_ptr failure;
+            try {
+                wire::Envelope response;
+                response.mutable_agent_update_result()->set_operation_id(command->agent_update().operation_id());
+                response.mutable_agent_update_result()->set_status(wire::AgentUpdateResult::STARTED);
+                replies_.enqueue(std::move(response));
+                logs_.record(wire::AgentLog::UPDATE_STARTED);
+            } catch (...) {
+                failure = std::current_exception();
+                stop_.request_stop();
+            }
+            co_await prepareAgentUpdate(loop_, config_, executable_, command, stop_.token());
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            poll = true;
+            continue;
+        }
+        if (replies_.closed() || stop_.stop_requested()) {
+            co_return;
         }
         const auto now = std::chrono::steady_clock::now();
         const bool replay = now >= replayAt;

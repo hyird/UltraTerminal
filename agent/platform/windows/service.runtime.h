@@ -12,7 +12,7 @@ std::filesystem::path serviceConfigPath();
 std::filesystem::path agentExecutablePath();
 void installService();
 void uninstallService();
-void startService();
+void startService(bool restoreAutomatic = false);
 void stopService();
 std::string serviceStatus();
 } // namespace ultraterimal::agent

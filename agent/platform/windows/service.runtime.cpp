@@ -270,21 +270,25 @@ void uninstallService() {
     removeWindowsLoginProvider(agentExecutablePath().parent_path() / L"ultraterimal_login.dll");
     check(DeleteService(service.get()), "DeleteService");
 }
-void startService() {
+void startService(bool restoreAutomatic) {
     ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     auto rawService = OpenServiceW(manager.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
-    bool canConfigure = rawService != nullptr;
-    if (!rawService) {
+    const bool canConfigure = rawService != nullptr;
+    if (!canConfigure && !restoreAutomatic) {
         rawService = OpenServiceW(manager.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS);
     }
     ServiceHandle service(rawService);
-    if (query(service.get()).dwCurrentState == SERVICE_RUNNING) {
-        return;
+    if (restoreAutomatic) {
+        check(ChangeServiceConfigW(service.get(), SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), "Restore Agent automatic startup");
     }
-    if (canConfigure) {
-        // Ensure upgraded installations acquire NT SERVICE\UltraterimalAgent SID on restart.
+    const bool running = query(service.get()).dwCurrentState == SERVICE_RUNNING;
+    if (canConfigure && (!running || restoreAutomatic)) {
+        // A newly registered MSI service must acquire its SID before first start.
         SERVICE_SID_INFO sidInfo{SERVICE_SID_TYPE_UNRESTRICTED};
-        (void)ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo);
+        check(ChangeServiceConfig2W(service.get(), SERVICE_CONFIG_SERVICE_SID_INFO, &sidInfo), "Configure Agent service SID");
+    }
+    if (running) {
+        return;
     }
     if (!StartServiceW(service.get(), 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
         check(FALSE, "StartServiceW");

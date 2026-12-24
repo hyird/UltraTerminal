@@ -27,6 +27,17 @@ ruvia::task<void> exercise(ruvia::worker_ref owner, ruvia::worker_ref peer) {
     queue.close();
     require(*(co_await queue.receive()).take_value() == 2 && *(co_await queue.receive()).take_value() == 3 && (co_await queue.receive()).status() == ruvia::wait_status::closed, "Closed stream lost accepted data or reordered wraparound");
 
+    // A handshake may retire an empty endpoint, but it must not lose an
+    // accepted result or close the stream that delivered the first frame.
+    const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())};
+    Mailbox<int> opening(owner);
+    const auto late = opening.reply();
+    require((co_await opening.receive(expired, MailboxTimeout::kCloseIfEmpty)).status() == ruvia::wait_status::timed_out && !late.complete(1), "Timed-out handshake still accepted a late reply");
+    Mailbox<int> stream(owner);
+    require(stream.push(1) && (co_await stream.receive(expired, MailboxTimeout::kCloseIfEmpty)).take_value() == 1 && stream.push(2), "An accepted first frame lost its live stream at the deadline");
+    Mailbox<int> refused(owner);
+    require(refused.reply().complete(3) && (co_await refused.receive(expired, MailboxTimeout::kCloseIfEmpty)).take_value() == 3, "A queued refusal was replaced by a timeout");
+
     Mailbox<int> incoming(owner);
     require((co_await incoming.receive({.timeout_ = 1ms})).status() == ruvia::wait_status::timed_out, "Read timeout did not detach receiver");
     ruvia::stop_source stop;

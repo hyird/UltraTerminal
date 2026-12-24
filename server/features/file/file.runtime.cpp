@@ -149,16 +149,98 @@ std::shared_ptr<FileTransferBridge> FileTransferHub::pair(const std::string& tra
 
 bool FileTransferHub::reject(const wire::FileTransferRejected& rejection, const std::string& deviceId) {
     std::shared_ptr<FileTransferBridge> bridge;
+    bool delivered;
     {
         std::lock_guard lock(admissions_->mutex);
         bridge = admissions_->claim(rejection.transfer_id(), deviceId);
         if (!bridge) {
             return false;
         }
-        (void)bridge->connected.reply().complete(rejection.reason() == wire::FileTransferRejected::BUSY ? FilePairStatus::kBusy : FilePairStatus::kSetupFailed);
+        delivered = bridge->connected.reply().complete(rejection.reason() == wire::FileTransferRejected::BUSY ? FilePairStatus::kBusy : FilePairStatus::kSetupFailed);
     }
     bridge->close();
-    return true;
+    return delivered;
+}
+
+ruvia::task<FileSessionOpenResult> FileTransferHub::open(const ruvia::worker_ref& worker, const std::string& deviceId, const std::string& path, FileSessionOpenOptions options, ruvia::stop_token stop, Dispatch dispatch) {
+    // Legacy agents silently dropped Start while eight transfers (including
+    // sockets draining after Finish) were still active. Admission to the
+    // control queue is not acknowledgement by the agent.
+    ruvia::operation_deadline setup;
+    for (unsigned attempt = 0; attempt < 2 && !stop.stop_requested() && !setup.expired(); ++attempt) {
+        FileSessionOpenResult out;
+        FileTransferLease lease(create(deviceId, worker, path.size()));
+        const auto& bridge = lease.bridge;
+        if (!bridge || !(co_await bridge->waitForDispatch({.timeout_ = setup.constrained_by(std::chrono::seconds(15)).timeout(), .stop_token_ = stop}))) {
+            out.status = stop.stop_requested() ? FileSessionOpenStatus::kAborted : FileSessionOpenStatus::kDeviceBusy;
+            co_return out;
+        }
+        if (stop.stop_requested() || setup.expired()) {
+            break;
+        }
+
+        wire::FileTransferStart start;
+        start.set_transfer_id(bridge->transferId);
+        start.set_direction(options.direction);
+        start.set_path(path);
+        if (options.direction == wire::FileTransferStart::UPLOAD) {
+            start.set_overwrite(options.overwrite);
+        }
+        const auto dispatched = co_await dispatch(deviceId, std::move(start), stop);
+        if (stop.stop_requested()) {
+            co_return out;
+        }
+        if (!dispatched) {
+            out.status = dispatched.error() == DispatchError::kUnavailable ? FileSessionOpenStatus::kDeviceUnavailable : FileSessionOpenStatus::kDispatchFailed;
+            co_return out;
+        }
+
+        // Share the original pairing + metadata budget. A retry must retire
+        // its predecessor's ID and both queues before dispatching a new ID.
+        if (attempt == 0) {
+            setup = ruvia::operation_deadline(std::chrono::steady_clock::now() + options.pairingTimeout + options.metadataTimeout);
+        }
+        const auto connected = co_await bridge->connected.receive({.timeout_ = setup.constrained_by(options.pairingTimeout).timeout(), .stop_token_ = stop}, MailboxTimeout::kCloseIfEmpty);
+        if (connected.status() == ruvia::wait_status::timed_out) {
+            continue;
+        }
+        if (!connected.has_value() || stop.stop_requested()) {
+            co_return out;
+        }
+        if (connected.value() != FilePairStatus::kPaired) {
+            out.status = connected.value() == FilePairStatus::kBusy ? FileSessionOpenStatus::kDeviceBusy : FileSessionOpenStatus::kAborted;
+            co_return out;
+        }
+
+        const auto firstRaw = co_await bridge->toHttp.receive({.timeout_ = setup.constrained_by(options.metadataTimeout).timeout(), .stop_token_ = stop}, MailboxTimeout::kCloseIfEmpty);
+        if (firstRaw.status() == ruvia::wait_status::timed_out) {
+            continue;
+        }
+        if (!firstRaw.has_value() || stop.stop_requested()) {
+            co_return out;
+        }
+        auto firstFrame = protocol::decodeFileTransferFrame(firstRaw.value());
+        if (firstFrame && firstFrame->has_finish() && !firstFrame->finish().success() && firstFrame->finish().error() != wire::FILE_ERROR_NONE) {
+            out.status = FileSessionOpenStatus::kAgentError;
+            out.agentError = firstFrame->finish().error();
+            co_return out;
+        }
+        if (!firstFrame || !firstFrame->has_meta() ||
+            (options.direction == wire::FileTransferStart::UPLOAD && (firstFrame->meta().archive_zip() || firstFrame->meta().size() || !protocol::validFileListName(firstFrame->meta().filename())))) {
+            out.status = FileSessionOpenStatus::kProtocolError;
+            co_return out;
+        }
+
+        // Only this lease can receive upload bytes or a commit request. No
+        // failure after handing it to HTTP/MCP can restart the transfer.
+        out.status = FileSessionOpenStatus::kOk;
+        out.meta.Swap(firstFrame->mutable_meta());
+        out.lease.bridge = std::move(lease.bridge);
+        co_return out;
+    }
+    FileSessionOpenResult out;
+    out.status = stop.stop_requested() ? FileSessionOpenStatus::kAborted : FileSessionOpenStatus::kTimeout;
+    co_return out;
 }
 
 ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_ref& worker,
@@ -169,60 +251,9 @@ ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_r
                                                            bool overwrite,
                                                            ruvia::stop_token stop,
                                                            std::chrono::seconds metadataTimeout) {
-    FileSessionOpenResult out;
-    FileTransferLease lease(runtime.shared->fileTransfers.create(deviceId, worker, path.size()));
-    const auto& bridge = lease.bridge;
-    if (!bridge || !(co_await bridge->waitForDispatch({.timeout_ = std::chrono::seconds(15), .stop_token_ = stop}))) {
-        out.status = stop.stop_requested() ? FileSessionOpenStatus::kAborted : FileSessionOpenStatus::kDeviceBusy;
-        co_return out;
-    }
-
-    wire::FileTransferStart start;
-    start.set_transfer_id(bridge->transferId);
-    start.set_direction(direction);
-    start.set_path(path);
-    if (direction == wire::FileTransferStart::UPLOAD) {
-        start.set_overwrite(overwrite);
-    }
-    const auto dispatched = co_await dispatchDeviceFileTransfer(worker, runtime, deviceId, std::move(start));
-    if (!dispatched) {
-        out.status = dispatched.error() == DispatchError::kUnavailable ? FileSessionOpenStatus::kDeviceUnavailable : FileSessionOpenStatus::kDispatchFailed;
-        co_return out;
-    }
-
-    const auto connected = co_await bridge->connected.receive({.timeout_ = std::chrono::seconds(15), .stop_token_ = stop});
-    if (!connected.has_value()) {
-        out.status = connected.status() == ruvia::wait_status::timed_out ? FileSessionOpenStatus::kTimeout : FileSessionOpenStatus::kAborted;
-        co_return out;
-    }
-    if (connected.value() != FilePairStatus::kPaired) {
-        out.status = connected.value() == FilePairStatus::kBusy ? FileSessionOpenStatus::kDeviceBusy : FileSessionOpenStatus::kAborted;
-        co_return out;
-    }
-
-    auto firstRaw = co_await bridge->toHttp.receive({.timeout_ = metadataTimeout, .stop_token_ = stop});
-    if (!firstRaw.has_value()) {
-        out.status = firstRaw.status() == ruvia::wait_status::timed_out ? FileSessionOpenStatus::kTimeout : FileSessionOpenStatus::kAborted;
-        co_return out;
-    }
-    const auto firstFrame = protocol::decodeFileTransferFrame(firstRaw.value());
-    if (!firstFrame) {
-        out.status = FileSessionOpenStatus::kProtocolError;
-        co_return out;
-    }
-    if (firstFrame->has_finish()) {
-        out.status = FileSessionOpenStatus::kAgentError;
-        out.agentError = firstFrame->finish().error();
-        co_return out;
-    }
-    if (!firstFrame->has_meta()) {
-        out.status = FileSessionOpenStatus::kProtocolError;
-        co_return out;
-    }
-
-    out.status = FileSessionOpenStatus::kOk;
-    out.meta = firstFrame->meta();
-    out.lease.bridge = std::move(lease.bridge);
-    co_return out;
+    return runtime.shared->fileTransfers.open(worker, deviceId, path, {direction, overwrite, metadataTimeout}, std::move(stop),
+                                              [&worker, &runtime](const std::string& id, wire::FileTransferStart start, ruvia::stop_token token) {
+                                                  return dispatchDeviceFileTransfer(worker, runtime, id, std::move(start), std::move(token));
+                                              });
 }
 } // namespace ultraterimal::server

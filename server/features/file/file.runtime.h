@@ -6,9 +6,11 @@
 #include <string>
 #include <utility>
 
+#include <ruvia/move_only_function.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
+#include "common/dispatch.types.h"
 #include "common/mailbox.h"
 #include "common/task_group.h"
 #include "features/native/native.transport.h"
@@ -37,17 +39,6 @@ struct FileTransferBridge {
     friend class FileTransferHub;
     std::shared_ptr<FileAdmissions> admissions_;
     std::optional<Mailbox<bool>> dispatch_;
-};
-
-class FileTransferHub {
-  public:
-    FileTransferHub();
-    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, ruvia::worker_ref httpWorker, std::size_t pathBytes);
-    std::shared_ptr<FileTransferBridge> pair(const std::string& transferId, const std::string& deviceId, ruvia::worker_ref agentWorker);
-    bool reject(const wire::FileTransferRejected& rejection, const std::string& deviceId);
-
-  private:
-    std::shared_ptr<FileAdmissions> admissions_;
 };
 
 // Either peer leaving must wake the other even while it holds its own reference.
@@ -79,6 +70,27 @@ struct FileSessionOpenResult {
     wire::FileErrorCode agentError = wire::FILE_ERROR_NONE;
     wire::FileTransferMeta meta;
     FileTransferLease lease{};
+};
+
+struct FileSessionOpenOptions {
+    wire::FileTransferStart::Direction direction;
+    bool overwrite;
+    std::chrono::milliseconds metadataTimeout;
+    std::chrono::milliseconds pairingTimeout = std::chrono::seconds(15);
+};
+
+class FileTransferHub {
+  public:
+    using Dispatch = ruvia::move_only_function<ruvia::task<DispatchResult<void>>(const std::string&, wire::FileTransferStart, ruvia::stop_token)>;
+
+    FileTransferHub();
+    std::shared_ptr<FileTransferBridge> create(const std::string& deviceId, ruvia::worker_ref httpWorker, std::size_t pathBytes);
+    std::shared_ptr<FileTransferBridge> pair(const std::string& transferId, const std::string& deviceId, ruvia::worker_ref agentWorker);
+    bool reject(const wire::FileTransferRejected& rejection, const std::string& deviceId);
+    ruvia::task<FileSessionOpenResult> open(const ruvia::worker_ref& worker, const std::string& deviceId, const std::string& path, FileSessionOpenOptions options, ruvia::stop_token stop, Dispatch dispatch);
+
+  private:
+    std::shared_ptr<FileAdmissions> admissions_;
 };
 
 ruvia::task<FileSessionOpenResult> openFileTransferSession(const ruvia::worker_ref& worker,

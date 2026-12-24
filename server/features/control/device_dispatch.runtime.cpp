@@ -153,8 +153,11 @@ ruvia::task<DispatchResult<wire::FileListResult>> requestDeviceFileList(const ru
 ruvia::task<DispatchResult<wire::FileStatResult>> requestDeviceFileStat(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileStatRequest request) {
     return requestControl(caller, local, deviceId, std::move(request), &wire::Capabilities::file_transfer, &ControlConnection::fileStat);
 }
-ruvia::task<DispatchResult<void>> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileTransferStart request) {
-    return enqueueControl(caller, local, deviceId, [request = std::move(request)](ControlConnection& connection) mutable -> DispatchResult<void> {
+ruvia::task<DispatchResult<void>> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileTransferStart request, ruvia::stop_token stop) {
+    return enqueueControl(caller, local, deviceId, [request = std::move(request), stop = std::move(stop)](ControlConnection& connection) mutable -> DispatchResult<void> {
+        if (stop.stop_requested()) {
+            return tl::unexpected(DispatchError::kInterrupted);
+        }
         if (!connection.capabilities.file_transfer()) {
             return tl::unexpected(DispatchError::kUnavailable);
         }

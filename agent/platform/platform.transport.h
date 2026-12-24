@@ -133,12 +133,8 @@ class PlatformAgentUpdate {
   public:
     PlatformAgentUpdate();
     ~PlatformAgentUpdate();
-    std::filesystem::path root() const;
-    std::filesystem::path configPath() const;
-    std::filesystem::path stagePath() const;
-    const wire::AgentUpdate& request() const;
-    int install();
-    void failed(std::uint32_t code) noexcept;
+    const std::filesystem::path& directory() const;
+    std::uint32_t install(const wire::AgentUpdate& request);
 
   private:
     struct State;

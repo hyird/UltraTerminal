@@ -29,6 +29,7 @@ add_library(ultraterimal-agent-core STATIC
     features/terminal/terminal.runtime.cpp
     features/update/delivery.runtime.cpp
     platform/update_journal.transport.cpp
+    platform/update_package.transport.cpp
     features/update/update.runtime.cpp
 )
 target_compile_features(ultraterimal-agent-core PUBLIC cxx_std_20)

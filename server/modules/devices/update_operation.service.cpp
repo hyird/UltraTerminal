@@ -42,7 +42,7 @@ ruvia::task<void> UpdateOperationService::rejectDispatch(ruvia::db_executor db, 
                                kReadCommitted);
 }
 
-ruvia::task<UpdateReceipt> UpdateOperationService::record(ruvia::db_executor db, const DeviceIdentity& device, const wire::AgentUpdateResult& result) const {
+ruvia::task<UpdateReceipt> UpdateOperationService::record(ruvia::db_executor db, const DeviceIdentity& device, const std::string& agentVersion, const wire::AgentUpdateResult& result) const {
     using Result = wire::AgentUpdateResult;
     std::string_view status;
     switch (result.status()) {
@@ -66,7 +66,7 @@ ruvia::task<UpdateReceipt> UpdateOperationService::record(ruvia::db_executor db,
         if (authenticated.empty()) {
             co_return UpdateReceipt::kRejected;
         }
-        const auto rows = co_await tx.query("SELECT user_id,status,exit_code FROM agent_update_operations WHERE operation_id=? AND device_id=? FOR UPDATE", result.operation_id(), device.id);
+        const auto rows = co_await tx.query("SELECT user_id,status,exit_code,version FROM agent_update_operations WHERE operation_id=? AND device_id=? FOR UPDATE", result.operation_id(), device.id);
         if (rows.empty()) {
             co_return UpdateReceipt::kRejected;
         }
@@ -81,6 +81,11 @@ ruvia::task<UpdateReceipt> UpdateOperationService::record(ruvia::db_executor db,
         // releases another operation's admission or changes an existing result.
         if (previous != "PENDING" && previous != "STARTED" && previous != "UNKNOWN") {
             co_return previous == status&& dbOptional<std::uint32_t>(rows[0][2]) == result.exit_code() ? UpdateReceipt::kAcknowledge : UpdateReceipt::kRejected;
+        }
+        // An old updater may publish success before restarting the service.
+        // Only the HELLO on this authenticated connection proves activation.
+        if (result.status() == Result::COMPLETED && agentVersion != dbField<std::string_view>(rows[0][3])) {
+            co_return UpdateReceipt::kProgress;
         }
         (void)co_await tx.execute("UPDATE agent_update_operations SET status=?,exit_code=?,updated_at=UTC_TIMESTAMP(6) WHERE operation_id=?", status, result.exit_code(), result.operation_id());
         (void)co_await tx.execute("INSERT INTO audit_events(user_id,device_id,event_type,success,reason) VALUES(?,?,'device.agent_update.result',?,?)", dbField<std::string>(rows[0][0]), device.id, result.status() == Result::COMPLETED, status);

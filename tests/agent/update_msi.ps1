@@ -93,9 +93,29 @@ function Wait-ForFixtureFile([string]$Path, [int]$Timeout, [string]$Stage) {
 function Confirm-Binding {
     foreach ($path in $binding.Keys) {
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $binding[$path]) {
-            throw 'The Agent configuration, protected credential or fixture TLS certificate changed.'
+            throw 'The Agent configuration or fixture TLS certificate changed.'
         }
     }
+}
+
+function Confirm-ServiceIsolation {
+    # The service may migrate legacy DPAPI blobs on first read. Its authenticated
+    # reconnection proves identity; a non-service caller must not read either file.
+    foreach ($name in @('agent.credential', '.service.entropy')) {
+        $path = Join-Path $installRoot $name
+        try {
+            $stream = [IO.File]::OpenRead($path)
+            $stream.Dispose()
+            throw 'The service secret is readable outside the service SID.'
+        } catch [UnauthorizedAccessException] {
+            # Expected: this administrator does not have the service SID.
+        }
+        if (Test-Path -LiteralPath (Join-Path $installRoot ".update/backup/$name")) {
+            throw 'The installer copied a service secret into its backup directory.'
+        }
+    }
+    $service = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+    if ($service.StartMode -ne 'Auto') { throw 'MSI upgrade lost automatic service startup.' }
 }
 
 function Write-ResultSummary([string]$Published, [string]$Fixture) {
@@ -230,7 +250,7 @@ try {
         throw 'The enrolled Agent is not bound to the loopback fixture and its dedicated TLS certificate.'
     }
     $binding = @{}
-    foreach ($path in @($config, $credential, $ca)) { $binding[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+    foreach ($path in @($config, $ca)) { $binding[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 
     Start-Service -Name $serviceName
     (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
@@ -262,7 +282,9 @@ try {
         }
         Confirm-Binding
         New-Item -Path $resumeFile -ItemType File | Out-Null
-        Start-Service -Name $serviceName
+        # The repaired baseline must start with its service SID, not as a bare
+        # LocalSystem process still using an unisolated enrollment credential.
+        & $agentExe --start
         $usedPatchedBaseline = $true
     } elseif ($legacy.status -ne 'updated') {
         throw 'The published 1.0.68 returned an unexpected automatic upgrade result.'
@@ -276,6 +298,7 @@ try {
     }
     [void](Confirm-InstalledPackage $targetVersion $release.source_commit)
     Confirm-Binding
+    Confirm-ServiceIsolation
     $after = Get-RunningAgent
     if ($after.Id -eq $before.Id -and $after.StartTime -eq $before.StartTime) { throw 'The service process did not restart into the target version.' }
 

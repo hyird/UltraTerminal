@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -52,8 +53,7 @@ std::string escapeSystemdExecArg(std::string_view value) {
     return escaped;
 }
 
-int runSystemctl(std::initializer_list<const char*> args, std::string* capturedStdout = nullptr) {
-    const char* exe = systemctlPath();
+int runSystemTool(const char* exe, std::initializer_list<const char*> args, std::string* capturedStdout = nullptr) {
     std::vector<char*> argv;
     argv.reserve(args.size() + 2);
     argv.push_back(const_cast<char*>(exe));
@@ -66,13 +66,14 @@ int runSystemctl(std::initializer_list<const char*> args, std::string* capturedS
     if (capturedStdout && ::pipe2(pipeFds, O_CLOEXEC) != 0) {
         throw std::system_error(errno, std::system_category(), "pipe2");
     }
+    auto* const arguments = argv.data();
     const pid_t pid = ::fork();
     if (pid < 0) {
         if (capturedStdout) {
             ::close(pipeFds[0]);
             ::close(pipeFds[1]);
         }
-        throw std::system_error(errno, std::system_category(), "fork systemctl");
+        throw std::system_error(errno, std::system_category(), "fork systemd command");
     }
     if (pid == 0) {
         if (capturedStdout) {
@@ -82,7 +83,11 @@ int runSystemctl(std::initializer_list<const char*> args, std::string* capturedS
             }
             ::close(pipeFds[1]);
         }
-        ::execv(exe, argv.data());
+        sigset_t empty{};
+        sigemptyset(&empty);
+        (void)::sigprocmask(SIG_SETMASK, &empty, nullptr);
+        closeInheritedFds(STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO);
+        ::execv(exe, arguments);
         ::_exit(127);
     }
     if (capturedStdout) {
@@ -104,13 +109,28 @@ int runSystemctl(std::initializer_list<const char*> args, std::string* capturedS
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
-            throw std::system_error(errno, std::system_category(), "waitpid systemctl");
+            throw std::system_error(errno, std::system_category(), "waitpid systemd command");
         }
     }
     if (!WIFEXITED(status)) {
         return 128;
     }
     return WEXITSTATUS(status);
+}
+
+int runSystemctl(std::initializer_list<const char*> args, std::string* capturedStdout = nullptr) {
+    return runSystemTool(systemctlPath(), args, capturedStdout);
+}
+
+pid_t servicePid() {
+    std::string output;
+    if (runSystemctl({"show", "--property=MainPID", "--value", kServiceName}, &output) != 0) {
+        return 0;
+    }
+    pid_t pid = 0;
+    const auto end = output.data() + output.size();
+    const auto parsed = std::from_chars(output.data(), end, pid);
+    return parsed.ec == std::errc{} && parsed.ptr == end && pid > 1 ? pid : 0;
 }
 
 void notifySystemd(std::string_view message) noexcept {
@@ -137,6 +157,26 @@ void notifySystemd(std::string_view message) noexcept {
     ::close(fd);
 }
 } // namespace
+
+bool launchUpdateUnit(const std::filesystem::path& executable) {
+    if (servicePid() != ::getpid()) {
+        return false; // A foreground --connect process must never replace a service.
+    }
+    const auto* runner = ::access("/usr/bin/systemd-run", X_OK) == 0 ? "/usr/bin/systemd-run" : "/bin/systemd-run";
+    // Do not wait for the installation here. Type=exec waits for execve,
+    // and the new unit survives the service cgroup's stop/restart.
+    return runSystemTool(runner, {"--quiet", "--collect", "--no-ask-password", "--property=Type=exec", "--property=UMask=0077", "--property=RuntimeMaxSec=8min", "--", executable.c_str(), "--apply-update"}) == 0;
+}
+
+bool serviceUsesImage(const std::filesystem::path& executable) {
+    const auto pid = servicePid();
+    std::error_code error;
+    return pid && std::filesystem::equivalent("/proc/" + std::to_string(pid) + "/exe", executable, error);
+}
+
+bool restartAgentService() {
+    return runSystemctl({"restart", kServiceName}) == 0;
+}
 
 std::filesystem::path agentExecutablePath() {
     return std::filesystem::canonical("/proc/self/exe");

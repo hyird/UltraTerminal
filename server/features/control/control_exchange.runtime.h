@@ -131,7 +131,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
         received = incoming->sequence();
         if (incoming->has_agent_update_result()) {
             const auto& result = incoming->agent_update_result();
-            const auto receipt = co_await runtime.updates.record(ruvia::db(context), device, result);
+            const auto receipt = co_await runtime.updates.record(ruvia::db(context), device, connection.agentVersion, result);
             if (receipt == UpdateReceipt::kAcknowledge) {
                 wire::Envelope ack;
                 ack.mutable_agent_update_ack()->set_operation_id(result.operation_id());

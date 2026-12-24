@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
 
@@ -21,7 +22,7 @@ ruvia::task<DispatchResult<void>> dispatchDeviceUpdate(const ruvia::worker_ref& 
 ruvia::task<DispatchResult<wire::WindowsLoginResult>> requestDeviceWindowsLogin(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::WindowsLoginRequest request);
 ruvia::task<DispatchResult<wire::FileListResult>> requestDeviceFileList(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileListRequest request);
 ruvia::task<DispatchResult<wire::FileStatResult>> requestDeviceFileStat(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileStatRequest request);
-ruvia::task<DispatchResult<void>> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileTransferStart request);
+ruvia::task<DispatchResult<void>> dispatchDeviceFileTransfer(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::FileTransferStart request, ruvia::stop_token stop);
 ruvia::task<DispatchResult<wire::ExecCommandResult>> requestDeviceExecCommand(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::ExecCommandRequest request);
 ruvia::task<DispatchResult<wire::DesktopActionResult>> requestDeviceDesktopAction(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::DesktopActionRequest request);
 ruvia::task<DispatchResult<void>> dispatchDeviceDesktopSnapshot(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::DesktopSnapshotStart request);

@@ -1,4 +1,4 @@
-"""Loopback TLS gateway for the Windows Agent installer upgrade check."""
+"""Loopback TLS gateway for the Windows MSI and Linux systemd upgrade checks."""
 
 import argparse
 import asyncio
@@ -87,7 +87,7 @@ class UpdateGateway:
         if self.finished.is_set():
             return
         result = self.result(status, exit_code, reason)
-        if not self.options.legacy_result_file.exists():
+        if self.options.expected_failure_code is not None and not self.options.legacy_result_file.exists():
             write_output(self.options.legacy_result_file, json.dumps(result))
         write_output(self.options.result_file, json.dumps(result))
         self.succeeded = status == "updated"
@@ -149,7 +149,7 @@ class UpdateGateway:
                 self.attempts += 1
                 self.awaiting_resume = False
                 self.download_verified = False
-                if self.attempts == 2:
+                if self.options.expected_failure_code is None or self.attempts == 2:
                     self.update.operation_id = secrets.token_hex(32)
                 await send("agent_update", self.update)
                 print(f"Dispatched test upgrade {self.attempts} to {self.options.to_version}", flush=True)
@@ -253,7 +253,7 @@ class UpdateGateway:
             else:
                 await self.serve_update(reader, writer)
         except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
-            # MSI stops the old service mid-exchange. The new service must
+            # Installation stops the old service mid-exchange. The new service must
             # still reconnect and report completion before the test can pass.
             pass
         except DecodeError:
