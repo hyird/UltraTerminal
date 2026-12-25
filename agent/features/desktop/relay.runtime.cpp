@@ -78,7 +78,7 @@ struct DesktopRelay::State {
                 const bool diagnostic = entry->message.has_desktop_pipeline_report();
                 try {
                     if (isVideo) {
-                        const auto elapsed = co_await transport.sendVideo(std::move(entry->message), entry->optimizationContract);
+                        const auto elapsed = co_await transport.sendVideo(std::move(entry->message));
                         if (sample) {
                             sample->set_native_write_microseconds(DesktopPipelineBuffer::duration(elapsed));
                         }
@@ -171,18 +171,15 @@ void DesktopWorkerChannel::cancel() {
     state_->input.close();
 }
 bool DesktopWorkerChannel::cancelled() const { return state_->cancelled; }
-asio::awaitable<void> DesktopWorkerChannel::sendVideo(wire::Envelope message, std::uint32_t allowedOptimizationContract) {
+asio::awaitable<void> DesktopWorkerChannel::sendVideo(wire::Envelope message) {
     auto& relay = state_->relay;
     if (state_->cancelled || !relay.continuity.outgoing(message)) {
         throw std::runtime_error("Desktop video relay stopped or exhausted its namespace");
     }
     if (message.has_video_config()) {
-        relay.pipelineEnabled = relay.transport.serverOptimizationContract() == 2 && allowedOptimizationContract == 2 && message.video_config().desktop_optimization_contract() == 2;
-        if (!relay.pipelineEnabled) {
-            relay.pipeline.clear();
-        }
+        relay.pipelineEnabled = true;
     }
-    if (!(co_await ruvia::as_awaitable(relay.video.send(std::move(message), relay.pipelineEnabled, allowedOptimizationContract)))) {
+    if (!(co_await ruvia::as_awaitable(relay.video.send(std::move(message), relay.pipelineEnabled)))) {
         throw std::runtime_error("Desktop video relay stopped or exhausted its namespace");
     }
 }
@@ -226,7 +223,6 @@ asio::awaitable<DesktopSendQueue::Entry> DesktopWorkerChannel::receiveInput() {
     co_return std::move(*message);
 }
 void DesktopWorkerChannel::completeInput(DesktopSendQueue::Entry& entry) { state_->input.complete(entry); }
-std::uint32_t DesktopWorkerChannel::serverOptimizationContract() const { return state_->relay.transport.serverOptimizationContract(); }
 bool DesktopWorkerChannel::serverContinuousFrames() const { return state_->relay.transport.serverContinuousFrames(); }
 bool DesktopWorkerChannel::serverDesktopAudio() const { return state_->relay.transport.serverDesktopAudio(); }
 bool DesktopWorkerChannel::audioEnabled() const { return state_->relay.audioEnabled; }

@@ -3,7 +3,7 @@ package ultraterimal.wire;
 option optimize_for = LITE_RUNTIME;
 
 // Local service/desktop IPC only. No device credential or remote channel ticket.
-message DesktopStart { uint32 windows_session_id = 1; uint32 display_index = 2; bool write_control = 3; uint32 desktop_input_contract = 4; uint32 desktop_optimization_contract = 5; bool continuous_frames = 6; bool desktop_audio = 7; bool audio_enabled = 8; }
+message DesktopStart { reserved 4, 5; reserved "desktop_input_contract", "desktop_optimization_contract"; uint32 windows_session_id = 1; uint32 display_index = 2; bool write_control = 3; bool continuous_frames = 6; bool desktop_audio = 7; bool audio_enabled = 8; }
 message DesktopReady {}
 
 message DisplayMode { uint32 width = 1; uint32 height = 2; }
@@ -15,13 +15,12 @@ message DesktopSessionCapabilities {
   uint64 features = 3;
 }
 message VideoConfig {
-  reserved 4, 6, 10, 11;
-  reserved "description", "desktop_optimization", "session_version", "session_features";
+  reserved 4, 6, 7, 10, 11;
+  reserved "description", "desktop_optimization", "desktop_optimization_contract", "session_version", "session_features";
   string codec = 1;
   uint32 width = 2;
   uint32 height = 3;
   repeated DisplayMode display_modes = 5;
-  uint32 desktop_optimization_contract = 7;
   bool continuous_frames = 8;
   DesktopSessionCapabilities session_capabilities = 9;
 }
@@ -30,17 +29,13 @@ message DesktopResizeResult { uint64 request_id = 1; bool applied = 2; }
 // Service -> browser. Zero means dispatched, not confirmation of a UI transition.
 message DesktopSecureAttentionResult { uint32 win32_error = 1; }
 message VideoFrame {
+  reserved 4;
+  reserved "encode_microseconds";
   bytes data = 1;
   bool key_frame = 2;
   uint64 timestamp_microseconds = 3;
-  // Agent wall time for video frame preparation and encoding.
-  // Excludes capture, pacing, transport and browser decode.
-  // Zero means unavailable (older Agent); stage_timing preserves measured zero.
-  uint32 encode_microseconds = 4;
-  // Meaningful only when encode_microseconds is nonzero.
   bool hardware_encoding = 5;
-  // Encoder rate snapshot applied to this frame. Both fields absent means
-  // unavailable (older Agent); values do not claim delivered rate.
+  // Encoder rate snapshot applied to this frame.
   optional uint32 target_frames_per_second = 6;
   optional uint32 target_bitrate = 7;
   bool gpu_encoding = 8; // No full-frame CPU readback or CPU color conversion.
@@ -92,8 +87,8 @@ message DesktopBrowserTiming {
 // 0x10D for keypad Enter. WHEEL: code 0 vertical / 1 horizontal, delta in 120ths
 // of a detent, positive up/right. Unused fields must be zero. RELEASE_ALL
 // releases only input pressed by this session.
-// For desktop_input_contract=2, all writable input (including RELEASE_ALL) carries
-// the video/input binding generation in the enclosing Envelope, stamped when queued.
+// All writable input (including RELEASE_ALL) carries the video/input binding
+// generation in the enclosing Envelope, stamped when queued.
 message InputEvent {
   enum Kind {
     UNSPECIFIED = 0;
@@ -166,9 +161,8 @@ message DesktopPipelineReport {
 }
 // Sent on the authenticated input channel; independent of frame ACKs.
 message DesktopVideoCapabilities {
-  reserved 1, 2, 3, 6;
-  reserved "codecs", "region_updates", "tile_cache", "session_capabilities";
-  uint32 desktop_optimization_contract = 4;
+  reserved 1, 2, 3, 4, 6;
+  reserved "codecs", "region_updates", "tile_cache", "desktop_optimization_contract", "session_capabilities";
   bool continuous_frames = 5;
 }
 message RequestRefresh {}
@@ -177,7 +171,7 @@ message RequestRefresh {}
 // nonce in the ordered input stream. A lease reset requires a fresh reset probe.
 message DesktopProbe {
   uint32 nonce = 1;
-  // Legacy worker reset notification; current workers never pause input for slow probes.
+  // Worker handoff notification: asks the browser to release held input state.
   bool reset_input = 2;
   // Agent -> browser only: greatest accepted response nonce. Zero until one is
   // accepted; less than nonce. Diagnostic evidence, not an input gating condition.

@@ -164,10 +164,38 @@ ruvia::task<std::optional<std::string>> ControlConnection::receive(ruvia::stop_t
     queuedBytes_ -= bytes.size();
     co_return bytes;
 }
+void ControlConnection::setAbortTransport(std::function<void()> abort) noexcept {
+    abortTransport_ = std::move(abort);
+}
+ruvia::task<bool> ControlConnection::supersedeAndWait(std::chrono::milliseconds timeout) {
+    if (retired_) {
+        co_return true;
+    }
+    if (retiredWaiter_) {
+        co_return false;
+    }
+    superseded_ = true;
+    close();
+    Mailbox<bool> waiter(worker_);
+    retiredWaiter_.emplace(waiter.reply());
+    const auto result = co_await waiter.receive({.timeout_ = timeout}, MailboxTimeout::kCloseIfEmpty);
+    retiredWaiter_.reset();
+    co_return result.has_value() && result.value();
+}
+void ControlConnection::notifyRetired() noexcept {
+    retired_ = true;
+    if (retiredWaiter_) {
+        (void)retiredWaiter_->complete(true);
+        retiredWaiter_.reset();
+    }
+}
 void ControlConnection::close() {
     ready = false;
     queue_.discard();
     queuedBytes_ = 0;
+    if (auto abort = std::exchange(abortTransport_, {})) {
+        abort();
+    }
     loginPending_.closeAll([](std::uint64_t id) {
         wire::WindowsLoginResult result;
         result.set_request_id(id);

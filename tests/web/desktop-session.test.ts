@@ -322,7 +322,6 @@ function harness(
   video.onopen?.();
   const config = (
     generation: number,
-    contract = 2,
     codec = "avc1.42E033",
     width = 256,
     height = 128,
@@ -335,7 +334,6 @@ function harness(
         codec,
         width,
         height,
-        desktopOptimizationContract: contract,
         continuousFrames,
         sessionCapabilities: {
           minimumVersion: 1,
@@ -354,35 +352,28 @@ function harness(
         data: new Uint8Array([1, 2, 3]),
       },
     });
-  const ready = async (
-    controlContract = 2,
-    videoContract = 2,
-    agentContract = 2,
-    continuousFrames = false,
-  ) => {
+  const ready = async (continuousFrames = false) => {
     control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: controlContract,
         continuousFrames,
       },
     });
     video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: videoContract,
         continuousFrames,
       },
     });
-    config(1, agentContract, "avc1.42E033", 256, 128, continuousFrames);
+    config(1, "avc1.42E033", 256, 128, continuousFrames);
     await until(() => decoders.length === 1);
     frame(1, 1);
     await until(() => decoders[0]!.chunks.length === 1);
     decoders[0]!.output();
   };
   const activate = async (continuousFrames = false) => {
-    await ready(2, 2, 2, continuousFrames);
-    config(2, 2, "avc1.42E033", 256, 128, continuousFrames);
+    await ready(continuousFrames);
+    config(2, "avc1.42E033", 256, 128, continuousFrames);
     await until(() => decoders.length === 2);
     frame(2, 1);
     await until(() => decoders[1]!.chunks.length === 1);
@@ -483,7 +474,7 @@ test("DesktopSession rejects non-H.264 video configurations and requests reconne
   const unsupported = harness();
   try {
     await unsupported.ready();
-    unsupported.config(2, 2, "hvc1.1.6.L123.B0");
+    unsupported.config(2, "hvc1.1.6.L123.B0");
     await until(() => unsupported.endings.length === 1);
     expect(unsupported.endings).toEqual([false]);
   } finally {
@@ -546,7 +537,7 @@ test("DesktopSession fit preserves aspect ratio in both viewport orientations an
     h.viewport.clientHeight = 900;
     h.session.setScaleMode("fit");
     expect(h.stage.style).toEqual({ width: "300px", height: "150px" });
-    h.config(2, 2, "avc1.42E033", 1080, 1920);
+    h.config(2, "avc1.42E033", 1080, 1920);
     await until(() => h.decoders.length === 2);
     h.viewport.clientWidth = 800;
     h.viewport.clientHeight = 600;
@@ -678,7 +669,7 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
 
     h.session.setVisible(false);
     h.session.setVisible(true);
-    h.config(3, 2, "avc1.42E033", 256, 128);
+    h.config(3, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 3);
     expect(h.canvas.dimensionWrites).toBe(0);
     h.frame(3, 1);
@@ -686,7 +677,7 @@ test("DesktopSession preserves painted canvas across tab visibility resume and r
     h.decoders[2]!.output(0, 256, 128);
     expect(h.canvas.dimensionWrites).toBe(0);
 
-    h.config(4, 2, "avc1.42E033", 512, 256);
+    h.config(4, "avc1.42E033", 512, 256);
     await until(() => h.decoders.length === 4);
     expect(h.canvas.dimensionWrites).toBe(0);
     expect(h.canvas.width).toBe(256);
@@ -711,16 +702,14 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
     legacy.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
       },
     });
     legacy.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    legacy.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    legacy.config(1, "avc1.42E033", 256, 128, false, 3);
     await until(() => legacy.decoders.length === 1);
     expect(legacy.control.sent.some((m) => m.audioControl)).toBe(false);
     expect(legacy.audioStates).toEqual([]);
@@ -733,17 +722,15 @@ test("DesktopSession gates audio on both server ChannelReady and agent VideoConf
     capable.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     capable.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    capable.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    capable.config(1, "avc1.42E033", 256, 128, false, 3);
     await until(() =>
       capable.control.sent.some((m) => m.audioControl?.enabled === true),
     );
@@ -783,16 +770,14 @@ test("DesktopSession preserves displayed canvas size across second VideoConfig a
     h.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
       },
     });
     h.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    h.config(1, 2, "avc1.42E033", 256, 128);
+    h.config(1, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
     h.frame(1, 1);
     await until(() => h.decoders[0]!.chunks.length === 1);
@@ -803,7 +788,7 @@ test("DesktopSession preserves displayed canvas size across second VideoConfig a
     // Wait >1s so publishBitrate resets displayedCount to 0.
     await new Promise((resolve) => setTimeout(resolve, 1100));
 
-    h.config(2, 2, "avc1.42E033", 512, 256);
+    h.config(2, "avc1.42E033", 512, 256);
     await until(() => h.decoders.length === 2);
     expect(h.canvas.width).toBe(256);
     expect(h.canvas.height).toBe(128);
@@ -820,16 +805,14 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
     h.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
       },
     });
     h.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    h.config(1, 2, "avc1.42E033", 256, 128);
+    h.config(1, "avc1.42E033", 256, 128);
     await until(() => h.decoders.length === 1);
     h.frame(1, 1);
     await until(() => h.decoders[0]!.chunks.length === 1);
@@ -845,7 +828,7 @@ test("DesktopSession reports zero dimensions until first frame draws and preserv
 
     h.advanceClock(1000);
     h.publishPerformance();
-    h.config(2, 2, "avc1.42E033", 512, 256);
+    h.config(2, "avc1.42E033", 512, 256);
     await until(() => h.decoders.length === 2);
     h.frame(2, 1);
     await until(() => h.decoders[1]!.chunks.length === 1);
@@ -869,20 +852,18 @@ test("DesktopSession reports customResolution support from VideoConfig sessionFe
     h.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
       },
     });
     h.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    h.config(1, 2, "avc1.42E033", 1280, 800, false, 1);
+    h.config(1, "avc1.42E033", 1280, 800, false, 1);
     await until(() => h.modeUpdates.length === 1);
     expect(h.modeUpdates.at(-1)?.customResolution).toBe(false);
 
-    h.config(2, 2, "avc1.42E033", 1920, 1080, false, 1 | 4);
+    h.config(2, "avc1.42E033", 1920, 1080, false, 1 | 4);
     await until(() => h.modeUpdates.length === 2);
     expect(h.modeUpdates.at(-1)?.customResolution).toBe(true);
   } finally {
@@ -948,17 +929,15 @@ test("DesktopSession stops remote audio when codec is unsupported and replays ea
     unsupported.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     unsupported.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
-    unsupported.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    unsupported.config(1, "avc1.42E033", 256, 128, false, 3);
     await until(() =>
       unsupported.control.sent.some((m) => m.audioControl?.enabled === true),
     );
@@ -985,14 +964,12 @@ test("DesktopSession stops remote audio when codec is unsupported and replays ea
     early.control.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_INPUT,
-        desktopOptimizationContract: 2,
         desktopAudio: true,
       },
     });
     early.video.push({
       channelReady: {
         purpose: wire.ChannelPurpose.DESKTOP_VIDEO,
-        desktopOptimizationContract: 2,
       },
     });
     // AudioConfig arrives before VideoConfig sets agentDesktopAudio.
@@ -1006,7 +983,7 @@ test("DesktopSession stops remote audio when codec is unsupported and replays ea
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(early.audioDecoders).toHaveLength(0);
-    early.config(1, 2, "avc1.42E033", 256, 128, false, 3);
+    early.config(1, "avc1.42E033", 256, 128, false, 3);
     await until(() => early.audioDecoders.length === 1);
   } finally {
     await early.dispose();

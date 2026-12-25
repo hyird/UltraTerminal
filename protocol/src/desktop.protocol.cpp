@@ -3,12 +3,7 @@
 #include <utility>
 
 namespace ultraterimal::protocol {
-DesktopChannelValidator::DesktopChannelValidator(DesktopChannelBinding binding) : binding_(std::move(binding)) {
-    setOptimizationContract(binding_.optimizationContract);
-}
-void DesktopChannelValidator::setOptimizationContract(std::uint32_t contract) noexcept {
-    allowedOptimizationContract_ = contract == 2 ? 2 : 0;
-}
+DesktopChannelValidator::DesktopChannelValidator(DesktopChannelBinding binding) : binding_(std::move(binding)) {}
 void DesktopChannelValidator::setContinuousFrames(bool allowed) noexcept {
     allowedContinuousFrames_ = allowed;
 }
@@ -62,8 +57,7 @@ bool DesktopChannelValidator::acceptFrame(const wire::Envelope& message) {
         frame_ = 0;
         contentFrame_ = 0;
         timestamp_ = 0;
-        activeOptimizationContract_ = allowedOptimizationContract_ == 2 && message.video_config().desktop_optimization_contract() == 2 ? 2 : 0;
-        activeContinuousFrames_ = activeOptimizationContract_ == 2 && allowedContinuousFrames_ && message.video_config().continuous_frames();
+        activeContinuousFrames_ = allowedContinuousFrames_ && message.video_config().continuous_frames();
         return true;
     }
     if (message.has_video_frame()) {

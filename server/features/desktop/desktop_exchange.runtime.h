@@ -31,7 +31,6 @@ struct DesktopChannel {
     }
     static void configureReady(wire::Envelope& message) {
         auto* ready = message.mutable_channel_ready();
-        ready->set_desktop_optimization_contract(2);
         ready->set_continuous_frames(true);
         if (ready->purpose() == wire::DESKTOP_INPUT) {
             ready->set_desktop_audio(true);

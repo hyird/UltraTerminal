@@ -23,7 +23,6 @@
 #include <ruvia/event_loop_ref.h>
 
 #include "desktop_process.fixture.h"
-#include "features/desktop/optimization.runtime.h"
 #include "platform/windows/pipe.transport.h"
 #include "ultraterimal/protocol/desktop_failure.protocol.h"
 #include "ultraterimal/protocol/desktop_ipc.protocol.h"
@@ -50,11 +49,8 @@ asio::awaitable<void> exchange(agent::NamedPipeTransport& pipe, const Child& chi
     start.mutable_desktop_start()->set_windows_session_id(mode == "binding" ? session + 1 : session);
     start.mutable_desktop_start()->set_display_index(mode == "display_unavailable" ? 63 : 0);
     start.mutable_desktop_start()->set_write_control(mode == "writable" || mode == "probe_delayed_recover");
-    start.mutable_desktop_start()->set_desktop_input_contract(start.desktop_start().write_control() ? 2 : 0);
-    start.mutable_desktop_start()->set_desktop_optimization_contract(mode == "optimization_v2" ? 2 : 0);
     co_await send(pipe, start);
     protocol::DesktopPipeValidator incoming({"worker-fixture", session, start.desktop_start().write_control(), protocol::DesktopPipeSource::kDesktop});
-    agent::DesktopOptimizationGate optimization(start.desktop_start().desktop_optimization_contract());
     bool pipelineReceived = false;
     bool ready = false, configured = false, refreshed = false, firstFrame = false, cursorReceived = false;
     std::uint64_t videoGeneration = 0;
@@ -81,11 +77,6 @@ asio::awaitable<void> exchange(agent::NamedPipeTransport& pipe, const Child& chi
             ready = true;
         } else if (packet->has_video_config()) {
             require(ready && (!configured || mode == "optimization_v2") && packet->video_config().width() > 0, "Missing desktop configuration");
-            if (mode == "optimization_v2" && !configured) {
-                require(packet->video_config().desktop_optimization_contract() == 2 && optimization.allowedContract() == 0, "Initial joint permission erased immutable Server support or activated first Config2");
-            }
-            optimization.configure(packet->video_config());
-            require(mode == "optimization_v2" || optimization.activeContract() == 0, "Worker activated v2 through a legacy DesktopStart gate");
             configured = true;
             videoGeneration = packet->generation();
         } else if (packet->has_cursor_update()) {
@@ -142,12 +133,11 @@ asio::awaitable<void> exchange(agent::NamedPipeTransport& pipe, const Child& chi
                 }
             }
         } else if (packet->has_desktop_pipeline_report()) {
-            require(mode == "optimization_v2" && firstFrame && optimization.activeContract() == 2, "Pipeline diagnostics leaked through incomplete gate");
             for (const auto& sample : packet->desktop_pipeline_report().samples()) {
                 require(sample.generation() && sample.frame_id() && sample.source() == wire::DesktopPipelineSample::DESKTOP_WORKER && sample.has_ipc_write_microseconds() && !sample.has_native_write_microseconds(), "Worker pipeline sample lost frame key/source or measured wrong write boundary");
                 pipelineReceived = true;
             }
-            if (pipelineReceived && !closeRequested) {
+            if (mode == "optimization_v2" && pipelineReceived && !closeRequested) {
                 auto close = message(++probeSequence);
                 close.mutable_session_close()->set_reason("pipeline_verified");
                 co_await send(pipe, close);
@@ -156,14 +146,6 @@ asio::awaitable<void> exchange(agent::NamedPipeTransport& pipe, const Child& chi
         } else if (packet->has_video_frame()) {
             require(configured && !packet->video_frame().data().empty(), "Missing desktop pixels");
             if (mode == "optimization_v2" && !closeRequested) {
-                if (!firstFrame) {
-                    auto capabilities = message(++probeSequence);
-                    capabilities.set_channel_id("input");
-                    capabilities.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(2);
-                    optimization.request(2);
-                    incoming.setOptimizationContract(optimization.allowedContract());
-                    co_await send(pipe, capabilities);
-                }
                 auto feedback = message(++probeSequence);
                 feedback.set_channel_id("input");
                 feedback.mutable_quality_feedback()->set_displayed_generation(packet->generation());

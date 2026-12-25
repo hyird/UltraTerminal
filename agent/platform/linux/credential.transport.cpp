@@ -45,6 +45,10 @@ void saveCredential(const std::filesystem::path& path, std::string_view value) {
     }
 }
 
+void saveEnrolledCredential(const std::filesystem::path& path, std::string_view value) {
+    saveCredential(path, value);
+}
+
 std::string loadCredential(const std::filesystem::path& path) {
     UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (!fd) {

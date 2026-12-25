@@ -30,7 +30,7 @@ asio::awaitable<ConnectionConfig> enrollDevice(ruvia::event_loop_ref loop, Conne
         throw std::runtime_error("Device credential directory does not exist");
     }
     auto identity = co_await exchangeEnrollment(loop, config, codeText, nameText);
-    saveCredential(config.credentialFile, identity.credential);
+    saveEnrolledCredential(config.credentialFile, identity.credential);
     config.deviceId = std::move(identity.deviceId);
     co_return config;
 }

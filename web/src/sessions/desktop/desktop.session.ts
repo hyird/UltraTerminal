@@ -14,7 +14,6 @@ import { DesktopInput } from "./input.session";
 import { desktopShortcuts } from "./shortcuts.protocol";
 import { DesktopOutbound } from "./outbound.session";
 import {
-  DesktopVideoContract,
   desktopDuration,
   validateAudioConfig,
   validateAudioFrame,
@@ -75,8 +74,7 @@ export class DesktopSession {
   private lastProbeNonce = 0;
   private lastAcceptedResponseNonce = 0;
   private hasDisplayedFrame = false;
-  private readonly optimization = new DesktopVideoContract();
-  private optimizationV2 = false;
+  private lastReportedContinuous: boolean | undefined;
   private readonly videoGenerations = new Map<
     number,
     {
@@ -87,7 +85,6 @@ export class DesktopSession {
     }
   >();
   private browserTiming: ultraterimal.wire.IDesktopBrowserTiming | undefined;
-  private capabilitiesAccepted = false;
   private readonly audio: DesktopAudioPlayer;
   private audioMuted: boolean;
   private serverDesktopAudio = false;
@@ -396,21 +393,23 @@ export class DesktopSession {
           background: document.hidden || !this.visible,
           maximumPendingVideoFrames,
           ...(renderReport ? { visibleFrameTiming: renderReport } : {}),
-          ...(this.optimizationV2 && this.browserTiming
-            ? { browserTiming: this.browserTiming }
-            : {}),
+          ...(this.browserTiming ? { browserTiming: this.browserTiming } : {}),
         },
       });
   }
   private reportCapabilities(): void {
     const channel = this.readyControlChannel();
-    if (this.stopped || !channel || !this.capabilitiesAccepted) return;
-    const contract = this.optimization.request();
+    if (
+      this.stopped ||
+      !channel ||
+      !this.channels.every((entry) => entry.ready)
+    )
+      return;
+    const continuousFrames = this.continuousReadiness.size === 2;
+    if (this.lastReportedContinuous === continuousFrames) return;
+    this.lastReportedContinuous = continuousFrames;
     this.send(channel, {
-      desktopVideoCapabilities: {
-        desktopOptimizationContract: contract,
-        continuousFrames: contract === 2 && this.continuousReadiness.size === 2,
-      },
+      desktopVideoCapabilities: { continuousFrames },
     });
   }
   private failDecode(timedOut = false): void {
@@ -511,10 +510,6 @@ export class DesktopSession {
     )
       throw new Error("Desktop not ready");
     channel.ready = true;
-    this.optimization.ready(
-      channel.purpose,
-      message.channelReady.desktopOptimizationContract ?? 0,
-    );
     if (message.channelReady.continuousFrames)
       this.continuousReadiness.add(channel.purpose);
     else this.continuousReadiness.delete(channel.purpose);
@@ -648,7 +643,6 @@ export class DesktopSession {
       frameId,
       baseFrameId,
     );
-    this.capabilitiesAccepted = video.desktopOptimizationContract === 2;
     this.agentDesktopAudio = (video.sessionFeatures & 2) !== 0;
     const customResolution = (video.sessionFeatures & 4) !== 0;
     this.syncAudioControl();
@@ -666,16 +660,10 @@ export class DesktopSession {
       }
     };
     discardRetiredInput();
-    this.optimizationV2 = this.optimization.configure(
-      video.desktopOptimizationContract,
-    );
     this.videoGenerations.set(generationId, {
       frame: 0,
       content: 0,
-      continuous:
-        this.optimizationV2 &&
-        video.continuousFrames &&
-        this.continuousReadiness.size === 2,
+      continuous: video.continuousFrames && this.continuousReadiness.size === 2,
       timestamp: -1,
     });
     if (this.videoGenerations.size > maximumVideoQueueMessages + 1) {

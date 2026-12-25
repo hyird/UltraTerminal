@@ -131,9 +131,6 @@ class DesktopSession {
   private:
     void logDiagnostics(std::string_view event) const;
     void logCadence(std::chrono::steady_clock::time_point now);
-    void optimizationBarrier(const wire::Envelope& message);
-    std::uint32_t browserOptimizationRequest_ = 0, agentOptimizationCapability_ = 0;
-    bool optimizationActive_ = false;
     ruvia::worker_ref worker_;
     std::shared_ptr<DesktopBudget> global_;
     std::shared_ptr<DesktopBudget> local_ = std::make_shared<DesktopBudget>(32 * 1024 * 1024);

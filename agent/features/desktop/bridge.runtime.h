@@ -19,5 +19,5 @@ class NamedPipeTransport;
 // Returns a local terminal message for the control-channel owner to report.
 asio::awaitable<wire::Envelope> bridgeDesktop(ruvia::event_loop_ref loop, DesktopWorkerChannel& remote,
                                               NamedPipeTransport& pipe, std::string sessionId, std::uint32_t windowsSession,
-                                              std::uint32_t displayIndex, bool writeControl, std::uint32_t desktopInputContract);
+                                              std::uint32_t displayIndex, bool writeControl);
 } // namespace ultraterimal::agent

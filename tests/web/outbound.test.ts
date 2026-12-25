@@ -137,3 +137,72 @@ test("coalescing replaceable messages refreshes age and non-expiring control mes
     });
   }
 });
+
+test("alternating pointer and feedback coalesce without filling queue or expiring during 2.5s stall", () => {
+  const originalPerformance = globalThis.performance;
+  let now = 1000;
+  Object.defineProperty(globalThis, "performance", {
+    value: { now: () => now },
+    configurable: true,
+  });
+  const { socket, failures, writer } = fixture();
+  try {
+    for (let i = 0; i < 100; i++) {
+      now = 1000 + i * 25;
+      writer.send({ id: i * 2, generation: 2, input: true }, "pointer", true);
+      writer.send(
+        { id: i * 2 + 1, generation: 0, input: false },
+        "feedback",
+        false,
+      );
+    }
+    socket.bufferedAmount = 0;
+    writer.send({ id: 250, generation: 2, input: true }, "pointer", true);
+    expect(socket.sent).toEqual([250, 199]);
+    expect(failures).toEqual([]);
+  } finally {
+    writer.stop();
+    Object.defineProperty(globalThis, "performance", {
+      value: originalPerformance,
+      configurable: true,
+    });
+  }
+});
+
+test("pointer coalescing never crosses discrete input and expires after 5s stall", () => {
+  const originalPerformance = globalThis.performance;
+  let now = 100;
+  Object.defineProperty(globalThis, "performance", {
+    value: { now: () => now },
+    configurable: true,
+  });
+  const { socket, failures, writer } = fixture();
+  try {
+    writer.send({ id: 1, generation: 2, input: true }, "pointer", true);
+    writer.send({ id: 2, generation: 2, input: true }, "", true);
+    writer.send({ id: 3, generation: 2, input: true }, "pointer", true);
+    writer.send({ id: 4, generation: 0, input: false }, "feedback", false);
+    writer.send({ id: 5, generation: 2, input: true }, "pointer", true);
+    now = 3000;
+    socket.bufferedAmount = 0;
+    writer.send({ id: 6, generation: 0, input: false }, "feedback", false);
+    expect(socket.sent).toEqual([1, 2, 5, 6]);
+    expect(failures).toEqual([]);
+
+    socket.bufferedAmount = 32768;
+    now = 4000;
+    writer.send({ id: 10, generation: 2, input: true }, "", true);
+    now = 8999;
+    writer.send({ id: 11, generation: 0, input: false }, "feedback", false);
+    expect(failures).toEqual([]);
+    now = 9000;
+    writer.send({ id: 12, generation: 0, input: false }, "feedback", false);
+    expect(failures).toEqual(["input_expired"]);
+  } finally {
+    writer.stop();
+    Object.defineProperty(globalThis, "performance", {
+      value: originalPerformance,
+      configurable: true,
+    });
+  }
+});

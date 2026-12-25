@@ -22,21 +22,11 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     if (request.kind == wire::SESSION_UNSPECIFIED) {
         co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_kind", .message_ = "Unsupported session kind"});
     }
-    const auto contract = body.get<"desktop_input_contract">();
-    if (request.kind == wire::DESKTOP && request.writeControl) {
-        if (!contract || *contract != 2) {
-            co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "desktop_input_upgrade_required", .message_ = "Writable desktop requires the input generation contract"});
-        }
-        request.desktopInputContract = 2;
-    } else if (contract) {
-        co_return context.error_response({.status_ = ruvia::http_status::bad_request, .code_ = "invalid_field", .message_ = "Input contract only applies to writable desktop sessions"});
-    }
     auto& runtime = context.worker_state<ServerRuntime>();
-    const auto caps = co_await queryDeviceSessionCapabilities(context.worker(), runtime, request.deviceId, request.kind, request.desktopInputContract);
+    const auto caps = co_await queryDeviceSessionCapabilities(context.worker(), runtime, request.deviceId, request.kind);
     if (!caps) {
         co_return context.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "dispatch_failed", .message_ = "Agent status is unavailable"});
     }
-    request.agentInputContractSupported = caps->inputSupported;
     request.agentRequestedSupported = caps->requestedSupported;
     const auto db = ruvia::db(context);
     // Authorize before exposing online/capability state or dispatching to the device.
@@ -53,7 +43,7 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
         }
         const auto status = issued.error() == SessionFailure::kDenied ? ruvia::http_status::forbidden : issued.error() == SessionFailure::kInvalid ? ruvia::http_status::bad_request
                                                                                                                                                    : ruvia::http_status::conflict;
-        co_return context.error_response({.status_ = status, .code_ = issued.error() == SessionFailure::kIncompatible ? "desktop_input_upgrade_required" : "session_rejected", .message_ = "Session request rejected"});
+        co_return context.error_response({.status_ = status, .code_ = "session_rejected", .message_ = "Session request rejected"});
     }
     for (const auto& sessionId : issued->preemptedSessions) {
         closeDesktopSession(runtime, sessionId, DesktopCloseReason::kPreempted);
@@ -63,7 +53,6 @@ ruvia::task<ruvia::http_response> SessionController::create(ruvia::context& cont
     auto* open = command.mutable_session_open();
     open->set_kind(request.kind);
     open->set_write_control(request.writeControl);
-    open->set_desktop_input_contract(request.desktopInputContract);
     SessionCreateResponse response;
     response.set<"id">(issued->id).set<"state">("pending").set<"expires_in">(60);
     auto& channels = response.ensure<"channels">();

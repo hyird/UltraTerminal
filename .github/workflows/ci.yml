@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_windows_upgrade:
-        description: Verify the upgrade from the published Windows Agent 1.0.68 on a disposable runner
+        description: Verify the upgrade from the published Windows Agent 1.0.80 on a disposable runner
         type: boolean
         default: false
 
@@ -495,17 +495,14 @@ jobs:
             build/windows-installer/*.json
           if-no-files-found: error
           retention-days: 14
-      - name: Download published Windows Agent 1.0.68
+      - name: Download published Windows Agent 1.0.80
         if: inputs.verify_windows_upgrade
         uses: actions/download-artifact@v8.0.2
         with:
           github-token: ${{ github.token }}
-          run-id: 46148495718
-          name: windows-installer-cb9f6817603240110a16f6c790b2eb53f6009f26
+          run-id: 51573037714
+          name: windows-installer-515b8c510a66dcf9f81a349705511459fd57e04d
           path: build/windows-upgrade/published
-      - name: Build the repaired 1.0.68 test fixture
-        if: inputs.verify_windows_upgrade
-        run: cmake --build build/windows-agent --config Release --target agent-upgrade-fixture --parallel $([Environment]::ProcessorCount)
       - uses: actions/setup-python@v7.1.0
         if: inputs.verify_windows_upgrade
         with:
@@ -521,8 +518,7 @@ jobs:
           $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Path
           & $python -m pip install --disable-pip-version-check --no-deps protobuf==7.37.1
           & tests/agent/update_msi.ps1 `
-            -BaselineMsi 'build/windows-upgrade/published/ultraterimal-agent-1.0.68.msi' `
+            -BaselineMsi 'build/windows-upgrade/published/ultraterimal-agent-1.0.80.msi' `
             -CandidateMsi "build/windows-installer/ultraterimal-agent-$env:AGENT_VERSION.msi" `
-            -PatchedBaselineAgent 'build/windows-agent/tests/agent/Release/agent-upgrade-fixture.exe' `
             -ProtoDirectory $proto.FullName `
             -Python $python

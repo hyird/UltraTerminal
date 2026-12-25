@@ -345,6 +345,90 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         }
     }
 }
+ruvia::task<void> waitLoginCancelled(ultraterimal::server::ControlConnection& connection, ultraterimal::wire::WindowsLoginRequest login, bool& cancelled) {
+    const auto result = co_await connection.windowsLogin(std::move(login));
+    cancelled = result.has_value() && !result->success();
+}
+ruvia::task<void> callSupersede(ultraterimal::server::ControlConnection& connection, bool& ok) {
+    ok = co_await connection.supersedeAndWait(std::chrono::seconds(5));
+}
+ruvia::task<void> exerciseSupersede(ruvia::worker_ref worker) {
+    using namespace ultraterimal;
+    server::ControlConnection connection(worker);
+    connection.ready = true;
+    connection.capabilities.set_windows_login_settings(true);
+    bool aborted = false;
+    connection.setAbortTransport([&] { aborted = true; });
+    wire::WindowsLoginRequest login;
+    login.set_action(wire::WindowsLoginRequest::READ);
+    bool firstWaiterOk = false;
+    bool secondWaiterOk = true;
+    bool loginCancelled = false;
+    ruvia::task_group group(worker);
+    group.spawn(waitLoginCancelled(connection, login, loginCancelled));
+    group.spawn(callSupersede(connection, firstWaiterOk));
+    group.spawn(callSupersede(connection, secondWaiterOk));
+    (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(20));
+    require(aborted && connection.superseded() && !connection.ready);
+    connection.notifyRetired();
+    co_await group.join();
+    require(loginCancelled && firstWaiterOk && !secondWaiterOk);
+    require(co_await connection.supersedeAndWait(std::chrono::seconds(1)));
+}
+ruvia::task<void> exerciseLegacy1080HelloAndUpdate(ruvia::worker_ref worker) {
+    using namespace ultraterimal;
+    // Simulate a 1.0.80 Agent Hello carrying removed/reserved Capabilities field 12 = 2.
+    wire::Capabilities caps;
+    caps.set_agent_update(true);
+    std::string rawCaps = caps.SerializeAsString();
+    rawCaps.push_back(static_cast<char>((12u << 3) | 0u)); // tag 12, varint
+    rawCaps.push_back(static_cast<char>(2u));
+    wire::Envelope hello;
+    hello.set_protocol_version(protocol::kVersion);
+    hello.set_sequence(1);
+    hello.mutable_hello()->set_device_id("d-1080-upgrade");
+    hello.mutable_hello()->set_agent_version("1.0.80");
+    require(hello.mutable_hello()->mutable_capabilities()->ParseFromString(rawCaps));
+    const auto encodedHello = protocol::encodeMessage(hello);
+    require(encodedHello.has_value());
+    const auto decodedHello = protocol::decodeMessage(*encodedHello);
+    require(decodedHello && decodedHello->has_hello() && decodedHello->hello().agent_version() == "1.0.80" &&
+            decodedHello->hello().capabilities().agent_update());
+
+    server::ControlConnection connection(worker);
+    connection.capabilities = decodedHello->hello().capabilities();
+    connection.ready = true;
+    const std::string opId(64, 'a');
+    wire::Envelope updateCmd;
+    auto* upd = updateCmd.mutable_agent_update();
+    upd->set_operation_id(opId);
+    upd->set_version("1.0.81");
+    upd->set_sha256(std::string(64, 'b'));
+    upd->set_size(4096);
+    require(connection.enqueue(std::move(updateCmd)));
+    const auto sentUpdate = co_await connection.receive({});
+    require(sentUpdate.has_value());
+    const auto decodedUpdate = protocol::decodeMessage(*sentUpdate);
+    require(decodedUpdate && decodedUpdate->has_agent_update() && decodedUpdate->agent_update().operation_id() == opId);
+
+    wire::Envelope result;
+    result.set_protocol_version(protocol::kVersion);
+    result.set_sequence(2);
+    result.mutable_agent_update_result()->set_operation_id(opId);
+    result.mutable_agent_update_result()->set_status(wire::AgentUpdateResult::COMPLETED);
+    result.mutable_agent_update_result()->set_exit_code(0);
+    const auto encodedResult = protocol::encodeMessage(result);
+    require(encodedResult.has_value());
+    const auto decodedResult = protocol::decodeMessage(*encodedResult);
+    require(decodedResult && decodedResult->agent_update_result().operation_id() == opId);
+
+    wire::Envelope ack;
+    ack.mutable_agent_update_ack()->set_operation_id(opId);
+    require(connection.enqueue(std::move(ack)));
+    const auto sentAck = co_await connection.receive({});
+    const auto decodedAck = sentAck ? protocol::decodeMessage(*sentAck) : tl::unexpected(protocol::MessageError::kMalformed);
+    require(decodedAck && decodedAck->has_agent_update_ack() && decodedAck->agent_update_ack().operation_id() == opId);
+}
 } // namespace
 int main() {
     try {
@@ -353,8 +437,12 @@ int main() {
         const auto loop = pool.loop(0);
         auto task = loop.submit(exercise(loop.worker())).take_value();
         std::move(task).take_value();
+        auto supersedeTask = loop.submit(exerciseSupersede(loop.worker())).take_value();
+        std::move(supersedeTask).take_value();
+        auto legacyTask = loop.submit(exerciseLegacy1080HelloAndUpdate(loop.worker())).take_value();
+        std::move(legacyTask).take_value();
         pool.join();
-        std::cout << "Control readiness, queue count/bytes, FIFO sequencing, cancellation and close passed\n";
+        std::cout << "Control readiness, queue count/bytes, FIFO sequencing, cancellation, supersede and close passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -57,7 +57,6 @@ wire::Envelope makeHello(const ConnectionConfig& config, Capabilities capabiliti
     reported->set_capture_available(desktopAvailable);
     reported->set_desktop_automation(desktopAvailable);
     reported->set_desktop_audio(desktopAvailable);
-    reported->set_desktop_input_contract(2);
 #else
     (void)capabilities;
     reported->set_terminal(true);
@@ -301,6 +300,9 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                     throw std::runtime_error("Invalid or replayed control message");
                 }
                 incomingSequence = message->sequence();
+                if (heartbeatPending && heartbeatSeconds > 0) {
+                    armDeadline(std::chrono::seconds(heartbeatSeconds * 2));
+                }
                 route(*message);
             }
         } catch (...) {
@@ -353,9 +355,11 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             self->connectionFailureLogged = false;
             const auto startedAt = std::chrono::steady_clock::now();
             std::exception_ptr fatal;
+            bool established = false;
             ++self->statistics.attempts;
             try {
                 co_await self->connect();
+                established = true;
                 using namespace asio::experimental::awaitable_operators;
                 self->connection.emplace(*self);
                 co_await (self->writeLoop() && self->readLoop() && ruvia::as_awaitable(self->heartbeatLoop()) &&
@@ -382,7 +386,8 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
             if (self->stopping) {
                 break;
             }
-            if (std::chrono::steady_clock::now() - startedAt >= std::chrono::seconds(30)) {
+            const auto uptime = std::chrono::steady_clock::now() - startedAt;
+            if (uptime >= std::chrono::seconds(30) || (established && uptime >= std::chrono::seconds(5))) {
                 retry = std::chrono::milliseconds(500);
             }
             std::uniform_int_distribution<long long> jitter(retry.count() / 2, retry.count());

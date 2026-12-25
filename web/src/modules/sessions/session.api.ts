@@ -1,8 +1,7 @@
 import { jsonRequest } from "../../lib/http";
-import {
-  desktopInputContract,
-  type DesktopSessionOptions,
-  type SessionAuthorization,
+import type {
+  DesktopSessionOptions,
+  SessionAuthorization,
 } from "./session.types";
 
 export const sessionApi = {
@@ -11,7 +10,6 @@ export const sessionApi = {
       device_id: id,
       kind: "desktop",
       write_control: options.writeControl,
-      desktop_input_contract: desktopInputContract,
       preempt: options.preempt,
       approval_id: options.approvalId,
       verification_code: options.verificationCode,

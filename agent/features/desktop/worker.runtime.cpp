@@ -20,7 +20,6 @@
 
 #include "audio.runtime.h"
 #include "features/connection/deadline.runtime.h"
-#include "optimization.runtime.h"
 #include "pipeline.runtime.h"
 #include "platform/windows/desktop.transport.h"
 #include "platform/windows/desktop_failure.error.h"
@@ -44,7 +43,7 @@ class DesktopWorker {
     DesktopWorker(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, NamedPipeTransport& pipe, std::uint32_t windowsSession, const wire::Envelope& start)
         : pipe_(pipe),
           probeTimer_(ruvia::asio_executor(loop)),
-          video_(loop, pool, start.desktop_start().display_index(), start.desktop_start().desktop_optimization_contract(), start.desktop_start().continuous_frames(), start.desktop_start().desktop_audio()),
+          video_(loop, pool, start.desktop_start().display_index(), start.desktop_start().continuous_frames(), start.desktop_start().desktop_audio()),
           audio_(loop),
           worker_(loop.worker()), pipeWriteFree_(worker_), audioReady_(worker_),
           incoming_({start.session_id(), windowsSession, start.desktop_start().write_control(), protocol::DesktopPipeSource::kService}),
@@ -52,16 +51,10 @@ class DesktopWorker {
           session_(start.session_id()), writeControl_(start.desktop_start().write_control()),
           serverDesktopAudio_(start.desktop_start().desktop_audio()),
           initialAudioEnabled_(start.desktop_start().audio_enabled()),
-          optimization_(start.desktop_start().desktop_optimization_contract()),
           serverContinuousFrames_(start.desktop_start().continuous_frames()) {
-        // Both IPC video validators begin with allow0. Start carries Server
-        // permission only; it is not a Browser request and cannot activate v2.
         if (!incoming_.acceptValidated(start)) {
             throw DesktopFailure(wire::DesktopFault::PROTOCOL_REJECTED, "Desktop startup binding rejected");
         }
-        // The constructor's immutable Server support enables the first Config2
-        // declaration; initial joint permission0 must not erase that support.
-        video_.setOptimizationContract(optimization_.allowedContract());
     }
     ~DesktopWorker() { stop(); }
     void stop() {
@@ -107,11 +100,7 @@ class DesktopWorker {
             throw std::runtime_error("Desktop output violates IPC contract");
         }
         if (message.has_video_config()) {
-            optimization_.configure(message.video_config());
-            pipelineEnabled_ = optimization_.activeContract() == 2;
-            if (!pipelineEnabled_) {
-                pipeline_.clear();
-            }
+            pipelineEnabled_ = true;
         }
         auto bytes = protocol::encodeMessageValidated(message);
         if (!bytes) {
@@ -379,16 +368,8 @@ class DesktopWorker {
                 } else if (message->has_quality_feedback()) {
                     video_.feedback(message->quality_feedback());
                 } else if (message->has_desktop_video_capabilities()) {
-                    auto capabilities = message->desktop_video_capabilities();
-                    optimization_.request(capabilities.desktop_optimization_contract());
-                    incoming_.setOptimizationContract(optimization_.allowedContract());
-                    outgoing_.setOptimizationContract(optimization_.allowedContract());
+                    const auto& capabilities = message->desktop_video_capabilities();
                     outgoing_.setContinuousFrames(serverContinuousFrames_ && capabilities.continuous_frames());
-                    capabilities.set_desktop_optimization_contract(optimization_.allowedContract());
-                    // A's explicit gate receives FULL pending permission, not
-                    // Server capability. Changed permission/capabilities retire
-                    // stale results and activate only at a NEW config/generation.
-                    video_.setOptimizationContract(optimization_.allowedContract());
                     video_.capabilities(capabilities);
                 } else if (message->has_desktop_resize()) {
                     if (!ready_) {
@@ -555,7 +536,6 @@ class DesktopWorker {
     bool writeControl_;
     const bool serverDesktopAudio_;
     bool initialAudioEnabled_ = false;
-    DesktopOptimizationGate optimization_;
     const bool serverContinuousFrames_;
     bool pipelineEnabled_ = false;
     std::uint32_t inputApplyMaximum_ = 0, appliedInputs_ = 0;

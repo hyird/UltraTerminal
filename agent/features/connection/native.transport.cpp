@@ -1,20 +1,47 @@
 #include "native.transport.h"
 
+#include <chrono>
 #include <stdexcept>
 #include <utility>
+
+#include "wire_policy.transport.h"
 
 namespace ultraterimal::agent {
 struct NativeTransport::State {
     QuicTransport quic;
     TlsTransport tls;
+    std::string endpointKey;
+    std::chrono::seconds connectTimeout;
     NativeLink link = NativeLink::kDisconnected;
     bool started = false, cancelled = false;
-    State(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximum) : quic(loop, config, maximum), tls(loop, config, maximum) {}
+    bool quicProbeTrial = false, quicProbeResolved = false;
+    bool quicHandshakeOk = false, quicSessionReported = false;
+    State(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximum)
+        : quic(loop, config, maximum), tls(loop, config, maximum), endpointKey(nativeEndpointKey(config)), connectTimeout(config.connectTimeout) {}
+    void releasePendingProbe() {
+        if (quicProbeTrial && !quicProbeResolved) {
+            quicProbeResolved = true;
+            globalNativeWirePolicy().onQuicProbeCancelled(endpointKey, std::chrono::steady_clock::now());
+        }
+    }
+    void reportQuicEnded(bool orderly) {
+        if (!quicHandshakeOk || quicSessionReported) {
+            return;
+        }
+        quicSessionReported = true;
+        quicProbeResolved = true;
+        globalNativeWirePolicy().onQuicSessionEnded(endpointKey, quic.connectedDuration(), quic.transferredPayloadBytes(), orderly || quic.orderlyClosed(), std::chrono::steady_clock::now());
+    }
     void cancel() {
         cancelled = true;
         link = NativeLink::kDisconnected;
         quic.cancel();
         tls.cancel();
+        if (quicHandshakeOk) {
+            reportQuicEnded(false);
+        } else {
+            releasePendingProbe();
+        }
     }
     static asio::awaitable<void> connect(std::shared_ptr<State> self) {
         if (self->started || self->cancelled) {
@@ -22,17 +49,45 @@ struct NativeTransport::State {
         }
         self->started = true;
         try {
-            if (co_await self->quic.connect()) {
+            const auto decision = globalNativeWirePolicy().select(self->endpointKey, self->connectTimeout, std::chrono::steady_clock::now());
+            if (decision.tryQuic) {
+                self->quicProbeTrial = decision.probeTrial;
+                bool connected = false;
+                try {
+                    connected = co_await self->quic.connect(decision.quicTimeout);
+                } catch (...) {
+                    self->releasePendingProbe();
+                    throw;
+                }
+                if (connected) {
+                    self->quicHandshakeOk = true;
+                    self->quicProbeResolved = true;
+                    globalNativeWirePolicy().onQuicHandshakeSucceeded(self->endpointKey, std::chrono::steady_clock::now());
+                    if (self->cancelled) {
+                        self->reportQuicEnded(false);
+                        throw std::runtime_error("Native connection cancelled");
+                    }
+                    self->link = NativeLink::kQuic;
+                    co_return;
+                }
                 if (self->cancelled) {
+                    self->releasePendingProbe();
                     throw std::runtime_error("Native connection cancelled");
                 }
-                self->link = NativeLink::kQuic;
-                co_return;
+                self->quicProbeResolved = true;
+                globalNativeWirePolicy().onQuicHandshakeFailed(self->endpointKey, std::chrono::steady_clock::now());
             }
             if (self->cancelled) {
                 throw std::runtime_error("Native connection cancelled");
             }
-            co_await self->tls.connect();
+            try {
+                co_await self->tls.connect();
+            } catch (...) {
+                if (!self->cancelled) {
+                    globalNativeWirePolicy().onTlsConnectFailed(self->endpointKey, std::chrono::steady_clock::now());
+                }
+                throw;
+            }
             if (self->cancelled) {
                 throw std::runtime_error("Native connection cancelled");
             }
@@ -46,10 +101,12 @@ struct NativeTransport::State {
         try {
             if (self->link == NativeLink::kQuic) {
                 co_await self->quic.close();
+                self->reportQuicEnded(true);
             } else if (self->link == NativeLink::kTls) {
                 co_await self->tls.close();
             }
         } catch (...) {
+            self->reportQuicEnded(false);
             self->cancel();
             throw;
         }

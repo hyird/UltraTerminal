@@ -14,7 +14,6 @@
 #include <ruvia/event_loop_ref.h>
 
 #include "features/connection/deadline.runtime.h"
-#include "optimization.runtime.h"
 #include "platform/windows/desktop_failure.error.h"
 #include "platform/windows/desktop_launch.transport.h"
 #include "platform/windows/desktop_process.transport.h"
@@ -30,8 +29,7 @@ class Bridge {
            std::string session, std::uint32_t windowsSession, bool writeControl)
         : loop_(std::move(loop)), windowsSession_(windowsSession), remote_(remote), pipe_(pipe), session_(std::move(session)),
           incoming_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kDesktop}),
-          outgoing_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kService}),
-          optimization_(remote_.serverOptimizationContract()) {}
+          outgoing_({session_, windowsSession, writeControl, protocol::DesktopPipeSource::kService}) {}
     ~Bridge() { stop(); }
     void stop() {
         stopped_ = true;
@@ -55,9 +53,6 @@ class Bridge {
             throw std::runtime_error("Cannot encode service desktop command");
         }
         if (message.has_desktop_video_capabilities()) {
-            optimization_.request(message.desktop_video_capabilities().desktop_optimization_contract());
-            incoming_.setOptimizationContract(optimization_.allowedContract());
-            outgoing_.setOptimizationContract(optimization_.allowedContract());
             incoming_.setContinuousFrames(remote_.serverContinuousFrames() && message.desktop_video_capabilities().continuous_frames());
         }
         co_await pipe_.send(std::move(*bytes));
@@ -68,12 +63,9 @@ class Bridge {
         if (!message || !incoming_.acceptValidated(*message)) {
             throw std::runtime_error("Invalid desktop process output");
         }
-        if (message->has_video_config()) {
-            optimization_.configure(message->video_config());
-        }
         co_return std::move(*message);
     }
-    asio::awaitable<wire::Envelope> run(std::uint32_t windowsSession, std::uint32_t displayIndex, bool writeControl, std::uint32_t desktopInputContract) {
+    asio::awaitable<wire::Envelope> run(std::uint32_t windowsSession, std::uint32_t displayIndex, bool writeControl) {
         deadline_.arm(std::chrono::seconds(10), [this] {
             startupTimedOut_ = true;
             stop();
@@ -82,8 +74,6 @@ class Bridge {
         start.mutable_desktop_start()->set_windows_session_id(windowsSession);
         start.mutable_desktop_start()->set_display_index(displayIndex);
         start.mutable_desktop_start()->set_write_control(writeControl);
-        start.mutable_desktop_start()->set_desktop_input_contract(desktopInputContract);
-        start.mutable_desktop_start()->set_desktop_optimization_contract(remote_.serverOptimizationContract());
         start.mutable_desktop_start()->set_continuous_frames(remote_.serverContinuousFrames());
         start.mutable_desktop_start()->set_desktop_audio(remote_.serverDesktopAudio());
         start.mutable_desktop_start()->set_audio_enabled(remote_.serverDesktopAudio() && remote_.audioEnabled());
@@ -151,7 +141,7 @@ class Bridge {
                     co_return;
                 }
                 if (message.channel_id() == "video") {
-                    co_await remote_.sendVideo(std::move(message), optimization_.activeContract());
+                    co_await remote_.sendVideo(std::move(message));
                 } else if (message.has_audio_config() || message.has_audio_frame()) {
                     co_await remote_.sendAudio(std::move(message));
                 } else {
@@ -206,15 +196,14 @@ class Bridge {
     ScopedDeadline deadline_;
     std::string session_;
     protocol::DesktopPipeValidator incoming_, outgoing_;
-    DesktopOptimizationGate optimization_;
     std::uint64_t sequence_ = 0;
     std::optional<wire::Envelope> terminal_;
 };
 } // namespace
 asio::awaitable<wire::Envelope> bridgeDesktop(ruvia::event_loop_ref loop, DesktopWorkerChannel& remote,
                                               NamedPipeTransport& pipe, std::string sessionId, std::uint32_t windowsSession,
-                                              std::uint32_t displayIndex, bool writeControl, std::uint32_t desktopInputContract) {
+                                              std::uint32_t displayIndex, bool writeControl) {
     Bridge bridge(std::move(loop), remote, pipe, std::move(sessionId), windowsSession, writeControl);
-    co_return co_await bridge.run(windowsSession, displayIndex, writeControl, desktopInputContract);
+    co_return co_await bridge.run(windowsSession, displayIndex, writeControl);
 }
 } // namespace ultraterimal::agent

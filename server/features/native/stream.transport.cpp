@@ -10,10 +10,32 @@
 
 #include <openssl/ssl.h>
 
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #include "ultraterimal/protocol/stream.protocol.h"
 
 namespace ultraterimal::server {
 namespace {
+void configureTcpSocket(asio::ip::tcp::socket& socket) noexcept {
+    asio::error_code optionError;
+    socket.set_option(asio::ip::tcp::no_delay(true), optionError);
+    socket.set_option(asio::socket_base::keep_alive(true), optionError);
+#ifdef __linux__
+    const auto handle = socket.native_handle();
+    constexpr char kBbr[] = "bbr";
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_CONGESTION, kBbr, sizeof(kBbr) - 1);
+    const int keepIdle = 20;
+    const int keepInterval = 10;
+    const int keepCount = 3;
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+#endif
+}
 class TlsStream final : public NativeStream {
   public:
     TlsStream(asio::ip::tcp::socket socket, asio::ssl::context& context) : socket_(std::move(socket), context) {
@@ -25,7 +47,7 @@ class TlsStream final : public NativeStream {
     }
     std::string remoteAddress() const override { return peerAddress_; }
     asio::awaitable<void> handshake() override {
-        socket_.next_layer().set_option(asio::ip::tcp::no_delay(true));
+        configureTcpSocket(socket_.next_layer());
         co_await socket_.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
         const unsigned char* selected = nullptr;
         unsigned length = 0;

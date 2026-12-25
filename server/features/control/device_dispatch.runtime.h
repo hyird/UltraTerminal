@@ -28,6 +28,6 @@ ruvia::task<DispatchResult<wire::DesktopActionResult>> requestDeviceDesktopActio
 ruvia::task<DispatchResult<void>> dispatchDeviceDesktopSnapshot(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::DesktopSnapshotStart request);
 ruvia::task<DispatchResult<DeviceRestartCapability>> queryDeviceRestartCapability(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId);
 ruvia::task<DispatchResult<void>> enqueueDeviceRestart(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::WindowsRestartRequest request);
-ruvia::task<DispatchResult<DeviceSessionCapabilities>> queryDeviceSessionCapabilities(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::SessionKind kind, std::uint32_t inputContract);
+ruvia::task<DispatchResult<DeviceSessionCapabilities>> queryDeviceSessionCapabilities(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::SessionKind kind);
 ruvia::task<DispatchResult<void>> dispatchSessionOpen(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::Envelope openCommand, std::vector<std::string> preemptedSessions);
 } // namespace ultraterimal::server

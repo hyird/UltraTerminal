@@ -52,7 +52,6 @@ struct PreparedVideoStep {
     std::optional<std::pair<std::uint32_t, std::uint32_t>> geometryChanged;
     DesktopVideoDiagnostics diagnostics;
     bool baselineRequired = true;
-    bool activeV2 = false;
 };
 // Capture, pixels and encoder are accessed serially through single-flight coroutine
 // ownership on the shared Ruvia worker/blocking pool, except when encodeDeferred()
@@ -77,7 +76,7 @@ struct DesktopVideoWorker {
     std::uint32_t width = 0, height = 0, consecutiveRepeatedFrames = 0;
     std::int32_t configuredLeft = 0, configuredTop = 0;
     bool configurationPending = true, pixelsPending = false;
-    bool optimizationV2 = false, continuousFrames = false, serverDesktopAudio = false;
+    bool continuousFrames = false, serverDesktopAudio = false;
 
     void discard();
     bool resize(std::uint32_t requestedWidth, std::uint32_t requestedHeight);
@@ -86,7 +85,7 @@ struct DesktopVideoWorker {
     void resetYuvSlotMetadata(std::size_t yuvSlot) noexcept;
     PreparedVideoStep prepare(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
                               std::uint32_t flowWidth, std::uint32_t flowHeight, bool allowEncode,
-                              const wire::DesktopVideoCapabilities& capabilities, bool requestedV2,
+                              const wire::DesktopVideoCapabilities& capabilities,
                               bool requestedContinuous, std::uint64_t revision, DesktopVideoStages stages,
                               std::chrono::steady_clock::time_point computeStarted,
                               std::optional<PrefetchedCapture> prefetched = std::nullopt);

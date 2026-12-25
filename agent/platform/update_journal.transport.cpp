@@ -1,7 +1,6 @@
 #include "update_journal.transport.h"
 
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <limits>
@@ -19,11 +18,9 @@
 #include <unistd.h>
 
 #include "platform/linux/posix.transport.h"
-#include "platform/platform.transport.h"
 #endif
 
-#include "config/version.config.h"
-#include "platform/update_package.transport.h"
+#include "ultraterimal/protocol/update.protocol.h"
 
 namespace ultraterimal::agent {
 namespace {
@@ -135,105 +132,6 @@ bool updaterRunning(const std::filesystem::path& directory) {
     return !lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0;
 #endif
 }
-
-bool trustedLegacyFile(const std::filesystem::path& path) {
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    std::error_code error;
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-           std::filesystem::hard_link_count(path, error) == 1;
-#else
-    struct stat info{};
-    return ::lstat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_nlink == 1 &&
-           info.st_uid == ::geteuid() && !(info.st_mode & (S_IWGRP | S_IWOTH));
-#endif
-}
-
-std::optional<wire::AgentUpdate> legacyRequest(const std::filesystem::path& directory) {
-    const auto path = directory / "request";
-    if (!trustedLegacyFile(path)) {
-        return {};
-    }
-    // Older protobuf writers preserved operation_id as an unknown field.
-    // Never infer it from an incoming command or a new reservation.
-    auto request = readRecord<wire::AgentUpdate>(path);
-    if (!request || !protocol::validUpdate(*request)) {
-        return {};
-    }
-    return request;
-}
-
-std::optional<std::uint32_t> legacyExitCode(const std::filesystem::path& directory) {
-    const auto path = directory / "result";
-    if (!trustedLegacyFile(path)) {
-        return {};
-    }
-    // The old launcher truncated request without first clearing result.
-    std::error_code error;
-    const auto requested = std::filesystem::last_write_time(directory / "request", error);
-    if (error) {
-        return {};
-    }
-    const auto finished = std::filesystem::last_write_time(path, error);
-    if (error || finished <= requested) {
-        return {};
-    }
-    std::ifstream input(path, std::ios::binary);
-    std::array<char, std::numeric_limits<std::uint32_t>::digits10 + 2> bytes;
-    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if (input.bad() || !input.eof() || !input.gcount() || (input.gcount() > 1 && bytes.front() == '0')) {
-        return {};
-    }
-    std::uint32_t code = 0;
-    const auto end = bytes.data() + input.gcount();
-    const auto parsed = std::from_chars(bytes.data(), end, code);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-        return {};
-    }
-    return code;
-}
-
-void migrateLegacy(const std::filesystem::path& directory, UpdateJournal::Pending& outbox) {
-    const auto request = legacyRequest(directory);
-    if (!request) {
-        return;
-    }
-    // MSI can start the service before publishing its final exit code. Both
-    // old updaters hold their lock until even the last failure write is done.
-    if (updaterRunning(directory)) {
-        outbox.running = true;
-        return;
-    }
-    const auto code = legacyExitCode(directory);
-    if (!code) {
-        return;
-    }
-#ifdef _WIN32
-    const bool completed = *code == ERROR_SUCCESS || *code == ERROR_SUCCESS_REBOOT_REQUIRED;
-#else
-    const bool completed = *code == 0;
-#endif
-    if (completed) {
-        if (request->version() != kAgentVersion) {
-            return;
-        }
-#ifdef _WIN32
-        const auto package = updatePackagePath(directory);
-        if (!trustedLegacyFile(package) || !matchesUpdatePackage(package, *request)) {
-            return;
-        }
-#else
-        try {
-            if (!matchesUpdatePackage(agentExecutablePath(), *request)) {
-                return;
-            }
-        } catch (const std::filesystem::filesystem_error&) {
-            return;
-        }
-#endif
-    }
-    outbox.results.push_back(writeResult(directory, request->operation_id(), completed ? Result::COMPLETED : Result::FAILED, *code));
-}
 } // namespace
 
 std::optional<wire::AgentUpdate> UpdateJournal::operation() const {
@@ -285,11 +183,6 @@ bool UpdateJournal::reserve(const wire::AgentUpdate& request) const {
         return false;
     }
     if (active || outbox.running || !outbox.results.empty() || updaterRunning(directory_)) {
-        // An unrelated BUSY may be ahead of the legacy outcome in the outbox.
-        // A replay must not occupy that outcome's ID while it is waiting.
-        if (const auto legacy = legacyRequest(directory_); legacy && legacy->operation_id() == id) {
-            return false;
-        }
         // Leave room for the running updater's terminal outcome.
         if (outbox.results.size() + (outbox.running ? 1 : 0) >= kCapacity) {
             throw std::length_error("Update outcome capacity reached");
@@ -333,9 +226,6 @@ UpdateJournal::Pending UpdateJournal::pending() const {
         }
         outbox.results.push_back(readResult(entry.path(), std::string_view(name).substr(kResultPrefix.size())));
     }
-    if (!active && outbox.results.empty()) {
-        migrateLegacy(directory_, outbox);
-    }
     return outbox;
 }
 
@@ -344,25 +234,7 @@ bool UpdateJournal::acknowledge(std::string_view operationId) const {
     if (!trustedDirectory(directory_) || !std::filesystem::exists(result)) {
         return false;
     }
-    const auto outcome = readResult(result, operationId);
-    // Until ACK the legacy pair is the recovery source. Retire the matching
-    // request before removing the durable outcome so it cannot be re-imported.
-    if (const auto legacy = legacyRequest(directory_); legacy && legacy->operation_id() == operationId) {
-        std::error_code error;
-        if (outcome.status() != Result::BUSY && legacyExitCode(directory_) == outcome.exit_code()) {
-            std::filesystem::remove(directory_ / "result", error);
-            if (error) {
-                return false;
-            }
-        }
-        std::filesystem::remove(directory_ / "request", error);
-        if (error) {
-            return false;
-        }
-#ifndef _WIN32
-        syncDirectory(directory_);
-#endif
-    }
+    (void)readResult(result, operationId);
     // Remove the reservation first: a crash between removals must leave a
     // replayable outcome, not a running operation without its result.
     if (const auto active = operation(); active && active->operation_id() == operationId) {

@@ -5,7 +5,6 @@
 
 #include "features/desktop/continuity.protocol.h"
 #include "features/desktop/handoff.runtime.h"
-#include "features/desktop/optimization.runtime.h"
 #include "ultraterimal/protocol/desktop_ipc.protocol.h"
 
 namespace {
@@ -39,14 +38,11 @@ wire::Envelope key(std::uint64_t generation) {
     message.mutable_input_event()->set_kind(wire::InputEvent::KEY);
     return message;
 }
-// Exercise the actual protocol validators at all L-owned chain boundaries.
-// Config2 support is deliberately unchanged; permission is a separate snapshot.
-class NegotiationLink {
+// Exercise the actual protocol validators for continuous_frames across IPC/native barriers.
+class ContinuousLink {
   public:
-    explicit NegotiationLink(std::uint32_t inputServer, std::uint32_t videoServer)
-        : server_(agent::DesktopOptimizationGate::serverContract(inputServer, videoServer)),
-          worker_(server_), bridge_(server_),
-          workerOutput_({"negotiation", 1, false, protocol::DesktopPipeSource::kDesktop}),
+    ContinuousLink()
+        : workerOutput_({"negotiation", 1, false, protocol::DesktopPipeSource::kDesktop}),
           bridgeInput_({"negotiation", 1, false, protocol::DesktopPipeSource::kDesktop}),
           bridgeOutput_({"negotiation", 1, false, protocol::DesktopPipeSource::kService}),
           workerInput_({"negotiation", 1, false, protocol::DesktopPipeSource::kService}),
@@ -58,52 +54,45 @@ class NegotiationLink {
         require(workerOutput_.accept(ready).has_value() && bridgeInput_.accept(ready).has_value(), "IPC readiness rejected");
         auto start = packet(1, "");
         start.mutable_desktop_start()->set_windows_session_id(1);
-        start.mutable_desktop_start()->set_desktop_optimization_contract(server_);
+        start.mutable_desktop_start()->set_continuous_frames(true);
         require(bridgeOutput_.accept(start).has_value() && workerInput_.accept(start).has_value(), "IPC start rejected");
     }
-    void request(std::uint32_t version) {
+    void setContinuous(bool enabled) {
         auto caps = packet(++inputSequence_, "input");
-        caps.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(version);
-        require(nativeInput_.accept(caps).has_value() && bridgeOutput_.accept(caps).has_value() && workerInput_.accept(caps).has_value(), "Browser capabilities did not reach both IPC validators");
-        bridge_.request(version);
-        worker_.request(version);
-        bridgeInput_.setOptimizationContract(bridge_.allowedContract());
-        bridgeOutput_.setOptimizationContract(bridge_.allowedContract());
-        workerOutput_.setOptimizationContract(worker_.allowedContract());
-        workerInput_.setOptimizationContract(worker_.allowedContract());
+        caps.mutable_desktop_video_capabilities()->set_continuous_frames(enabled);
+        require(nativeInput_.accept(caps).has_value() && bridgeOutput_.accept(caps).has_value() && workerInput_.accept(caps).has_value(), "Browser capabilities rejected");
+        bridgeInput_.setContinuousFrames(enabled);
+        workerOutput_.setContinuousFrames(enabled);
+        nativeVideo_.setContinuousFrames(enabled);
+        browserVideo_.setContinuousFrames(enabled);
     }
-    void configure(std::uint64_t generation, std::uint32_t declaration = 2) {
+    void configure(std::uint64_t generation, bool continuous) {
         auto message = packet(++videoSequence_, "video");
         message.set_generation(generation);
         auto* config = message.mutable_video_config();
         config->set_codec("avc1.42E01F");
         config->set_width(256);
         config->set_height(128);
-        config->set_desktop_optimization_contract(declaration);
-        require(workerOutput_.accept(message).has_value() && bridgeInput_.accept(message).has_value(), "IPC capability declaration rejected");
-        worker_.configure(*config);
-        bridge_.configure(*config);
-        // Relay captures this value with the queue entry; native validation
-        // cannot substitute a newer request for the queued barrier's snapshot.
-        nativeVideo_.setOptimizationContract(bridge_.activeContract());
-        browserVideo_.setOptimizationContract(bridge_.activeContract());
-        require(nativeVideo_.accept(message).has_value() && browserVideo_.accept(message).has_value(), "Native/browser capability declaration rejected");
-        require(worker_.activeContract() == bridge_.activeContract(), "IPC activation diverged");
+        config->set_continuous_frames(continuous);
+        require(acceptVideo(message), "Video configuration failed across continuity link");
         generation_ = generation;
         frame_ = 0;
-        frame();
+        frame(false);
     }
-    void frame() {
+    bool frame(bool repeated) {
         auto message = packet(++videoSequence_, "video");
         message.set_generation(generation_);
         message.set_frame_id(++frame_);
         auto* body = message.mutable_video_frame();
         body->set_data("key");
-        body->set_key_frame(true);
+        body->set_key_frame(!repeated);
+        body->set_repeated(repeated);
+        if (repeated) {
+            message.set_base_frame_id(1);
+        }
         body->set_timestamp_microseconds(frame_ * 1000);
-        require(acceptVideo(message), "Video progress failed across negotiation");
+        return acceptVideo(message);
     }
-    bool active() const { return worker_.activeContract() == 2; }
 
   private:
     static wire::Envelope packet(std::uint64_t sequence, const char* channel) {
@@ -117,48 +106,22 @@ class NegotiationLink {
     bool acceptVideo(const wire::Envelope& message) {
         return workerOutput_.accept(message).has_value() && bridgeInput_.accept(message).has_value() && nativeVideo_.accept(message).has_value() && browserVideo_.accept(message).has_value();
     }
-    std::uint32_t server_;
-    agent::DesktopOptimizationGate worker_, bridge_;
     protocol::DesktopPipeValidator workerOutput_, bridgeInput_, bridgeOutput_, workerInput_;
     protocol::DesktopChannelValidator nativeVideo_, browserVideo_, nativeInput_;
     std::uint64_t inputSequence_ = 1, videoSequence_ = 1, generation_ = 0, frame_ = 0;
 };
 void negotiation() {
-    NegotiationLink link(2, 2);
-    link.configure(1); // FIRST Config2: no Browser request yet.
-    require(!link.active(), "First capability declaration activated v2");
-    for (const auto version : {0u, 1u, 3u, UINT32_MAX}) {
-        link.request(version);
-        link.frame();
-        require(!link.active(), "Non-v2 capability activated v2");
-    }
-    link.request(2);
-    link.frame();
-    require(!link.active(), "Allow2 activated in current generation");
-    link.configure(2);
-    require(link.active(), "Requested v2 did not activate at the next barrier");
-    link.request(99);
-    link.frame();
-    require(link.active(), "Revocation did not wait for a new generation");
-    link.configure(3);
-    require(!link.active(), "Revocation did not deactivate at the next barrier");
-    link.request(2);
-    link.configure(4, 99);
-    require(!link.active(), "Non-v2 config activated v2");
-    link.configure(5);
-    require(link.active(), "Valid v2 config did not reactivate");
-    for (const auto input : {0u, 2u, 99u}) {
-        for (const auto video : {0u, 2u, 99u}) {
-            if (input == 2 && video == 2) {
-                continue;
-            }
-            NegotiationLink legacy(input, video);
-            legacy.configure(1);
-            legacy.request(2);
-            legacy.configure(2);
-            require(!legacy.active(), "Mixed/legacy Server channels activated v2");
-        }
-    }
+    ContinuousLink link;
+    link.configure(1, false);
+    require(!link.frame(true), "Repeated frame accepted before continuous frames enabled");
+    link.setContinuous(true);
+    require(!link.frame(true), "Continuous frames activated without a new generation barrier");
+    link.configure(2, true);
+    require(link.frame(true), "Continuous frames failed to activate at next barrier");
+    link.setContinuous(false);
+    require(link.frame(true), "Continuous frames deactivated mid-generation");
+    link.configure(3, true);
+    require(!link.frame(true), "Disabled continuous frames persisted into next generation");
 }
 } // namespace
 int main() {

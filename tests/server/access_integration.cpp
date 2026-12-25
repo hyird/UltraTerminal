@@ -304,12 +304,9 @@ ruvia::task<void> runIntegration(ruvia::db_executor db, const char*& phase) {
     request.loginHash = guest.user.loginHash;
     request.preempt = true;
     request.writeControl = false;
-    request.desktopInputContract = 0;
-    request.agentInputContractSupported = true;
     check(!(co_await sessions.create(db, request)), "Read-only session requests are rejected");
     check(!(co_await telegram.requestApproval(db, guest.user, device.id, false)), "Read-only approvals are rejected");
     request.writeControl = true;
-    request.desktopInputContract = 2;
     auto issued = (co_await sessions.create(db, request)).value();
     const auto secondLogin = (co_await identities.login(db, "guest", password)).value();
     const auto& channel = issued.channels.front();

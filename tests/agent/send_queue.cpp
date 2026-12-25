@@ -9,7 +9,6 @@
 #include <ruvia/worker_pool.h>
 #include <ruvia/worker_timer.h>
 
-#include "features/desktop/optimization.runtime.h"
 #include "features/desktop/pipeline.runtime.h"
 #include "features/desktop/send_queue.runtime.h"
 
@@ -21,8 +20,8 @@ void require(bool value, const char* reason) {
         throw std::runtime_error(reason);
     }
 }
-ruvia::task<void> enqueue(DesktopSendQueue& queue, Envelope message, bool& completed, bool& accepted, std::uint32_t optimizationContract = 0) {
-    accepted = co_await queue.send(std::move(message), false, optimizationContract);
+ruvia::task<void> enqueue(DesktopSendQueue& queue, Envelope message, bool& completed, bool& accepted) {
+    accepted = co_await queue.send(std::move(message));
     completed = true;
 }
 ruvia::task<void> exercise(ruvia::worker_ref worker) {
@@ -53,10 +52,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         bool writesJoined = false;
         std::exception_ptr writesFailure;
         try {
-            ultraterimal::agent::DesktopOptimizationGate gate(2);
-            gate.request(2);
-            writes.spawn(enqueue(video, frame, completed, accepted, gate.allowedContract()));
-            gate.request(99); // Newer capabilities cannot rewrite a suspended enqueue's snapshot.
+            writes.spawn(enqueue(video, frame, completed, accepted));
             (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(5));
             require(!completed, "Budget did not include active video write");
             Envelope probe;
@@ -79,7 +75,6 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             active.reset();
             auto second = co_await video.receive();
             require(second && second->message.sequence() == 2, "Video frame lost under backpressure");
-            require(second->optimizationContract == 2 && gate.allowedContract() == 0, "Queue replaced the configuration's gate snapshot with a newer request");
             require(second->enqueuedAt - second->receivedAt >= std::chrono::milliseconds(5), "Admission backpressure disappeared from queue timing sidecar");
             completed = accepted = false;
             {

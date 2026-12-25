@@ -86,12 +86,8 @@ int main() {
         auto future = *bytes;
         future.append("\xa0\x06\x01", 3);
         require(protocol::decodeMessage(future).has_value(), "Unknown optional field broke compatibility");
-        hello.mutable_hello()->mutable_capabilities()->set_desktop_input_contract(3);
-        require(!protocol::encodeMessage(hello), "Unsupported input contract advertised");
-        hello.mutable_hello()->mutable_capabilities()->set_desktop_input_contract(1);
-        require(protocol::encodeMessage(hello).has_value(), "Legacy capability broke envelope compatibility");
-        hello.mutable_hello()->mutable_capabilities()->set_desktop_input_contract(2);
-        require(protocol::encodeMessage(hello).has_value(), "Negotiated input capability rejected");
+        hello.mutable_hello()->mutable_capabilities()->set_desktop_audio(true);
+        require(protocol::encodeMessage(hello).has_value(), "Valid hello capability rejected");
         hello.set_protocol_version(2);
         require(!protocol::encodeMessage(hello), "Unsupported version accepted");
         require(!protocol::decodeMessage(std::string("\x52\xff\xff\xff\xff\x7f", 6)), "Invalid length accepted");
@@ -105,19 +101,19 @@ int main() {
         video.set_frame_id(1);
         video.mutable_video_frame()->set_data("frame");
         auto videoBytes = protocol::encodeMessage(video);
-        require(videoBytes.has_value(), "Legacy frame without encoding telemetry rejected");
+        require(videoBytes.has_value(), "Frame without optional rate telemetry rejected");
         auto videoDecoded = protocol::decodeMessage(*videoBytes);
-        require(videoDecoded && videoDecoded->video_frame().encode_microseconds() == 0 &&
+        require(videoDecoded &&
                     !videoDecoded->video_frame().has_target_frames_per_second() && !videoDecoded->video_frame().has_target_bitrate(),
-                "Legacy frame falsely reports unavailable encoder telemetry");
+                "Frame falsely reports unavailable encoder telemetry");
         video.mutable_video_frame()->set_target_frames_per_second(60);
         video.mutable_video_frame()->set_target_bitrate(8000000);
-        video.mutable_video_frame()->set_encode_microseconds(12345);
+        video.mutable_video_frame()->mutable_stage_timing()->set_video_encode_microseconds(12345);
         video.mutable_video_frame()->set_hardware_encoding(true);
         videoBytes = protocol::encodeMessage(video);
         require(videoBytes.has_value(), "Measured video frame rejected");
         videoDecoded = protocol::decodeMessage(*videoBytes);
-        require(videoDecoded && videoDecoded->video_frame().encode_microseconds() == 12345 && videoDecoded->video_frame().hardware_encoding() &&
+        require(videoDecoded && videoDecoded->video_frame().stage_timing().video_encode_microseconds() == 12345 && videoDecoded->video_frame().hardware_encoding() &&
                     videoDecoded->video_frame().target_frames_per_second() == 60 && videoDecoded->video_frame().target_bitrate() == 8000000,
                 "Video encoder snapshot telemetry lost in round trip");
         video.mutable_video_frame()->set_target_frames_per_second(5);
@@ -216,14 +212,8 @@ int main() {
         }
         require(protocol::validateMessage(open).has_value(), "Valid session grants rejected");
         session->set_write_control(true);
-        require(!protocol::validateMessage(open), "Writable desktop without input contract accepted");
-        session->set_desktop_input_contract(1);
-        require(!protocol::validateMessage(open), "Legacy writable input contract accepted");
-        session->set_desktop_input_contract(2);
-        require(protocol::validateMessage(open).has_value(), "Negotiated desktop input contract rejected");
+        require(protocol::validateMessage(open).has_value(), "Writable desktop session rejected");
         session->set_write_control(false);
-        require(!protocol::validateMessage(open), "Read-only desktop carrying a writable input contract accepted");
-        session->set_desktop_input_contract(0);
         session->mutable_channels(1)->set_purpose(wire::DESKTOP_INPUT);
         require(!protocol::validateMessage(open), "Duplicate channel purpose accepted");
         session->mutable_channels(1)->set_purpose(wire::DESKTOP_VIDEO);
@@ -245,10 +235,8 @@ int main() {
         ready.mutable_channel_ready()->set_purpose(wire::SSH_STREAM);
         require(protocol::validateMessage(ready).has_value(), "SSH stream readiness rejected");
         ready.mutable_channel_ready()->set_continuous_frames(true);
-        ready.mutable_channel_ready()->set_desktop_optimization_contract(2);
-        require(!protocol::validateMessage(ready), "SSH stream readiness accepted desktop optimization");
+        require(!protocol::validateMessage(ready), "SSH stream readiness accepted continuous frames");
         ready.mutable_channel_ready()->set_continuous_frames(false);
-        ready.mutable_channel_ready()->set_desktop_optimization_contract(0);
         ready.mutable_channel_ready()->set_purpose(wire::CHANNEL_UNSPECIFIED);
         require(!protocol::validateMessage(ready), "Unspecified channel readiness accepted");
         wire::InputEvent input;
@@ -588,7 +576,6 @@ int main() {
                     relayVideo->message.video_frame().target_bitrate() == 8000000 && relayVideo->message.generation() == 1,
                 "Relay video decode did not omit data while preserving metadata");
         hello.set_protocol_version(1);
-        hello.mutable_hello()->mutable_capabilities()->set_desktop_input_contract(2);
         const auto validHelloBytes = protocol::encodeMessage(hello);
         require(validHelloBytes.has_value(), "Valid hello re-encode failed");
         const auto framedHello = protocol::encodeFramedMessageValidated(hello);
@@ -596,7 +583,7 @@ int main() {
         std::array<std::byte, protocol::kStreamHeaderBytes> hdr{};
         std::memcpy(hdr.data(), framedHello->data(), hdr.size());
         const auto decodedHeader = protocol::decodeStreamHeader(hdr);
-        require(decodedHeader && *decodedHeader == validHelloBytes->size() &&
+        require(decodedHeader && !decodedHeader->keepalive && !decodedHeader->padded && decodedHeader->bodyBytes == validHelloBytes->size() &&
                     std::string_view(*framedHello).substr(protocol::kStreamHeaderBytes) == *validHelloBytes,
                 "Framed encode payload mismatch");
         wire::Envelope emptyCursor;

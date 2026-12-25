@@ -7,8 +7,6 @@ const errorMessages: Record<string, string> = {
   token_rejected: "令牌参数无效，请检查名称、权限范围或有效期",
   device_unavailable: "设备离线或暂不具备桌面采集能力，请检查 Agent 状态",
   agent_unavailable: "Agent 离线或不支持此操作",
-  desktop_input_upgrade_required:
-    "设备 Agent 版本不支持当前控制协议，请先升级 Agent",
   approval_required: "请使用当前账号绑定的 Telegram 确认本次连接",
   session_rejected: "设备已有活动会话或当前连接条件不满足",
   invalid_path: "路径无效",

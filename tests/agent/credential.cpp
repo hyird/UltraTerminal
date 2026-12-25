@@ -35,49 +35,52 @@ int main() {
             throw std::runtime_error("Credential stored in cleartext");
         }
 
-        // Test legacy v1 -> v2 entropy migration in-place.
+        // Entropy-isolated UTC2 credentials must reject un-entropied blobs and wrong entropy.
         std::array<std::uint8_t, 32> entropy{};
         std::array<std::uint8_t, 32> wrongEntropy{};
         for (std::size_t i = 0; i < entropy.size(); ++i) {
             entropy[i] = static_cast<std::uint8_t>(0x31u + i);
             wrongEntropy[i] = static_cast<std::uint8_t>(0xA5u ^ i);
         }
-        if (loadCredentialWithEntropy(path, entropy, /*migrateLegacy=*/true) != secret) {
-            throw std::runtime_error("Legacy v1 to v2 migration failed");
+        bool legacyRejected = false;
+        try {
+            (void)loadCredentialWithEntropy(path, entropy);
+        } catch (...) {
+            legacyRejected = true;
         }
+        if (!legacyRejected) {
+            throw std::runtime_error("Un-entropied credential was accepted by entropy loader");
+        }
+
+        // Direct UTC2 creation and roundtrip.
+        saveCredentialWithEntropy(isolatedPath, secret, entropy);
         {
-            std::ifstream migratedIn(path, std::ios::binary);
-            std::string migratedBytes((std::istreambuf_iterator<char>(migratedIn)), {});
-            if (!migratedBytes.starts_with("UTC2")) {
-                throw std::runtime_error("Migrated credential missing UTC2 header");
+            std::ifstream utc2In(isolatedPath, std::ios::binary);
+            std::string utc2Bytes((std::istreambuf_iterator<char>(utc2In)), {});
+            if (!utc2Bytes.starts_with("UTC2")) {
+                throw std::runtime_error("Saved entropy credential missing UTC2 header");
             }
         }
         bool unentropiedRejected = false;
         try {
-            (void)loadCredential(path);
+            (void)loadCredential(isolatedPath);
         } catch (...) {
             unentropiedRejected = true;
         }
         if (!unentropiedRejected) {
-            throw std::runtime_error("Migrated v2 credential decrypted without entropy");
+            throw std::runtime_error("UTC2 credential decrypted without entropy");
         }
         bool wrongEntropyRejected = false;
         try {
-            (void)loadCredentialWithEntropy(path, wrongEntropy, false);
+            (void)loadCredentialWithEntropy(isolatedPath, wrongEntropy);
         } catch (...) {
             wrongEntropyRejected = true;
         }
         if (!wrongEntropyRejected) {
-            throw std::runtime_error("Migrated v2 credential accepted wrong entropy");
+            throw std::runtime_error("UTC2 credential accepted wrong entropy");
         }
-        if (loadCredentialWithEntropy(path, entropy, false) != secret) {
-            throw std::runtime_error("Migrated v2 credential failed with matching entropy");
-        }
-
-        // Direct v2 creation and roundtrip.
-        saveCredentialWithEntropy(isolatedPath, secret, entropy);
-        if (loadCredentialWithEntropy(isolatedPath, entropy, false) != secret) {
-            throw std::runtime_error("Direct v2 entropy credential roundtrip failed");
+        if (loadCredentialWithEntropy(isolatedPath, entropy) != secret) {
+            throw std::runtime_error("Direct UTC2 entropy credential roundtrip failed");
         }
         std::filesystem::remove(isolatedPath);
 
@@ -94,7 +97,7 @@ int main() {
             throw std::runtime_error("Tampered credential accepted");
         }
         std::filesystem::remove(path);
-        std::cout << "Protected storage, entropy isolation, v1->v2 migration, overwrite prevention and tamper rejection passed\n";
+        std::cout << "Protected storage, UTC2 entropy isolation, overwrite prevention and tamper rejection passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::error_code ignored;

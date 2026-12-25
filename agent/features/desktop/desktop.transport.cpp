@@ -15,7 +15,6 @@
 
 #include "features/connection/connection.transport.h"
 #include "features/connection/deadline.runtime.h"
-#include "optimization.runtime.h"
 #include "ultraterimal/protocol/desktop.protocol.h"
 
 namespace ultraterimal::agent {
@@ -45,7 +44,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     std::array<std::unique_ptr<protocol::DesktopChannelValidator>, 2> outgoing;
     std::unique_ptr<protocol::DesktopChannelValidator> incoming;
     std::array<std::uint64_t, 2> sequences{1, 1};
-    std::array<std::uint32_t, 2> serverOptimizationContracts{0, 0};
     std::array<bool, 2> serverContinuous{false, false};
     bool serverAudio = false;
     std::string sessionId;
@@ -53,7 +51,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
     bool started = false;
     std::atomic_bool ready{false};
     std::atomic_bool cancelled{false};
-    std::atomic_bool browserRequestedV2{false};
     std::atomic_bool browserRequestedContinuous{false};
 
     State(ruvia::event_loop_ref owner, ConnectionConfig config, const wire::Envelope& open, ruvia::event_loop_ref input, ruvia::event_loop_ref video)
@@ -72,11 +69,8 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
         }
         incoming = std::make_unique<protocol::DesktopChannelValidator>(protocol::DesktopChannelBinding{sessionId, channelIds[0], wire::DESKTOP_INPUT, protocol::ChannelSource::kBrowser, open.session_open().write_control()});
     }
-    std::uint32_t serverOptimizationContract() const {
-        return ready.load(std::memory_order_acquire) ? DesktopOptimizationGate::serverContract(serverOptimizationContracts[0], serverOptimizationContracts[1]) : 0;
-    }
     bool serverContinuousFrames() const {
-        return serverOptimizationContract() == 2 && serverContinuous[0] && serverContinuous[1];
+        return ready.load(std::memory_order_acquire) && serverContinuous[0] && serverContinuous[1];
     }
     bool serverDesktopAudio() const {
         return ready.load(std::memory_order_acquire) && serverAudio;
@@ -134,7 +128,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (!message || !message->has_channel_ready() || message->session_id() != sessionId || message->channel_id() != channelIds[slot] || message->channel_ready().purpose() != purpose) {
                 throw std::runtime_error("Invalid desktop channel readiness");
             }
-            serverOptimizationContracts[slot] = message->channel_ready().desktop_optimization_contract();
             serverContinuous[slot] = message->channel_ready().continuous_frames();
             if (slot == 0) {
                 serverAudio = message->channel_ready().desktop_audio();
@@ -166,13 +159,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             if (self->cancelled.load(std::memory_order_acquire)) {
                 throw std::runtime_error("Desktop pairing cancelled");
             }
-            // Input cleanup ACKs remain independent of writable/frame binding.
-            // Video starts with allow0 even when both Server gates are 2:
-            // Config2 must advertise support without activating v2 early.
-            const auto contract = DesktopOptimizationGate::serverContract(self->serverOptimizationContracts[0], self->serverOptimizationContracts[1]);
-            self->outgoing[0]->setOptimizationContract(contract);
-            self->outgoing[1]->setOptimizationContract(0);
-            self->incoming->setOptimizationContract(contract);
             self->ready.store(true, std::memory_order_release);
             self->deadline.disarm();
         } catch (...) {
@@ -180,7 +166,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             throw;
         }
     }
-    static asio::awaitable<std::chrono::microseconds> sendOwned(std::shared_ptr<State> self, std::size_t slot, wire::Envelope message, std::uint32_t allowedOptimizationContract = 0) {
+    static asio::awaitable<std::chrono::microseconds> sendOwned(std::shared_ptr<State> self, std::size_t slot, wire::Envelope message) {
         try {
             if (!self->ready.load(std::memory_order_acquire) || self->sequences[slot] == std::numeric_limits<std::uint64_t>::max()) {
                 throw std::runtime_error("Desktop channel is not writable");
@@ -190,12 +176,6 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
             message.set_channel_id(self->channelIds[slot]);
             message.set_sequence(++self->sequences[slot]);
             if (slot == 1 && message.has_video_config()) {
-                // This snapshot travelled with the queue entry. Do not replace
-                // it with newer capabilities received while that entry waited.
-                if (allowedOptimizationContract == 2 && !self->browserRequestedV2.load(std::memory_order_acquire)) {
-                    throw std::runtime_error("Desktop v2 configuration preceded browser negotiation");
-                }
-                self->outgoing[1]->setOptimizationContract(self->serverOptimizationContract() == 2 ? allowedOptimizationContract : 0);
                 self->outgoing[1]->setContinuousFrames(self->serverContinuousFrames() && self->browserRequestedContinuous.load(std::memory_order_acquire));
             }
             if (!self->outgoing[slot]->accept(message)) {
@@ -231,9 +211,7 @@ struct DesktopTransport::State : std::enable_shared_from_this<State> {
                 throw std::runtime_error("Invalid incoming desktop input");
             }
             if (message->has_desktop_video_capabilities()) {
-                const bool wantsV2 = message->desktop_video_capabilities().desktop_optimization_contract() == 2;
-                self->browserRequestedContinuous.store(wantsV2 && message->desktop_video_capabilities().continuous_frames(), std::memory_order_release);
-                self->browserRequestedV2.store(wantsV2, std::memory_order_release);
+                self->browserRequestedContinuous.store(message->desktop_video_capabilities().continuous_frames(), std::memory_order_release);
             }
             co_return std::move(*message);
         } catch (...) {
@@ -258,9 +236,9 @@ DesktopTransport::DesktopTransport(ruvia::event_loop_ref ownerLoop, ConnectionCo
     : state_(std::make_shared<State>(std::move(ownerLoop), std::move(config), sessionOpen, std::move(inputLoop), std::move(videoLoop))) {}
 DesktopTransport::~DesktopTransport() { state_->cancel(); }
 asio::awaitable<void> DesktopTransport::connect(std::string credential) { return State::connectOwned(state_, std::move(credential)); }
-asio::awaitable<std::chrono::microseconds> DesktopTransport::sendVideo(wire::Envelope message, std::uint32_t allowedOptimizationContract) {
-    return onLoop<std::chrono::microseconds>(state_->ownerLoop, state_->videoLoop, [state = state_, message = std::move(message), allowedOptimizationContract]() mutable {
-        return State::sendOwned(state, 1, std::move(message), allowedOptimizationContract);
+asio::awaitable<std::chrono::microseconds> DesktopTransport::sendVideo(wire::Envelope message) {
+    return onLoop<std::chrono::microseconds>(state_->ownerLoop, state_->videoLoop, [state = state_, message = std::move(message)]() mutable {
+        return State::sendOwned(state, 1, std::move(message));
     });
 }
 asio::awaitable<void> DesktopTransport::sendCursor(wire::Envelope message) {
@@ -274,7 +252,6 @@ asio::awaitable<wire::Envelope> DesktopTransport::receiveInput() {
 asio::awaitable<void> DesktopTransport::watchVideo() {
     return onLoop<void>(state_->ownerLoop, state_->videoLoop, [state = state_] { return State::watchOwned(state); });
 }
-std::uint32_t DesktopTransport::serverOptimizationContract() const { return state_->serverOptimizationContract(); }
 bool DesktopTransport::serverContinuousFrames() const { return state_->serverContinuousFrames(); }
 bool DesktopTransport::serverDesktopAudio() const { return state_->serverDesktopAudio(); }
 void DesktopTransport::cancel() { state_->cancel(); }

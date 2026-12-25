@@ -17,13 +17,6 @@ bool validRequest(const SessionRequest& request) {
         (!request.reconnectSessionId.empty() && (request.preempt || request.kind != wire::DESKTOP))) {
         return false;
     }
-    if (request.kind == wire::DESKTOP) {
-        if (request.desktopInputContract != 2) {
-            return false;
-        }
-    } else if (request.desktopInputContract) {
-        return false;
-    }
     return true;
 }
 ruvia::task<bool> permission(ruvia::db_transaction& tx, const SessionRequest& request) {
@@ -113,10 +106,6 @@ ruvia::task<tl::expected<IssuedSession, SessionFailure>> SessionService::create(
         if (!request.agentRequestedSupported) {
             co_await auditDenied(tx, request, "capability_unavailable");
             co_return tl::unexpected(SessionFailure::kUnavailable);
-        }
-        if (request.kind == wire::DESKTOP && request.writeControl && !request.agentInputContractSupported) {
-            co_await auditDenied(tx, request, "desktop_input_upgrade_required");
-            co_return tl::unexpected(SessionFailure::kIncompatible);
         }
         const auto grant = co_await tx.query("SELECT revision,verification_method FROM device_grants WHERE device_id=? AND user_id=?", request.deviceId, request.userId);
         const auto grantRevision = dbField<std::int64_t>(grant[0][0]);

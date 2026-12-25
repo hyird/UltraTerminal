@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { DesktopReconnect } from "../../web/src/modules/desktop/reconnect.service";
 import { ultraterimal } from "../../web/src/generated/session";
 import {
-  desktopInputContract,
   type DesktopTicket,
   type TerminalTicket,
 } from "../../web/src/modules/sessions/session.types";
@@ -149,7 +148,6 @@ test("DesktopReconnect pauses while hidden, resumes on visibility, and connects 
         device_id: "dev-1",
         kind: "desktop",
         write_control: true,
-        desktop_input_contract: desktopInputContract,
         preempt: false,
         reconnect_session_id: "old-session",
       },

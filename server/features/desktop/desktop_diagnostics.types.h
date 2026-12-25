@@ -24,11 +24,6 @@ template <std::size_t Capacity>
 class DesktopDurationWindow {
   public:
     void observe(std::uint32_t microseconds) {
-        if (microseconds) {
-            observePresent(microseconds); // Legacy scalar zero means unavailable.
-        }
-    }
-    void observePresent(std::uint32_t microseconds) {
         values_[next_] = microseconds;
         next_ = (next_ + 1) % values_.size();
         count_ = std::min(count_ + 1, values_.size());
@@ -78,17 +73,17 @@ struct DesktopCadenceWindow {
         begin(now);
         ++received;
         if (lastFrame && now >= *lastFrame) {
-            gaps.observePresent(static_cast<std::uint32_t>(std::min<std::int64_t>(60000000, std::chrono::duration_cast<std::chrono::microseconds>(now - *lastFrame).count())));
+            gaps.observe(static_cast<std::uint32_t>(std::min<std::int64_t>(60000000, std::chrono::duration_cast<std::chrono::microseconds>(now - *lastFrame).count())));
         }
         lastFrame = now;
         if (stages.has_acquire_wait_microseconds()) {
-            acquire.observePresent(stages.acquire_wait_microseconds());
+            acquire.observe(stages.acquire_wait_microseconds());
         }
         if (stages.has_gpu_sync_wait_microseconds()) {
-            map.observePresent(stages.gpu_sync_wait_microseconds());
+            map.observe(stages.gpu_sync_wait_microseconds());
         }
         if (stages.has_video_encode_microseconds()) {
-            encode.observePresent(stages.video_encode_microseconds());
+            encode.observe(stages.video_encode_microseconds());
         }
     }
     bool observeFlow(const wire::DesktopFlowSample& sample, std::uint64_t generation, std::uint64_t frame) {
@@ -100,14 +95,14 @@ struct DesktopCadenceWindow {
         flow = sample;
         hasFlow = true;
         blockingFlags |= sample.blocking_flags();
-        dispatch.observePresent(sample.worker_dispatch_microseconds());
-        credit.observePresent(sample.credit_wait_microseconds());
+        dispatch.observe(sample.worker_dispatch_microseconds());
+        credit.observe(sample.credit_wait_microseconds());
         appliedInputs += sample.input_events();
         if (sample.input_events()) {
-            inputApply.observePresent(sample.input_apply_max_microseconds());
+            inputApply.observe(sample.input_apply_max_microseconds());
         }
         if (sample.has_owner_loop_late_microseconds()) {
-            loopLate.observePresent(sample.owner_loop_late_microseconds());
+            loopLate.observe(sample.owner_loop_late_microseconds());
         }
         return true;
     }
@@ -214,7 +209,7 @@ class DesktopPipelineDiagnostics {
     static constexpr std::uint32_t kMaximumDuration = 60000000;
     void observe(DesktopStage stage, std::uint32_t value) {
         if (value <= kMaximumDuration) {
-            stages[static_cast<std::size_t>(stage)].observePresent(value);
+            stages[static_cast<std::size_t>(stage)].observe(value);
         }
     }
     void observe(const wire::DesktopStageTiming& timing) {

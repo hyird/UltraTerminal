@@ -21,6 +21,7 @@ add_library(ultraterimal-agent-core STATIC
     features/connection/tls.transport.cpp
     features/connection/quic.transport.cpp
     features/connection/native.transport.cpp
+    features/connection/wire_policy.transport.cpp
     features/connection/connection.transport.cpp
     features/enrollment/enrollment.runtime.cpp
     features/enrollment/enrollment.transport.cpp

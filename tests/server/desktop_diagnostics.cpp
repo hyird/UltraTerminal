@@ -165,7 +165,8 @@ int main() {
         ultraterimal::server::DesktopEncodingWindow window;
         require(window.summary().samples == 0);
         window.observe(0);
-        require(window.summary().samples == 0);
+        require(window.summary().samples == 1 && window.summary().meanMicroseconds == 0);
+        window.clear();
         window.observe(7);
         auto result = window.summary();
         require(result.samples == 1 && result.meanMicroseconds == 7 && result.p95Microseconds == 7 && result.p99Microseconds == 7 && result.maximumMicroseconds == 7);
@@ -176,7 +177,7 @@ int main() {
         result = window.summary();
         require(result.samples == 1024 && result.meanMicroseconds == 512 && result.p95Microseconds == 973 && result.p99Microseconds == 1014 && result.maximumMicroseconds == 1024);
         window.observe(2000); // Evicts 1, rather than growing the allocation.
-        window.observe(0);    // Missing telemetry neither biases nor evicts samples.
+        window.observe(0);    // Measured zero is preserved and evicts 2.
         result = window.summary();
         require(result.samples == 1024 && result.meanMicroseconds == 514 && result.p95Microseconds == 974 && result.p99Microseconds == 1015 && result.maximumMicroseconds == 2000);
         for (unsigned i = 0; i < 2048; ++i) {

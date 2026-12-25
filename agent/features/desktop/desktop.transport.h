@@ -24,12 +24,11 @@ class DesktopTransport {
     // Outgoing headers and sequence numbers are assigned here; callers supply the body and frame baseline.
     // Awaiting each send provides backpressure with at most one in-flight message per channel.
     // Returns the duration of actual native send, excluding queue/serialization.
-    asio::awaitable<std::chrono::microseconds> sendVideo(wire::Envelope message, std::uint32_t allowedOptimizationContract);
+    asio::awaitable<std::chrono::microseconds> sendVideo(wire::Envelope message);
     asio::awaitable<void> sendCursor(wire::Envelope message);
     asio::awaitable<wire::Envelope> receiveInput();
     asio::awaitable<void> watchVideo();
     // Actual readiness from BOTH native channels, not an assumed local schema.
-    std::uint32_t serverOptimizationContract() const;
     bool serverContinuousFrames() const;
     bool serverDesktopAudio() const;
     void cancel();

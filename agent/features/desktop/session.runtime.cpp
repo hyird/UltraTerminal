@@ -48,7 +48,6 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
     std::string session;
     DesktopHandoffState binding;
     bool writeControl;
-    std::uint32_t desktopInputContract;
     bool started = false, stopping = false, ended = false, joined = false, autoLoginAllowed = true;
     Resources resources;
     DesktopSessionResult result;
@@ -61,10 +60,7 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
           remote(owner, config, grant, loopPool ? loopPool->next_loop() : owner, loopPool ? loopPool->next_loop() : owner),
           relay(owner, remote), transition(ruvia::asio_executor(owner)),
           executable(std::move(path)), loginCredential(config.credentialFile.parent_path() / "windows_login.credential"), session(grant.session_id()), binding(selected),
-          writeControl(grant.session_open().write_control()), desktopInputContract(grant.session_open().desktop_input_contract()) {
-        if ((writeControl && desktopInputContract != 2) || (!writeControl && desktopInputContract != 0)) {
-            throw std::invalid_argument("Desktop input contract is unsupported");
-        }
+          writeControl(grant.session_open().write_control()) {
         if (!validSession(selected)) {
             throw std::invalid_argument("Invalid Windows desktop session");
         }
@@ -186,7 +182,7 @@ struct DesktopSession::State : std::enable_shared_from_this<State> {
     }
     asio::awaitable<void> bridge(std::shared_ptr<DesktopWorkerChannel> channel) {
         try {
-            auto terminal = co_await bridgeDesktop(loop, *channel, *resources.pipe, session, binding.session(), 0, writeControl, desktopInputContract);
+            auto terminal = co_await bridgeDesktop(loop, *channel, *resources.pipe, session, binding.session(), 0, writeControl);
             if (!ended) {
                 result.terminal = std::move(terminal);
             }

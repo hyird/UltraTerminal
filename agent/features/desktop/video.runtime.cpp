@@ -41,9 +41,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
     WindowsDeadlineTimer pace;
     std::chrono::steady_clock::time_point nextFrameAt{};
     std::uint32_t display;
-    const std::uint32_t serverOptimizationContract;
     const bool serverContinuousFrames;
-    std::uint32_t pendingOptimizationContract;
     std::optional<VideoClock::time_point> creditClosedAt;
     std::uint32_t lastCreditWaitMicroseconds = 0, lastBlockingFlags = 0;
     bool stopped = false, pending = false;
@@ -78,7 +76,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         diagnostics.rejectedPrivateJobs = rejectedPrivateJobs;
         diagnostics.rejectedPrivateVideoFrames = rejectedPrivateVideoFrames;
     }
-    State(ruvia::event_loop_ref owner, ruvia::blocking_pool& blocking, std::uint32_t index, std::uint32_t serverContract, bool continuous, bool desktopAudio) : loop(std::move(owner)), pool(blocking), pace(ruvia::asio_executor(loop)), display(index), serverOptimizationContract(serverContract == 2 ? 2 : 0), serverContinuousFrames(continuous && serverContract == 2), pendingOptimizationContract(serverOptimizationContract) {
+    State(ruvia::event_loop_ref owner, ruvia::blocking_pool& blocking, std::uint32_t index, bool continuous, bool desktopAudio) : loop(std::move(owner)), pool(blocking), pace(ruvia::asio_executor(loop)), display(index), serverContinuousFrames(continuous) {
         if (display >= 64) {
             throw std::invalid_argument("Desktop display index exceeds limit");
         }
@@ -209,11 +207,8 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         }
         co_return allOk;
     }
-    bool requestsOptimization() const {
-        return serverOptimizationContract == 2 && pendingOptimizationContract == 2 && capabilities.desktop_optimization_contract() == 2;
-    }
     bool requestsContinuousFrames() const {
-        return serverContinuousFrames && requestsOptimization() && capabilities.continuous_frames();
+        return serverContinuousFrames && capabilities.continuous_frames();
     }
     static asio::awaitable<std::optional<DesktopVideoUpdate>> nextOwned(std::shared_ptr<State> self, bool refresh) {
         if (self->pending) {
@@ -256,7 +251,6 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         const bool baselineRefresh = std::exchange(self->baselineRefresh, false);
         refresh = refresh || baselineRefresh;
         const auto [flowWidth, flowHeight] = self->flow.geometry();
-        const bool requestedV2 = self->requestsOptimization();
         const bool requestedContinuous = self->requestsContinuousFrames();
         const auto rate = self->flow.rate();
         DesktopVideoStages initialStages;
@@ -282,10 +276,10 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             }
         }
         const auto queuedAt = VideoClock::now();
-        auto prepareOperation = ruvia::run_blocking_joined(self->pool, self->loop.worker(), [owned = self->worker, display = self->display, refresh, reset = resetNow, rate, flowWidth, flowHeight, allowEncode, capabilities = self->capabilities, requestedV2, requestedContinuous, revision, initialStages, queuedAt, prefetched = std::move(prefetched)]() mutable {
+        auto prepareOperation = ruvia::run_blocking_joined(self->pool, self->loop.worker(), [owned = self->worker, display = self->display, refresh, reset = resetNow, rate, flowWidth, flowHeight, allowEncode, capabilities = self->capabilities, requestedContinuous, revision, initialStages, queuedAt, prefetched = std::move(prefetched)]() mutable {
             const auto computeStarted = VideoClock::now();
             initialStages.workerQueue = DesktopVideoStages::microseconds(queuedAt, computeStarted);
-            return owned->prepare(display, refresh, reset, rate, flowWidth, flowHeight, allowEncode, capabilities, requestedV2, requestedContinuous, revision, initialStages, computeStarted, std::move(prefetched));
+            return owned->prepare(display, refresh, reset, rate, flowWidth, flowHeight, allowEncode, capabilities, requestedContinuous, revision, initialStages, computeStarted, std::move(prefetched));
         });
         auto step = (co_await ruvia::as_awaitable(std::move(prepareOperation))).take_value();
         if (step.deferredEncode) {
@@ -339,7 +333,6 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         const auto retryAt = step.retryAt;
         const auto geometryChanged = step.geometryChanged;
         const auto baselineRequired = step.baselineRequired;
-        const auto activeV2 = step.activeV2;
         self->takeWorkerDiagnostics(std::move(step.diagnostics));
         bool privateRejected = false;
         self->baselineRequired = baselineRequired;
@@ -369,15 +362,6 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             self->baselineRequired = true;
             co_return std::nullopt;
         }
-        if (result && result->configuration) {
-            const bool stillRequested = self->requestsOptimization();
-            if (activeV2 != stillRequested) {
-                self->rejectPrivate(result, privateRejected);
-                self->reset = true;
-                self->baselineRequired = true;
-                co_return std::nullopt; // Unsent stale Config; rebuild another generation barrier.
-            }
-        }
         if (result && !result->frame.data().empty()) {
             const auto snapshot = self->flow.snapshot(VideoClock::now());
             auto* sample = &result->flowSample.emplace();
@@ -399,7 +383,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
             const auto type = result->frame.repeated()    ? (result->frame.key_frame() ? DesktopFrameFlow::FrameType::kRepeatedKeyFrame : DesktopFrameFlow::FrameType::kRepeatedVideo)
                               : result->frame.key_frame() ? DesktopFrameFlow::FrameType::kKeyFrame
                                                           : DesktopFrameFlow::FrameType::kVideo;
-            const auto frameProductionUs = std::max(result->productionMicroseconds, result->frame.encode_microseconds());
+            const auto frameProductionUs = std::max(result->productionMicroseconds, result->frame.stage_timing().video_encode_microseconds());
             self->flow.observeFrame(type, bytes, result->changedPixels, std::chrono::microseconds(frameProductionUs));
             self->flow.sent(result->generation, result->frameId, std::chrono::steady_clock::now(), bytes, type);
             self->diagnostics.publishedVideoFrames = ++self->publishedVideoFrames;
@@ -431,7 +415,7 @@ struct DesktopVideoRuntime::State : std::enable_shared_from_this<State> {
         co_return applied;
     }
 };
-DesktopVideoRuntime::DesktopVideoRuntime(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, std::uint32_t serverOptimizationContract, bool serverContinuousFrames, bool serverDesktopAudio) : state_(std::make_shared<State>(std::move(loop), pool, displayIndex, serverOptimizationContract, serverContinuousFrames, serverDesktopAudio)) {}
+DesktopVideoRuntime::DesktopVideoRuntime(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, bool serverContinuousFrames, bool serverDesktopAudio) : state_(std::make_shared<State>(std::move(loop), pool, displayIndex, serverContinuousFrames, serverDesktopAudio)) {}
 DesktopVideoRuntime::~DesktopVideoRuntime() { stop(); }
 asio::awaitable<std::optional<DesktopVideoUpdate>> DesktopVideoRuntime::next(bool refresh) { return State::nextOwned(state_, refresh); }
 asio::awaitable<bool> DesktopVideoRuntime::resize(std::uint32_t width, std::uint32_t height) { return State::resizeOwned(state_, width, height); }
@@ -468,21 +452,9 @@ DesktopVideoDiagnostics DesktopVideoRuntime::diagnostics() const {
     diagnostics.ownerRevision = state_->worker->requestedRevision.load();
     return diagnostics;
 }
-void DesktopVideoRuntime::setOptimizationContract(std::uint32_t contract) {
-    const auto permission = contract == 2 ? 2u : 0u;
-    if (state_->pendingOptimizationContract == permission) {
-        return;
-    }
-    state_->pendingOptimizationContract = permission;
-    state_->baselineRefresh = true;
-    state_->baselineRequired = true;
-    ++state_->worker->requestedRevision;
-    state_->pace.cancel();
-}
 void DesktopVideoRuntime::capabilities(const wire::DesktopVideoCapabilities& capabilities) {
-    const bool gateChanged = (state_->capabilities.desktop_optimization_contract() == 2) != (capabilities.desktop_optimization_contract() == 2) && state_->serverOptimizationContract == 2;
     const bool continuousChanged = state_->capabilities.continuous_frames() != capabilities.continuous_frames();
-    if (gateChanged || continuousChanged) {
+    if (continuousChanged) {
         state_->baselineRefresh = true;
         state_->baselineRequired = true;
         ++state_->worker->requestedRevision;

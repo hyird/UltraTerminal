@@ -21,15 +21,22 @@ namespace {
 struct ConnectionLease {
     std::unordered_map<std::string, std::shared_ptr<ControlConnection>>& connections;
     std::string id;
+    std::shared_ptr<ControlConnection> connection;
     bool active = true;
     void detach() {
         if (!active) {
             return;
         }
         active = false;
-        if (const auto it = connections.find(id); it != connections.end()) {
+        if (connection) {
+            connection->setAbortTransport({});
+        }
+        if (const auto it = connections.find(id); it != connections.end() && it->second == connection) {
             it->second->close();
             connections.erase(it);
+        }
+        if (connection) {
+            connection->notifyRetired();
         }
     }
     ~ConnectionLease() { detach(); }
@@ -249,11 +256,19 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket, con
     auto& runtime = context.template worker_state<ServerRuntime>();
     auto& connections = runtime.live->controlConnections;
     const auto connection = std::make_shared<ControlConnection>(context.worker());
+    if (const auto existing = connections.find(device.id); existing != connections.end()) {
+        auto previous = existing->second;
+        if (!(co_await previous->supersedeAndWait(std::chrono::seconds(5)))) {
+            socket.abort();
+            co_return;
+        }
+    }
     if (!connections.emplace(device.id, connection).second) {
         socket.abort();
         co_return;
     }
-    ConnectionLease lease{connections, device.id};
+    ConnectionLease lease{connections, device.id, connection};
+    connection->setAbortTransport([&socket] { socket.abort(); });
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto started = std::chrono::steady_clock::now();
     std::string_view closeReason = "peer_closed";
@@ -276,6 +291,10 @@ ruvia::task<void> runControlConnection(Context& context, Connection& socket, con
             connection->close();
             socket.abort();
         });
+    connection->setAbortTransport({});
+    if (connection->superseded()) {
+        closeReason = "superseded";
+    }
     log::info("agent_control_end device_id={} reason={} transport={} duration_ms={}", device.id, closeReason, nativeCloseCauseName(socket.closeCause.load()),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
     // Complete DB cleanup while retaining the closed controlConnections slot so a

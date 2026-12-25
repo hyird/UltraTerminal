@@ -32,7 +32,7 @@ class DesktopFrameFlow {
     static constexpr std::uint32_t kMinimumFramesPerSecond = 5, kMaximumFramesPerSecond = 60;
     static constexpr std::uint32_t kMinimumVideoBitrate = 64000, kMaximumVideoBitrate = 100000000;
     static constexpr std::uint32_t kTargetVideoBitrate = 16000000;
-    static constexpr std::uint32_t kLegacyMaximumInFlightFrames = 16;
+    static constexpr std::uint32_t kDefaultMaximumInFlightFrames = 16;
     // Public-internet recommended target bitrate by resolution:
     // <=720p: 8 Mbps, 1080p: 16 Mbps, 1440p: 24 Mbps, 4K: 32 Mbps.
     static std::uint32_t targetBitrateForGeometry(std::uint32_t width, std::uint32_t height) noexcept {
@@ -77,6 +77,7 @@ class DesktopFrameFlow {
         return true;
     }
     void reset(std::uint64_t generation) {
+        const bool preserveLink = generation_ != 0;
         generation_ = generation;
         pending_.clear();
         pendingBytes_ = 0;
@@ -84,15 +85,17 @@ class DesktopFrameFlow {
         lastContentFrame_ = 0;
         lastAcknowledgedAt_ = {};
         baseline_.reset();
-        unloadedTransit_.reset();
-        deliveryBytesPerSecond_ = 0;
+        if (!preserveLink) {
+            unloadedTransit_.reset();
+            deliveryBytesPerSecond_ = 0;
+        }
         resetDeliveryWindow();
         backoffAfterFrame_ = 0;
         cleanProbeSeconds_ = 0;
         probingAboveCeiling_ = false;
         videoFrameBytes_ = 0;
         videoPacingActive_ = false;
-        clientFrameLimit_ = kLegacyMaximumInFlightFrames;
+        clientFrameLimit_ = kDefaultMaximumInFlightFrames;
         receiverFrameRate_ = kMaximumFramesPerSecond;
         decodeMicroseconds_ = 0;
         congestionSamples_ = 0;
@@ -235,7 +238,10 @@ class DesktopFrameFlow {
         const bool ageStalledFlight = ordinaryDelivery && ordinaryFlightBytes >= minimumCapacityBytes &&
                                       transit > maximumFrameAge() && pending_.size() >= 2;
         const bool byteSaturated = ordinaryFlightBytes >= pathBytes || ageStalledFlight;
-        const bool validDelivery = ordinaryDelivery && !background_ && !background && decodeMicroseconds <= 25000 && queueDepth <= 2;
+        const bool retransmitBurstDelivery = byteSaturated && decodeMicroseconds <= 15000 && queueDepth <= 8 &&
+                                             transit > pathDelay() + std::chrono::milliseconds(25);
+        const bool validDelivery = ordinaryDelivery && !background_ && !background && decodeMicroseconds <= 25000 &&
+                                   (queueDepth <= 2 || retransmitBurstDelivery);
         if (validDelivery) {
             const auto sinceLastAck = lastAcknowledgedAt_ != Clock::time_point{}
                                           ? std::chrono::duration_cast<std::chrono::microseconds>(now - lastAcknowledgedAt_)
@@ -299,14 +305,20 @@ class DesktopFrameFlow {
         // Display/compositor jitter adds ACK delay without saturating the path.
         // Require an ordinary byte-saturated flight before reducing bitrate;
         // frame/byte credit and frame age still bound unsaturated delayed work.
-        const bool networkPressure = ordinaryDelivery && byteSaturated && transit > pathDelay() + std::chrono::milliseconds(50);
+        const bool rawNetworkPressure = ordinaryDelivery && byteSaturated && transit > pathDelay() + std::chrono::milliseconds(50);
         // A severe queue stall past maximumFrameAge indicates genuine link
         // collapse or packet-loss recovery; back off immediately instead of
         // waiting for three consecutive stalled ACKs. Ignore marginal single-ACK
         // jitter on small flights so one packet retransmit does not halve bitrate.
-        const bool severeStall = networkPressure &&
+        const bool severeStall = rawNetworkPressure &&
                                  (transit > maximumFrameAge() + std::chrono::milliseconds(100) ||
                                   (transit > maximumFrameAge() && ordinaryFlightBytes >= std::max<std::uint64_t>(64 * 1024, pathBytes)));
+        const bool highRttSingleRetransmit = !severeStall &&
+                                             pathDelay() >= std::chrono::milliseconds(80) &&
+                                             transit <= pathDelay() * 2 + std::chrono::milliseconds(25) &&
+                                             deliveryBytesPerSecond_ > 0 &&
+                                             deliveryBytesPerSecond_ * 8 * 10 >= static_cast<std::uint64_t>(rate_.bitrate) * 8;
+        const bool networkPressure = rawNetworkPressure && !highRttSingleRetransmit;
         // Browser WebCodecs keeps up to 4 frames in its decode pipeline. Only
         // sustained backlog (>= 4 frames across 6 ACKs) or slow decoding reduces FPS.
         queueBacklogSamples_ = queueDepth >= 4 ? std::min(6u, queueBacklogSamples_ + 1) : 0;
@@ -490,7 +502,7 @@ class DesktopFrameFlow {
         return std::clamp(measured, std::chrono::microseconds(1000), std::chrono::microseconds(2000000));
     }
     void setReceiver(bool background, std::uint32_t capacity) {
-        clientFrameLimit_ = capacity ? capacity : kLegacyMaximumInFlightFrames;
+        clientFrameLimit_ = capacity ? capacity : kDefaultMaximumInFlightFrames;
         if (background != background_) {
             congestionSamples_ = 0;
             queueBacklogSamples_ = 0;
@@ -523,7 +535,7 @@ class DesktopFrameFlow {
                                                                                   : rate_.framesPerSecond;
     }
     Rate rate_;
-    std::uint32_t width_ = 1920, height_ = 1080, clientFrameLimit_ = kLegacyMaximumInFlightFrames;
+    std::uint32_t width_ = 1920, height_ = 1080, clientFrameLimit_ = kDefaultMaximumInFlightFrames;
     std::uint32_t receiverFrameRate_ = kMaximumFramesPerSecond;
     std::uint64_t generation_ = 0, acknowledged_ = 0, lastSent_ = 0, backoffAfterFrame_ = 0;
     std::uint64_t lastContentFrame_ = 0;

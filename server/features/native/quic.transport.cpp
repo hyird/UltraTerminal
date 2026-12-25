@@ -54,8 +54,17 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
         socket.open(endpoint.protocol());
         {
             asio::error_code bufferError;
-            socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
-            socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+            socket.set_option(asio::socket_base::send_buffer_size(4 * 1024 * 1024), bufferError);
+            if (bufferError) {
+                bufferError.clear();
+                socket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), bufferError);
+            }
+            bufferError.clear();
+            socket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), bufferError);
+            if (bufferError) {
+                bufferError.clear();
+                socket.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), bufferError);
+            }
         }
         socket.bind(endpoint);
         socket.non_blocking(true);
@@ -144,6 +153,8 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
                 SSL_set_event_handling_mode(connection_.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
                 throw std::runtime_error("Cannot configure nonblocking QUIC stream");
             }
+            (void)SSL_set_feature_request_uint(connection_.get(), SSL_VALUE_QUIC_IDLE_TIMEOUT, 90000);
+            ERR_clear_error();
             std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> addr(BIO_ADDR_new(), BIO_ADDR_free);
             if (addr) {
                 bool gotPeer = false;
@@ -165,6 +176,7 @@ struct QuicListener::State : std::enable_shared_from_this<State> {
             owner_->addConnection(connection_.get());
         }
         std::string remoteAddress() const override { return peerAddress_; }
+        bool isQuic() const noexcept override { return true; }
         ~Stream() override {
             abortConnection();
             owner_->removeConnection(connection_.get());

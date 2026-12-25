@@ -19,7 +19,6 @@ struct DeviceOnlineState {
 };
 using DeviceOnlineStates = std::unordered_map<std::string, DeviceOnlineState>;
 struct DeviceSessionCapabilities {
-    bool inputSupported = false;
     bool requestedSupported = false;
 };
 struct DeviceRestartCapability {

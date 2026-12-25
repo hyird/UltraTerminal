@@ -10,6 +10,7 @@
 #include <asio/ssl.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -20,10 +21,45 @@
 #include <openssl/ssl.h>
 #include <ruvia/asio_bridge.h>
 
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#elif defined(_WIN32)
+#include <mstcpip.h>
+#endif
+
 #include "deadline.runtime.h"
 #include "ultraterimal/protocol/stream.protocol.h"
 
 namespace ultraterimal::agent {
+namespace {
+void configureTcpSocket(asio::ip::tcp::socket& socket) noexcept {
+    asio::error_code optionError;
+    socket.set_option(asio::ip::tcp::no_delay(true), optionError);
+    socket.set_option(asio::socket_base::keep_alive(true), optionError);
+    const auto handle = socket.native_handle();
+#ifdef __linux__
+    constexpr char kBbr[] = "bbr";
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_CONGESTION, kBbr, sizeof(kBbr) - 1);
+    const int keepIdle = 20;
+    const int keepInterval = 10;
+    const int keepCount = 3;
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
+    (void)::setsockopt(handle, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+#elif defined(_WIN32)
+    tcp_keepalive keepAlive{};
+    keepAlive.onoff = 1;
+    keepAlive.keepalivetime = 20000;
+    keepAlive.keepaliveinterval = 10000;
+    DWORD returned = 0;
+    (void)::WSAIoctl(handle, SIO_KEEPALIVE_VALS, &keepAlive, sizeof(keepAlive), nullptr, 0, &returned, nullptr, nullptr);
+#else
+    (void)handle;
+#endif
+}
+} // namespace
 struct TlsTransport::State : std::enable_shared_from_this<State> {
     static constexpr std::size_t kCoalesceThreshold = 16384;
     ConnectionConfig config;
@@ -95,7 +131,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
             if (self->cancelled) {
                 throw std::runtime_error("Native TLS connect cancelled");
             }
-            self->stream.next_layer().set_option(asio::ip::tcp::no_delay(true));
+            configureTcpSocket(self->stream.next_layer());
             co_await self->stream.async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
             const unsigned char* selected = nullptr;
             unsigned length = 0;
@@ -125,7 +161,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
             if (now >= deadline) {
                 throw asio::system_error(asio::error::operation_aborted);
             }
-            self->writeDeadline.armAt(std::min(deadline, now + std::chrono::seconds(10)), [self] { self->cancel(); });
+            self->writeDeadline.armAt(std::min(deadline, now + std::chrono::seconds(15)), [self] { self->cancel(); });
             const auto written = co_await self->stream.async_write_some(
                 std::span<const asio::const_buffer>(remaining.data() + index, bufferCount - index),
                 asio::use_awaitable);
@@ -197,7 +233,7 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
             }
             // An idle channel has no record deadline until its first header byte.
             if (!waitForRecord || received != 0) {
-                self->readDeadline.armAt(std::min(deadline, now + std::chrono::seconds(10)), [self] { self->cancel(); });
+                self->readDeadline.armAt(std::min(deadline, now + std::chrono::seconds(15)), [self] { self->cancel(); });
             }
             const auto count = co_await self->stream.async_read_some(buffer + received, asio::use_awaitable);
             self->readDeadline.disarm();
@@ -213,16 +249,29 @@ struct TlsTransport::State : std::enable_shared_from_this<State> {
         }
         self->reading = true;
         try {
-            protocol::StreamHeader header{};
-            co_await readPart(self, asio::buffer(header), true);
-            const auto length = protocol::decodeStreamHeader(header, self->maximum);
-            if (!length) {
-                throw std::runtime_error("Invalid native TLS record length");
+            for (;;) {
+                protocol::StreamHeader header{};
+                co_await readPart(self, asio::buffer(header), true);
+                const auto decoded = protocol::decodeStreamHeader(header, self->maximum);
+                if (!decoded) {
+                    throw std::runtime_error("Invalid native TLS record length");
+                }
+                if (decoded->keepalive) {
+                    continue;
+                }
+                std::string bytes(decoded->bodyBytes, '\0');
+                co_await readPart(self, asio::buffer(bytes), false);
+                if (decoded->padded) {
+                    const auto payloadSize = protocol::validatePaddedStreamPayloadSize(std::as_bytes(std::span(bytes)), self->maximum);
+                    if (!payloadSize) {
+                        throw std::runtime_error("Invalid native TLS padded record");
+                    }
+                    bytes.erase(0, protocol::kStreamPadLengthBytes);
+                    bytes.resize(*payloadSize);
+                }
+                self->reading = false;
+                co_return bytes;
             }
-            std::string bytes(*length, '\0');
-            co_await readPart(self, asio::buffer(bytes), false);
-            self->reading = false;
-            co_return bytes;
         } catch (...) {
             self->reading = false;
             self->cancel();

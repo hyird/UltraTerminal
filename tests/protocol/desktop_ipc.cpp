@@ -34,10 +34,6 @@ int main() {
         protocol::DesktopPipeValidator writable({"session", 7, true, protocol::DesktopPipeSource::kService});
         auto writableStart = start;
         writableStart.mutable_desktop_start()->set_write_control(true);
-        require(!writable.accept(writableStart)); // Missing negotiated input contract.
-        writableStart.mutable_desktop_start()->set_desktop_input_contract(1);
-        require(!writable.accept(writableStart)); // Old Workers must not silently accept v1.
-        writableStart.mutable_desktop_start()->set_desktop_input_contract(2);
         require(writable.accept(writableStart).has_value());
         auto browserProbe = message(2, "input");
         browserProbe.mutable_desktop_probe()->set_nonce(2);
@@ -101,13 +97,23 @@ int main() {
         auto badVideoAudio = message(6, "video");
         badVideoAudio.mutable_audio_frame()->set_data("opus");
         require(!desktop.accept(badVideoAudio));
+        auto report = message(6, "input");
+        auto* sample = report.mutable_desktop_pipeline_report()->add_samples();
+        sample->set_generation(1);
+        sample->set_frame_id(1);
+        sample->set_source(wire::DesktopPipelineSample::DESKTOP_WORKER);
+        require(desktop.accept(report).has_value());
+        auto misplacedReport = message(7, "video");
+        *misplacedReport.mutable_desktop_pipeline_report() = report.desktop_pipeline_report();
+        require(!desktop.accept(misplacedReport));
+        require(!service.accept(report));
         auto audioControl = message(4, "input");
         audioControl.mutable_audio_control()->set_enabled(true);
         require(service.accept(audioControl).has_value());
-        auto stop = message(6);
+        auto stop = message(7);
         stop.mutable_session_close()->set_reason("completed");
         require(desktop.accept(stop).has_value());
-        cursor.set_sequence(7);
+        cursor.set_sequence(8);
         require(!desktop.accept(cursor));
         protocol::DesktopPipeValidator failed({"session", 7, false, protocol::DesktopPipeSource::kDesktop});
         auto error = message(1);

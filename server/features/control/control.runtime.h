@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -30,6 +31,10 @@ class ControlConnection {
     bool enqueue(wire::Envelope message);
     ruvia::task<std::optional<std::string>> receive(ruvia::stop_token stop);
     void close();
+    void setAbortTransport(std::function<void()> abort) noexcept;
+    bool superseded() const noexcept { return superseded_; }
+    ruvia::task<bool> supersedeAndWait(std::chrono::milliseconds timeout);
+    void notifyRetired() noexcept;
     ruvia::task<std::optional<wire::WindowsLoginResult>> windowsLogin(wire::WindowsLoginRequest request);
     bool windowsLoginReply(const wire::WindowsLoginResult& result);
     bool enqueueRestart(wire::WindowsRestartRequest request);
@@ -103,8 +108,12 @@ class ControlConnection {
     PendingRequests<wire::ExecCommandResult> execPending_;
     PendingRequests<wire::DesktopActionResult> desktopActionPending_;
     std::deque<std::string> sentRestartOperations_;
+    std::function<void()> abortTransport_;
+    std::optional<Mailbox<bool>::Reply> retiredWaiter_;
     Mailbox<std::string> queue_;
     std::uint64_t sequence_ = 1; // WELCOME uses sequence 1 before the writer starts sending.
     std::size_t queuedBytes_ = 0;
+    bool superseded_ = false;
+    bool retired_ = false;
 };
 } // namespace ultraterimal::server

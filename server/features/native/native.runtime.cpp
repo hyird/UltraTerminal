@@ -97,6 +97,8 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     std::shared_ptr<HandshakeTracker> handshaking;
     std::string peerAddress;
     std::size_t maximum = protocol::kMaximumNativeHandshakeBytes;
+    std::chrono::milliseconds keepaliveInterval{15000};
+    bool sessionChannel = false;
     bool stopped = false;
 
     NativePeer(ruvia::event_loop_ref owner, std::unique_ptr<NativeStream> transport, std::shared_ptr<std::atomic<std::size_t>> receiveBudget, std::shared_ptr<HandshakeTracker> handshakeTracker, std::string peerIp)
@@ -134,8 +136,8 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
         channel->closeQueues();
         stream->cancel();
     }
-    void arm(ruvia::worker_timer_registration& timer, NativeCloseCause cause) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    void arm(ruvia::worker_timer_registration& timer, NativeCloseCause cause, std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         if (!timer.schedule(loop.worker(), deadline, [self = shared_from_this(), cause](ruvia::worker_timer_status status) noexcept {
                 if (status == ruvia::worker_timer_status::expired) {
                     self->channel->recordCloseCause(cause);
@@ -145,26 +147,94 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
             throw std::runtime_error("Native worker stopping");
         }
     }
-    asio::awaitable<std::shared_ptr<NativePayload>> readRecord() {
-        protocol::StreamHeader header{};
-        co_await stream->read(header);
-        const auto size = protocol::decodeStreamHeader(header, maximum);
-        if (!size) {
-            throw std::runtime_error("Native record exceeds limit");
+    asio::awaitable<void> readChunked(std::span<std::byte> bytes, std::chrono::steady_clock::time_point deadline) {
+        constexpr std::size_t kChunkBytes = 64 * 1024;
+        while (!bytes.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                channel->recordCloseCause(NativeCloseCause::kReadTimeout);
+                stop();
+                throw std::runtime_error("Native read exceeded its deadline");
+            }
+            const auto step = std::min(kChunkBytes, bytes.size());
+            const auto stall = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(deadline, now + std::chrono::seconds(15)) - now);
+            arm(readDeadline, NativeCloseCause::kReadTimeout, std::max(std::chrono::milliseconds(1), stall));
+            co_await stream->read(bytes.first(step));
+            readDeadline.cancel();
+            bytes = bytes.subspan(step);
         }
-        auto payload = std::make_shared<NativePayload>(*size, budget);
-        arm(readDeadline, NativeCloseCause::kReadTimeout);
-        co_await stream->read(std::as_writable_bytes(std::span(payload->bytes)));
-        readDeadline.cancel();
-        co_return payload;
+    }
+    asio::awaitable<void> writeChunked(std::span<const std::byte> bytes, std::chrono::steady_clock::time_point deadline) {
+        constexpr std::size_t kChunkBytes = 64 * 1024;
+        while (!bytes.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                channel->recordCloseCause(NativeCloseCause::kWriteTimeout);
+                stop();
+                throw std::runtime_error("Native write exceeded its deadline");
+            }
+            const auto step = std::min(kChunkBytes, bytes.size());
+            const auto stall = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(deadline, now + std::chrono::seconds(15)) - now);
+            arm(writeDeadline, NativeCloseCause::kWriteTimeout, std::max(std::chrono::milliseconds(1), stall));
+            co_await stream->write(bytes.first(step));
+            writeDeadline.cancel();
+            bytes = bytes.subspan(step);
+        }
+    }
+    asio::awaitable<std::shared_ptr<NativePayload>> readRecord() {
+        for (;;) {
+            protocol::StreamHeader header{};
+            co_await stream->read(header);
+            const auto decoded = protocol::decodeStreamHeader(header, maximum);
+            if (!decoded) {
+                throw std::runtime_error("Native record exceeds limit");
+            }
+            if (decoded->keepalive) {
+                continue;
+            }
+            auto payload = std::make_shared<NativePayload>(decoded->bodyBytes, budget);
+            co_await readChunked(std::as_writable_bytes(std::span(payload->bytes)), std::chrono::steady_clock::now() + std::chrono::seconds(60));
+            if (decoded->padded) {
+                const auto payloadSize = protocol::validatePaddedStreamPayloadSize(std::as_bytes(std::span(payload->bytes)), maximum);
+                if (!payloadSize) {
+                    throw std::runtime_error("Invalid native padded record");
+                }
+                payload->bytes.erase(0, protocol::kStreamPadLengthBytes);
+                payload->bytes.resize(*payloadSize);
+            }
+            co_return payload;
+        }
     }
     asio::awaitable<void> writeRecord(std::string_view bytes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        const std::size_t pad = (sessionChannel && stream->isQuic()) ? protocol::quicDropWindowPadBytes(bytes.size()) : 0;
+        if (pad > 0) {
+            auto padded = protocol::encodePaddedStreamRecord(bytes, pad, maximum);
+            if (!padded) {
+                throw std::runtime_error("Native padded write exceeds limit");
+            }
+            co_await writeChunked(std::as_bytes(std::span(*padded)), deadline);
+            co_return;
+        }
         const auto header = protocol::encodeStreamHeader(bytes.size(), maximum);
         if (!header) {
             throw std::runtime_error("Native write exceeds limit");
         }
-        arm(writeDeadline, NativeCloseCause::kWriteTimeout);
-        co_await stream->writeRecord(*header, std::as_bytes(std::span(bytes)));
+        constexpr std::size_t kChunkBytes = 64 * 1024;
+        if (header->size() + bytes.size() <= kChunkBytes) {
+            arm(writeDeadline, NativeCloseCause::kWriteTimeout, std::chrono::seconds(15));
+            co_await stream->writeRecord(*header, std::as_bytes(std::span(bytes)));
+            writeDeadline.cancel();
+            co_return;
+        }
+        arm(writeDeadline, NativeCloseCause::kWriteTimeout, std::chrono::seconds(15));
+        co_await stream->write(*header);
+        writeDeadline.cancel();
+        co_await writeChunked(std::as_bytes(std::span(bytes)), deadline);
+    }
+    asio::awaitable<void> writeKeepalive() {
+        arm(writeDeadline, NativeCloseCause::kWriteTimeout, std::chrono::seconds(15));
+        co_await stream->write(protocol::kKeepaliveStreamHeader);
         writeDeadline.cancel();
     }
     asio::awaitable<void> read() {
@@ -191,7 +261,13 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     asio::awaitable<void> write() {
         try {
             while (!stopped) {
-                auto result = co_await ruvia::as_awaitable(channel->outgoing.receive());
+                auto result = sessionChannel
+                                  ? co_await ruvia::as_awaitable(channel->outgoing.receive({.timeout_ = keepaliveInterval}))
+                                  : co_await ruvia::as_awaitable(channel->outgoing.receive());
+                if (sessionChannel && result.status() == ruvia::wait_status::timed_out) {
+                    co_await writeKeepalive();
+                    continue;
+                }
                 if (!result.has_value()) {
                     break;
                 }
@@ -213,6 +289,7 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
     static asio::awaitable<void> run(std::shared_ptr<NativePeer> self, std::uint64_t peerId) {
         bool handshaken = false;
         try {
+            self->keepaliveInterval = std::chrono::milliseconds(12000 + static_cast<long long>((peerId * 997u) % 6001u));
             self->bind();
             self->arm(self->authDeadline, NativeCloseCause::kAuthorizationTimeout);
             co_await self->stream->handshake();
@@ -269,6 +346,8 @@ struct NativePeer : std::enable_shared_from_this<NativePeer> {
                 co_await self->stream->close();
                 co_return;
             }
+            // Keep CONTROL and AGENT_UPDATE plain-framed so 1.0.80 Agents can connect and self-update.
+            self->sessionChannel = purpose != wire::NativeConnect::CONTROL && purpose != wire::NativeConnect::AGENT_UPDATE;
             self->maximum = purpose == wire::NativeConnect::CONTROL            ? protocol::kMaximumControlBytes
                             : purpose == wire::NativeConnect::FILE_TRANSFER    ? protocol::kMaximumFileTransferFrameBytes
                             : purpose == wire::NativeConnect::DESKTOP_SNAPSHOT ? protocol::kMaximumSnapshotBytes + 4096

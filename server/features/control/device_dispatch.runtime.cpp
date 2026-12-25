@@ -192,15 +192,14 @@ ruvia::task<DispatchResult<void>> enqueueDeviceRestart(const ruvia::worker_ref& 
         return accepted(connection.enqueueRestart(std::move(request)));
     });
 }
-ruvia::task<DispatchResult<DeviceSessionCapabilities>> queryDeviceSessionCapabilities(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::SessionKind kind, std::uint32_t inputContract) {
-    return callOnWebWorker<DeviceSessionCapabilities>(caller, local, resolveWebWorker(deviceId), [deviceId, kind, inputContract](ServerRuntime& runtime) {
+ruvia::task<DispatchResult<DeviceSessionCapabilities>> queryDeviceSessionCapabilities(const ruvia::worker_ref& caller, ServerRuntime& local, const std::string& deviceId, wire::SessionKind kind) {
+    return callOnWebWorker<DeviceSessionCapabilities>(caller, local, resolveWebWorker(deviceId), [deviceId, kind](ServerRuntime& runtime) {
         const auto connection = readyConnection(runtime, deviceId);
         if (!connection) {
             return DeviceSessionCapabilities{};
         }
         const auto& caps = (*connection)->capabilities;
         return DeviceSessionCapabilities{
-            .inputSupported = inputContract != 0 && caps.desktop_input_contract() == inputContract,
             .requestedSupported = kind == wire::DESKTOP ? caps.capture_available() : kind == wire::SSH && caps.terminal()};
     });
 }

@@ -133,7 +133,6 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(tl::e
         configuration.set_codec(encoded->codec);
         configuration.set_width(width);
         configuration.set_height(height);
-        configuration.set_desktop_optimization_contract(2);
         configuration.set_continuous_frames(continuousFrames);
         *configuration.mutable_session_capabilities() = protocol::desktopSessionCapabilities(serverDesktopAudio, cachedCustomModeSupported);
         for (const auto& mode : cachedDisplayModes) {
@@ -147,17 +146,15 @@ std::optional<DesktopVideoUpdate> DesktopVideoWorker::finalizeEncodedFrame(tl::e
     update.frame.set_key_frame(encoded->keyFrame);
     update.frame.set_repeated(repeated);
     update.frame.set_timestamp_microseconds(encoded->timestampMicroseconds);
-    update.frame.set_encode_microseconds(std::max(1u, DesktopVideoStages::microseconds(encodeStarted, VideoClock::now())));
+    const auto encodeUs = std::max(1u, DesktopVideoStages::microseconds(encodeStarted, VideoClock::now()));
     update.frame.set_hardware_encoding(encoder->hardware());
     update.frame.set_gpu_encoding(gpuEncoded);
     update.frame.set_target_frames_per_second(rate.framesPerSecond);
     update.frame.set_target_bitrate(rate.bitrate);
     stages.sourceAge = sourceAge(lastPresentTicks);
-    stages.videoEncode = update.frame.encode_microseconds();
-    update.productionMicroseconds = std::max(update.frame.encode_microseconds(), stages.productionMicroseconds());
-    if (optimizationV2) {
-        writeStages(*update.frame.mutable_stage_timing(), stages);
-    }
+    stages.videoEncode = encodeUs;
+    update.productionMicroseconds = std::max(encodeUs, stages.productionMicroseconds());
+    writeStages(*update.frame.mutable_stage_timing(), stages);
     ++diagnostics.encodedFrames;
     return update;
 }
@@ -221,7 +218,6 @@ PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred,
         step.retryAt = std::max(recovery.nextAttempt(), wakeAt);
         step.diagnostics = diagnostics;
         step.baselineRequired = !encoder;
-        step.activeV2 = optimizationV2;
         return step;
     };
     return finishStep(finalizeEncodedFrame(std::move(encoded), std::move(deferred.update), *retained,
@@ -230,7 +226,7 @@ PreparedVideoStep DesktopVideoWorker::encodeDeferred(DeferredCpuEncode deferred,
 }
 PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refresh, bool reset, DesktopFrameFlow::Rate rate,
                                               std::uint32_t flowWidth, std::uint32_t flowHeight, bool allowEncode,
-                                              const wire::DesktopVideoCapabilities& capabilities, bool requestedV2,
+                                              const wire::DesktopVideoCapabilities& capabilities,
                                               bool requestedContinuous, std::uint64_t revision, DesktopVideoStages stages,
                                               std::chrono::steady_clock::time_point computeStarted,
                                               std::optional<PrefetchedCapture> prefetched) {
@@ -248,7 +244,6 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
         step.geometryChanged = geometryChanged;
         step.diagnostics = diagnostics;
         step.baselineRequired = !encoder;
-        step.activeV2 = optimizationV2;
         return step;
     };
     try {
@@ -269,7 +264,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             diagnostics.usingIddPixels = capture->usingIddPixels();
         }
         (void)capabilities;
-        const bool configurationChanged = requestedV2 != optimizationV2 || requestedContinuous != continuousFrames;
+        const bool configurationChanged = requestedContinuous != continuousFrames;
         refresh = refresh || configurationChanged;
         CaptureTiming timing;
         std::optional<CapturedFrame> pixels;
@@ -373,7 +368,6 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             configuredCaptureEpoch = source.captureEpoch;
             configuredLeft = source.desktopLeft;
             configuredTop = source.desktopTop;
-            optimizationV2 = requestedV2;
             continuousFrames = requestedContinuous;
             beginGeneration();
         }
@@ -433,7 +427,6 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             step.deferredEncode = std::move(deferred);
             step.diagnostics = diagnostics;
             step.baselineRequired = false;
-            step.activeV2 = optimizationV2;
             return step;
         }
         encoder->setRate(rate.framesPerSecond, rate.bitrate);

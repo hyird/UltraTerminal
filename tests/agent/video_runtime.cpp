@@ -62,7 +62,7 @@ struct DisplayRestore {
     }
 };
 void decode(const agent::DesktopVideoUpdate& update, const wire::VideoConfig& config) {
-    require(update.frame.encode_microseconds() > 0, "Successful desktop frame omitted encoding duration");
+    require(update.frame.stage_timing().video_encode_microseconds() > 0, "Successful desktop frame omitted encoding duration");
     ISVCDecoder* decoder = nullptr;
     require(WelsCreateDecoder(&decoder) == 0 && decoder, "Cannot create video verifier");
     struct Owner {
@@ -87,12 +87,7 @@ void decode(const agent::DesktopVideoUpdate& update, const wire::VideoConfig& co
     require(information.UsrData.sSystemBuffer.iWidth == static_cast<int>(config.width()) && information.UsrData.sSystemBuffer.iHeight == static_cast<int>(config.height()), "Desktop dimensions changed in encoding");
     require(information.uiOutYuvTimeStamp == update.frame.timestamp_microseconds(), "Desktop presentation timestamp changed");
 }
-asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_timer& pulse, unsigned& ticks, bool changeResolution, bool optimization) {
-    if (optimization) {
-        wire::DesktopVideoCapabilities capabilities;
-        capabilities.set_desktop_optimization_contract(2);
-        video.capabilities(capabilities);
-    }
+asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_timer& pulse, unsigned& ticks, bool changeResolution) {
     std::optional<agent::DesktopVideoUpdate> first;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!first && std::chrono::steady_clock::now() < deadline) {
@@ -113,25 +108,24 @@ asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_tim
               << " outputPresent=" << first->sourcePresentTicks << '\n';
     // DXGI may return an initial image without a new present timestamp. It is
     // a real acquired snapshot/decoded baseline, not a fabricated pixel event.
-    // Old private VIDEO updates count production, not owner publication.
-    const bool initialSnapshot = optimization && first->sourcePresentTicks == 0 && diagnostics.lastAcquirePresentTicks == 0 && diagnostics.cursorOnlyUpdates >= 1;
+    const bool initialSnapshot = first->sourcePresentTicks == 0 && diagnostics.lastAcquirePresentTicks == 0 && diagnostics.cursorOnlyUpdates >= 1;
     require(diagnostics.captureCalls >= diagnostics.pixelUpdates && (diagnostics.pixelUpdates >= 1 || initialSnapshot), "Capture diagnostics lost the first source update/snapshot");
     require(diagnostics.captureCalls >= diagnostics.returnedSnapshots && diagnostics.returnedSnapshots >= 1 && diagnostics.lastAcquireEpoch != 0 && diagnostics.lastAcquireSerial != 0,
             "First baseline lacked an actual retained Acquire identity");
-    require(diagnostics.publishedVideoFrames == 1 && diagnostics.encodedFrames == diagnostics.publishedVideoFrames + diagnostics.rejectedPrivateVideoFrames && (optimization || diagnostics.encodedFrames == 1),
+    require(diagnostics.publishedVideoFrames == 1 && diagnostics.encodedFrames == diagnostics.publishedVideoFrames + diagnostics.rejectedPrivateVideoFrames,
             "First publication lost private/committed VIDEO accounting");
     require(diagnostics.lastJobRevision == diagnostics.ownerRevision, "First baseline used a rejected job revision");
     require(diagnostics.pixelCaptureGaps <= diagnostics.pixelUpdates && diagnostics.pixelCaptureGapsGe45ms <= diagnostics.pixelCaptureGaps,
             "Pixel-capture interval diagnostics exceed the actual updates");
     require(first->cursor.has_value(), "Missing initial cursor snapshot");
-    require(first->configuration->desktop_optimization_contract() == 2 && first->frame.has_stage_timing() == optimization, "Support declaration or exact optimization gate mismatch");
-    if (optimization) {
+    require(first->frame.has_stage_timing(), "Actual first frame omitted stage_timing");
+    {
         const auto& stages = first->frame.stage_timing();
         require(stages.has_worker_queue_microseconds() && stages.has_acquire_wait_microseconds() && stages.has_source_age_microseconds() == (first->sourcePresentTicks != 0) && stages.has_pacing_credit_wait_microseconds() && stages.has_video_encode_microseconds(), "Actual first frame omitted executed stages");
     }
     require(ticks > 0, "Capture/encoding blocked the Ruvia event loop");
     const auto configuration = *first->configuration;
-    protocol::DesktopChannelValidator validator({"runtime", "video", wire::DESKTOP_VIDEO, protocol::ChannelSource::kAgent, false, optimization ? 2u : 0u});
+    protocol::DesktopChannelValidator validator({"runtime", "video", wire::DESKTOP_VIDEO, protocol::ChannelSource::kAgent, false});
     wire::Envelope message;
     message.set_protocol_version(protocol::kVersion);
     message.set_session_id("runtime");
@@ -360,15 +354,13 @@ asio::awaitable<void> verify(agent::DesktopVideoRuntime& video, asio::steady_tim
 } // namespace
 int main(int argc, char** argv) {
     try {
-        bool changeResolution = false, optimization = false;
+        bool changeResolution = false;
         for (int index = 1; index < argc; ++index) {
             const auto option = std::string_view(argv[index]);
             if (option == "--resize") {
                 changeResolution = true;
-            } else if (option == "--optimization=v2") {
-                optimization = true;
             } else {
-                throw std::invalid_argument("Usage: agent-video-runtime-tests [--resize] [--optimization=v2]");
+                throw std::invalid_argument("Usage: agent-video-runtime-tests [--resize]");
             }
         }
         DisplayRestore displayRestore(changeResolution);
@@ -377,7 +369,7 @@ int main(int argc, char** argv) {
         const auto coreCount = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
         ruvia::blocking_pool blockingPool{{.thread_count_ = coreCount, .queue_capacity_ = std::max<std::size_t>(64u, coreCount * 16u)}};
         ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = &blockingPool});
-        agent::DesktopVideoRuntime video(attachment.loop(), blockingPool, 0, optimization ? 2 : 0);
+        agent::DesktopVideoRuntime video(attachment.loop(), blockingPool, 0);
         asio::steady_timer pulse(io);
         unsigned ticks = 0;
         bool finished = false;
@@ -392,7 +384,7 @@ int main(int argc, char** argv) {
         pulse.expires_after(std::chrono::milliseconds(1));
         pulse.async_wait(tick);
         std::exception_ptr failure;
-        asio::co_spawn(ruvia::asio_executor(attachment.loop()), verify(video, pulse, ticks, changeResolution, optimization), [&](std::exception_ptr error) {
+        asio::co_spawn(ruvia::asio_executor(attachment.loop()), verify(video, pulse, ticks, changeResolution), [&](std::exception_ptr error) {
             failure = error;
             finished = true;
             pulse.cancel();

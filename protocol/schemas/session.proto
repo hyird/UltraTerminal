@@ -14,9 +14,9 @@ import "schemas/windows.proto";
 enum SessionKind { SESSION_UNSPECIFIED = 0; DESKTOP = 1; reserved 2; reserved "VNC"; SSH = 3; }
 enum ChannelPurpose { CHANNEL_UNSPECIFIED = 0; reserved 1, 4; reserved "DEVICE_CONTROL", "VNC_STREAM"; DESKTOP_INPUT = 2; DESKTOP_VIDEO = 3; SSH_STREAM = 5; }
 message ChannelGrant { string channel_id = 1; ChannelPurpose purpose = 2; bytes ticket = 3; }
-message SessionOpen { SessionKind kind = 1; reserved 2, 3, 4; reserved "user_id", "operating_system_user"; bool write_control = 5; repeated ChannelGrant channels = 6; uint32 desktop_input_contract = 7; }
+message SessionOpen { SessionKind kind = 1; reserved 2, 3, 4, 7; reserved "user_id", "operating_system_user", "desktop_input_contract"; bool write_control = 5; repeated ChannelGrant channels = 6; }
 message ChannelOpen { ChannelPurpose purpose = 1; bytes ticket = 2; }
-message ChannelReady { ChannelPurpose purpose = 1; uint32 desktop_optimization_contract = 2; bool continuous_frames = 3; bool desktop_audio = 4; }
+message ChannelReady { reserved 2; reserved "desktop_optimization_contract"; ChannelPurpose purpose = 1; bool continuous_frames = 3; bool desktop_audio = 4; }
 message SessionClose { string reason = 1; }
 message SessionError { string code = 1; string message = 2; }
 

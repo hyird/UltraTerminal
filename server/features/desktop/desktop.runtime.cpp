@@ -173,34 +173,18 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     const auto admissionStarted = std::chrono::steady_clock::now();
     const auto slot = static_cast<std::size_t>(found - endpoints_.begin());
     const auto origin = originForSlot(slot);
-    if (!optimizationActive_ && message.has_video_frame() && message.video_frame().has_stage_timing()) {
-        close(DesktopCloseReason::kInvalidFrameState, origin);
-        co_return false;
-    }
     const auto valid = rawBytes.empty() ? sender->validator_.accept(message) : sender->validator_.acceptValidated(message);
     if (!valid) {
         close(validationReason(valid.error()), origin);
         co_return false;
     }
     if (message.has_video_config()) {
-        optimizationBarrier(message);
         diagnostics_.pipeline.generation(message.generation());
     }
     if (message.has_desktop_video_capabilities()) {
-        browserOptimizationRequest_ = message.desktop_video_capabilities().desktop_optimization_contract();
-        // Only the exact request permits the NEXT configuration to activate v2.
-        endpoints_[3]->validator_.setOptimizationContract(browserOptimizationRequest_ == 2 ? 2 : 0);
         endpoints_[3]->validator_.setContinuousFrames(message.desktop_video_capabilities().continuous_frames());
     }
     if (message.has_desktop_pipeline_report()) {
-        if (!optimizationActive_ && browserOptimizationRequest_ != 2) {
-            // Unnegotiated diagnostics never activate v2 or enter a peer queue.
-            diagnostics_.pipeline.dropped += message.desktop_pipeline_report().samples_size();
-            co_return true;
-        }
-        // Authenticated diagnostics can overtake config on the other stream.
-        // Keys become observable ONLY after a matching v2 config and frame;
-        // capability-missing/high-version frames never match buffered samples.
         diagnostics_.pipeline.report(message.desktop_pipeline_report());
         for (const auto& sample : message.desktop_pipeline_report().samples()) {
             if (sample.has_flow_sample() && sample.source() == wire::DesktopPipelineSample::DESKTOP_WORKER &&
@@ -216,7 +200,7 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     bool modified = false;
     if (message.has_quality_feedback() && message.quality_feedback().has_browser_timing()) {
         const auto& feedback = message.quality_feedback();
-        if (optimizationActive_ && !feedback.background() && diagnostics_.pipeline.known({feedback.displayed_generation(), feedback.displayed_frame()})) {
+        if (!feedback.background() && diagnostics_.pipeline.known({feedback.displayed_generation(), feedback.displayed_frame()})) {
             diagnostics_.pipeline.observe(feedback.browser_timing());
         }
         message.mutable_quality_feedback()->clear_browser_timing();
@@ -304,27 +288,28 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
         diagnostics_.latestGpuEncoding = false;
     }
     if (message.has_video_frame()) {
-        if (optimizationActive_) {
-            diagnostics_.pipeline.frame({message.generation(), message.frame_id()}, admittedAt);
-        }
+        diagnostics_.pipeline.frame({message.generation(), message.frame_id()}, admittedAt);
         const auto& video = message.video_frame();
         cadence_.frame(video.stage_timing(), admittedAt);
         cadence_.keyFrames += video.key_frame();
         cadence_.keyBytes += video.key_frame() ? videoDataSize : 0;
         cadence_.videoBytes += videoDataSize;
         cadence_.repeatedFrames += video.repeated();
-        if (optimizationActive_ && video.has_stage_timing()) {
+        if (video.has_stage_timing()) {
             diagnostics_.pipeline.observe(video.stage_timing());
         }
         diagnostics_.latestVideoFrame = message.frame_id();
-        diagnostics_.encoding.observe(video.encode_microseconds());
+        if (video.stage_timing().has_video_encode_microseconds()) {
+            const auto encodeUs = video.stage_timing().video_encode_microseconds();
+            diagnostics_.encoding.observe(encodeUs);
+            if (video.key_frame()) {
+                diagnostics_.latestKeyFrameEncodeMicroseconds = encodeUs;
+            }
+        }
         diagnostics_.latestHardwareEncoding = video.hardware_encoding();
         diagnostics_.latestGpuEncoding = video.gpu_encoding();
         diagnostics_.latestTargetFramesPerSecond = video.target_frames_per_second();
         diagnostics_.latestTargetBitrate = video.target_bitrate();
-        if (video.key_frame()) {
-            diagnostics_.latestKeyFrameEncodeMicroseconds = video.encode_microseconds();
-        }
     }
     if (message.has_quality_feedback()) {
         ++diagnostics_.feedbackMessages;
@@ -344,13 +329,6 @@ ruvia::task<bool> DesktopSession::forward(std::shared_ptr<DesktopEndpoint> sende
     cadence_.inputs += message.has_input_event();
     logCadence(admittedAt);
     co_return true;
-}
-void DesktopSession::optimizationBarrier(const wire::Envelope& message) {
-    agentOptimizationCapability_ = message.video_config().desktop_optimization_contract();
-    optimizationActive_ = browserOptimizationRequest_ == 2 && agentOptimizationCapability_ == 2;
-    // Both native and WSS ingress use these same authenticated endpoints.
-    endpoints_[0]->validator_.setOptimizationContract(optimizationActive_ ? 2 : 0);
-    endpoints_[1]->validator_.setOptimizationContract(optimizationActive_ ? 2 : 0);
 }
 DesktopWriteTiming DesktopSession::captureWriteTiming(const DesktopDelivery& delivery, std::chrono::steady_clock::duration elapsed) {
     return DesktopWriteTiming{
@@ -379,7 +357,7 @@ void DesktopSession::writeCompleted(const DesktopWriteTiming& timing) {
     if (timing.primaryVideo) {
         cadence_.begin(std::chrono::steady_clock::now());
         ++cadence_.written;
-        cadence_.writes.observePresent(micros(timing.elapsed));
+        cadence_.writes.observe(micros(timing.elapsed));
     }
 }
 void DesktopSession::logCadence(std::chrono::steady_clock::time_point now) {
@@ -426,9 +404,9 @@ void DesktopSession::logDiagnostics(std::string_view event) const {
     // Fixed names and numeric summaries only; stages overlap and are NOT summed.
     for (std::size_t index = 0; index < kDesktopStageNames.size(); ++index) {
         const auto stage = diagnostics_.pipeline.stages[index].summary();
-        batch.append("desktop_pipeline_stage session_id={} stage={} samples={} mean_us={} p95_us={} p99_us={} peak_us={} scope=local_only overlap=true end_to_end=false window_capacity=256 diagnostic_dropped={} pending_samples={} browser_requested_contract={} agent_capability_contract={} active_contract={}",
+        batch.append("desktop_pipeline_stage session_id={} stage={} samples={} mean_us={} p95_us={} p99_us={} peak_us={} scope=local_only overlap=true end_to_end=false window_capacity=256 diagnostic_dropped={} pending_samples={}",
                      identity_.sessionId, kDesktopStageNames[index], stage.samples, stage.meanMicroseconds, stage.p95Microseconds, stage.p99Microseconds, stage.maximumMicroseconds,
-                     diagnostics_.pipeline.dropped, diagnostics_.pipeline.pendingSamples(), browserOptimizationRequest_, agentOptimizationCapability_, optimizationActive_ ? 2 : 0);
+                     diagnostics_.pipeline.dropped, diagnostics_.pipeline.pendingSamples());
     }
     const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_).count();
     const auto encoding = diagnostics_.encoding.summary();

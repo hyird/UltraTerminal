@@ -50,6 +50,9 @@ int main() {
         require(accepted(true) && !accepted(false));
         response.set_device_id("bad\r\nidentity");
         require(!accepted(true));
+        response.set_device_id("d-1");
+        response.clear_credential();
+        require(accepted(false) && !accepted(true));
         std::cout << "Native authentication bounds, purpose and identity isolation passed\n";
         return 0;
     } catch (const std::exception& error) {

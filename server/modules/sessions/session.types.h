@@ -12,7 +12,6 @@ enum class SessionFailure { kInvalid,
                             kVerificationRequired,
                             kVerificationFailed,
                             kBusy,
-                            kIncompatible,
                             kUnavailable };
 enum class SessionEnd { kUser,
                         kAgentClosed,
@@ -25,8 +24,6 @@ struct SessionRequest {
     wire::SessionKind kind = wire::SESSION_UNSPECIFIED;
     bool writeControl = false;
     bool preempt = true;
-    std::uint32_t desktopInputContract = 0;
-    bool agentInputContractSupported = false;
     bool agentRequestedSupported = true;
     std::string loginHash;
     std::int64_t grantRevision = 0;

@@ -241,7 +241,6 @@ void verifyContinuousFrames() {
         config.mutable_video_config()->set_width(128);
         config.mutable_video_config()->set_height(64);
         config.mutable_video_config()->set_codec("avc1.42C01E");
-        config.mutable_video_config()->set_desktop_optimization_contract(2);
         config.mutable_video_config()->set_continuous_frames(continuous);
         require(validator.accept(config).has_value());
         auto frame = envelope(3);
@@ -252,7 +251,7 @@ void verifyContinuousFrames() {
         require(validator.accept(frame).has_value());
         return frame;
     };
-    DesktopChannelValidator video({"session", "video", wire::DESKTOP_VIDEO, ChannelSource::kAgent, true, 2});
+    DesktopChannelValidator video({"session", "video", wire::DESKTOP_VIDEO, ChannelSource::kAgent, true});
     video.setContinuousFrames(true);
     auto repeat = configure(video, true);
     repeat.set_sequence(4);
@@ -274,14 +273,136 @@ void verifyContinuousFrames() {
     repeat.mutable_video_frame()->set_repeated(false);
     repeat.mutable_video_frame()->set_timestamp_microseconds(50000);
     require(video.accept(repeat).has_value());
-    DesktopChannelValidator legacy({"session", "video", wire::DESKTOP_VIDEO, ChannelSource::kAgent, true, 2});
-    repeat = configure(legacy, true);
+    DesktopChannelValidator nonContinuous({"session", "video", wire::DESKTOP_VIDEO, ChannelSource::kAgent, true});
+    repeat = configure(nonContinuous, true);
     repeat.set_sequence(4);
     repeat.set_frame_id(2);
     repeat.set_base_frame_id(1);
     repeat.mutable_video_frame()->set_repeated(true);
     repeat.mutable_video_frame()->set_timestamp_microseconds(16667);
-    require(rejected(legacy.accept(repeat), DesktopMessageError::kFrameState));
+    require(rejected(nonContinuous.accept(repeat), DesktopMessageError::kFrameState));
+    nonContinuous.setContinuousFrames(true);
+    require(rejected(nonContinuous.accept(repeat), DesktopMessageError::kFrameState));
+    auto nextConfig = envelope(4);
+    nextConfig.set_generation(2);
+    nextConfig.mutable_video_config()->set_width(128);
+    nextConfig.mutable_video_config()->set_height(64);
+    nextConfig.mutable_video_config()->set_codec("avc1.42C01E");
+    nextConfig.mutable_video_config()->set_continuous_frames(true);
+    require(nonContinuous.accept(nextConfig).has_value());
+    auto nextKey = envelope(5);
+    nextKey.set_generation(2);
+    nextKey.set_frame_id(1);
+    nextKey.mutable_video_frame()->set_key_frame(true);
+    nextKey.mutable_video_frame()->set_data("key");
+    nextKey.mutable_video_frame()->set_timestamp_microseconds(1000);
+    require(nonContinuous.accept(nextKey).has_value());
+    repeat.set_sequence(6);
+    repeat.set_generation(2);
+    repeat.set_frame_id(2);
+    repeat.set_base_frame_id(1);
+    require(nonContinuous.accept(repeat).has_value());
+    nonContinuous.setContinuousFrames(false);
+    repeat.set_sequence(7);
+    repeat.set_frame_id(3);
+    repeat.mutable_video_frame()->set_timestamp_microseconds(20000);
+    require(nonContinuous.accept(repeat).has_value());
+    nextConfig.set_sequence(8);
+    nextConfig.set_generation(3);
+    require(nonContinuous.accept(nextConfig).has_value());
+    nextKey.set_sequence(9);
+    nextKey.set_generation(3);
+    require(nonContinuous.accept(nextKey).has_value());
+    repeat.set_sequence(10);
+    repeat.set_generation(3);
+    repeat.set_frame_id(2);
+    repeat.mutable_video_frame()->set_timestamp_microseconds(30000);
+    require(rejected(nonContinuous.accept(repeat), DesktopMessageError::kFrameState));
+}
+template <typename Has, typename Set, typename Clear>
+void checkDurationField(wire::Envelope& value, Has has, Set set, Clear clear) {
+    clear();
+    require(!has());
+    for (auto duration : {0u, 60000000u, 60000001u, 0xffffffffu}) {
+        set(duration);
+        require(validateMessage(value).has_value() == (duration <= 60000000));
+    }
+    set(0);
+    require(has());
+    const auto encoded = encodeMessage(value);
+    require(encoded.has_value());
+    const auto decoded = decodeMessage(*encoded);
+    require(decoded && decoded->SerializeAsString() == value.SerializeAsString());
+    clear();
+    const auto absent = encodeMessage(value);
+    require(absent && decodeMessage(*absent)->SerializeAsString() == value.SerializeAsString());
+}
+void verifyTimingAndDiagnostics() {
+    auto value = envelope(2, "video");
+    value.set_generation(1);
+    value.set_frame_id(1);
+    value.mutable_video_frame()->set_key_frame(true);
+    value.mutable_video_frame()->set_data("key");
+    value.mutable_video_frame()->set_timestamp_microseconds(1000);
+    auto* stage = value.mutable_video_frame()->mutable_stage_timing();
+    checkDurationField(value, [&] { return stage->has_worker_queue_microseconds(); }, [&](std::uint32_t v) { stage->set_worker_queue_microseconds(v); }, [&] { stage->clear_worker_queue_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_acquire_wait_microseconds(); }, [&](std::uint32_t v) { stage->set_acquire_wait_microseconds(v); }, [&] { stage->clear_acquire_wait_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_source_age_microseconds(); }, [&](std::uint32_t v) { stage->set_source_age_microseconds(v); }, [&] { stage->clear_source_age_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_pacing_credit_wait_microseconds(); }, [&](std::uint32_t v) { stage->set_pacing_credit_wait_microseconds(v); }, [&] { stage->clear_pacing_credit_wait_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_gpu_sync_wait_microseconds(); }, [&](std::uint32_t v) { stage->set_gpu_sync_wait_microseconds(v); }, [&] { stage->clear_gpu_sync_wait_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_prepare_cpu_microseconds(); }, [&](std::uint32_t v) { stage->set_prepare_cpu_microseconds(v); }, [&] { stage->clear_prepare_cpu_microseconds(); });
+    checkDurationField(value, [&] { return stage->has_video_encode_microseconds(); }, [&](std::uint32_t v) { stage->set_video_encode_microseconds(v); }, [&] { stage->clear_video_encode_microseconds(); });
+    auto feedback = envelope(2, "input");
+    feedback.mutable_quality_feedback()->set_displayed_generation(1);
+    feedback.mutable_quality_feedback()->set_displayed_frame(1);
+    auto* browser = feedback.mutable_quality_feedback()->mutable_browser_timing();
+    checkDurationField(feedback, [&] { return browser->has_receive_queue_microseconds(); }, [&](std::uint32_t v) { browser->set_receive_queue_microseconds(v); }, [&] { browser->clear_receive_queue_microseconds(); });
+    checkDurationField(feedback, [&] { return browser->has_decode_microseconds(); }, [&](std::uint32_t v) { browser->set_decode_microseconds(v); }, [&] { browser->clear_decode_microseconds(); });
+    checkDurationField(feedback, [&] { return browser->has_canvas_submit_microseconds(); }, [&](std::uint32_t v) { browser->set_canvas_submit_microseconds(v); }, [&] { browser->clear_canvas_submit_microseconds(); });
+    feedback.mutable_quality_feedback()->set_displayed_frame(0);
+    require(!validateMessage(feedback));
+    feedback.mutable_quality_feedback()->set_displayed_frame(1);
+    feedback.mutable_quality_feedback()->set_displayed_generation(0);
+    require(!validateMessage(feedback));
+    feedback.mutable_quality_feedback()->clear_browser_timing();
+    require(validateMessage(feedback).has_value());
+    auto diagnostic = envelope(2, "input");
+    auto* sample = diagnostic.mutable_desktop_pipeline_report()->add_samples();
+    sample->set_generation(1);
+    sample->set_frame_id(1);
+    sample->set_source(wire::DesktopPipelineSample::DESKTOP_WORKER);
+    checkDurationField(diagnostic, [&] { return sample->has_ipc_write_microseconds(); }, [&](std::uint32_t v) { sample->set_ipc_write_microseconds(v); }, [&] { sample->clear_ipc_write_microseconds(); });
+    checkDurationField(diagnostic, [&] { return sample->has_send_queue_wait_microseconds(); }, [&](std::uint32_t v) { sample->set_send_queue_wait_microseconds(v); }, [&] { sample->clear_send_queue_wait_microseconds(); });
+    checkDurationField(diagnostic, [&] { return sample->has_native_write_microseconds(); }, [&](std::uint32_t v) { sample->set_native_write_microseconds(v); }, [&] { sample->clear_native_write_microseconds(); });
+    sample->set_source(static_cast<wire::DesktopPipelineSample::Source>(99));
+    require(!validateMessage(diagnostic));
+    sample->set_source(wire::DesktopPipelineSample::UNSPECIFIED);
+    require(!validateMessage(diagnostic));
+    sample->set_source(wire::DesktopPipelineSample::AGENT_RELAY);
+    require(validateMessage(diagnostic).has_value());
+    const auto valid = *sample;
+    for (int index = 1; index < 32; ++index) {
+        *diagnostic.mutable_desktop_pipeline_report()->add_samples() = valid;
+    }
+    require(validateMessage(diagnostic).has_value());
+    *diagnostic.mutable_desktop_pipeline_report()->add_samples() = valid;
+    require(!validateMessage(diagnostic));
+    diagnostic = envelope(2, "input");
+    diagnostic.mutable_desktop_pipeline_report()->set_dropped_samples(1);
+    require(validateMessage(diagnostic).has_value());
+    for (const auto source : {ChannelSource::kBrowser, ChannelSource::kAgent}) {
+        for (const auto purpose : {wire::DESKTOP_INPUT, wire::DESKTOP_VIDEO}) {
+            DesktopChannelValidator validator({"session", purpose == wire::DESKTOP_INPUT ? "input" : "video", purpose, source, false});
+            auto report = diagnostic;
+            report.set_channel_id(purpose == wire::DESKTOP_INPUT ? "input" : "video");
+            const bool allowed = purpose == wire::DESKTOP_INPUT && source == ChannelSource::kAgent;
+            const auto result = validator.accept(report);
+            require(result.has_value() == allowed);
+            if (!allowed) {
+                require(result.error() == DesktopMessageError::kDirection);
+            }
+        }
+    }
 }
 void verifyAudio() {
     DesktopChannelValidator viewer({"session", "input", wire::DESKTOP_INPUT, ChannelSource::kBrowser, false});
@@ -362,6 +483,7 @@ int main() {
         verifyProbe();
         verifyFrames();
         verifyContinuousFrames();
+        verifyTimingAndDiagnostics();
         verifyAudio();
         std::cout << "Desktop channel binding, direction, read-only access, replay and frame continuity passed\n";
         return 0;

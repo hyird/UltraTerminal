@@ -1,10 +1,9 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 #Requires -RunAsAdministrator
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BaselineMsi,
     [Parameter(Mandatory)][string]$CandidateMsi,
-    [Parameter(Mandatory)][string]$PatchedBaselineAgent,
     [Parameter(Mandatory)][string]$ProtoDirectory,
     [string]$Python = 'python.exe'
 )
@@ -22,15 +21,17 @@ if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -or (Test-Pat
     throw 'Existing Ultraterimal installation detected. Refusing to use this machine for the upgrade test.'
 }
 
-$baselineVersion = '1.0.68'
-$baselineDigest = '2B10F9D9E3D0A628045773CE577E027A73C525D0AF9BBEA7E52CB2347D0E01A5'
-$baselineCommit = 'cb9f6817603240110a16f6c790b2eb53f6009f26'
+$baselineVersion = '1.0.80'
+$baselineCommit = '515b8c510a66dcf9f81a349705511459fd57e04d'
 $BaselineMsi = (Resolve-Path -LiteralPath $BaselineMsi).ProviderPath
 $CandidateMsi = (Resolve-Path -LiteralPath $CandidateMsi).ProviderPath
-$PatchedBaselineAgent = (Resolve-Path -LiteralPath $PatchedBaselineAgent).ProviderPath
 $ProtoDirectory = (Resolve-Path -LiteralPath $ProtoDirectory).ProviderPath
-if ((Get-FileHash -LiteralPath $BaselineMsi -Algorithm SHA256).Hash -ne $baselineDigest) {
-    throw 'The baseline MSI is not the published 1.0.68 artifact.'
+$baselineManifest = Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $BaselineMsi) 'windows-agent.json') | ConvertFrom-Json
+if ([string]$baselineManifest.version -cne $baselineVersion -or
+    [string]$baselineManifest.source_commit -cne $baselineCommit -or
+    [string]$baselineManifest.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+    (Get-FileHash -LiteralPath $BaselineMsi -Algorithm SHA256).Hash -ne $baselineManifest.sha256) {
+    throw 'The baseline MSI does not match the published 1.0.80 manifest.'
 }
 
 $release = Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $CandidateMsi) 'windows-agent.json') | ConvertFrom-Json
@@ -118,11 +119,10 @@ function Confirm-ServiceIsolation {
     if ($service.StartMode -ne 'Auto') { throw 'MSI upgrade lost automatic service startup.' }
 }
 
-function Write-ResultSummary([string]$Published, [string]$Fixture) {
+function Write-ResultSummary([string]$Published) {
     $lines = @(
-        "### Windows Agent 自动升级验证 1.0.68 → $targetVersion",
-        "- 发布版 1.0.68：$Published",
-        "- 修复构建的 1.0.68 测试夹具：$Fixture"
+        "### Windows Agent 自动升级验证 $baselineVersion → $targetVersion",
+        "- 发布版 $baselineVersion：$Published"
     )
     $lines | Write-Host
     if ($env:GITHUB_STEP_SUMMARY) { $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
@@ -160,7 +160,6 @@ Set-Acl -LiteralPath $work -AclObject $acl
 $fixture = $null
 $installed = $false
 $publishedSummary = '未完成'
-$fixtureSummary = '未执行'
 $agentExe = Join-Path $installRoot 'agent.exe'
 $config = Join-Path $installRoot 'agent.json'
 $credential = Join-Path $installRoot 'agent.credential'
@@ -169,8 +168,6 @@ $key = Join-Path $work 'localhost.key'
 $codeFile = Join-Path $work 'enrollment.code'
 $portFile = Join-Path $work 'port'
 $startFile = Join-Path $work 'start'
-$resumeFile = Join-Path $work 'resume'
-$legacyResult = Join-Path $work 'legacy.json'
 $finalResult = Join-Path $work 'result.json'
 $taskName = 'UltraterimalUpgradeEnrollment-' + [guid]::NewGuid().ToString('N')
 $originalPythonPath = $env:PYTHONPATH
@@ -194,8 +191,7 @@ try {
         (Join-Path $PSScriptRoot 'update_gateway.py'),
         '--port-file', $portFile, '--package', $CandidateMsi, '--from-version', $baselineVersion, '--to-version', $targetVersion,
         '--enrollment-code-file', $codeFile, '--ca-file', $ca, '--key-file', $key, '--start-file', $startFile,
-        '--legacy-result-file', $legacyResult, '--resume-file', $resumeFile, '--result-file', $finalResult,
-        '--expected-failure-code', '13'
+        '--result-file', $finalResult
     )
     $pythonPath = (Get-Command $Python -CommandType Application | Select-Object -First 1).Path
     $fixture = Start-Process -FilePath $pythonPath -PassThru `
@@ -242,7 +238,7 @@ try {
     Start-ScheduledTask -TaskName $taskName
     $enrollmentResult = Join-Path $work 'enrollment.result'
     Wait-ForFixtureFile $enrollmentResult 45 'the real Agent enrollment'
-    if ((Get-Content -Raw -LiteralPath $enrollmentResult).Trim() -cne 'ok') { throw 'Published 1.0.68 could not enroll with the loopback fixture.' }
+    if ((Get-Content -Raw -LiteralPath $enrollmentResult).Trim() -cne 'ok') { throw "Published $baselineVersion could not enroll with the loopback fixture." }
 
     $identity = Get-Content -Raw -LiteralPath $config | ConvertFrom-Json
     if (-not $identity.device_id -or $identity.host -cne 'localhost' -or $identity.address -cne '127.0.0.1' -or
@@ -256,39 +252,6 @@ try {
     (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
     $before = Get-RunningAgent
     New-Item -Path $startFile -ItemType File | Out-Null
-    Wait-ForFixtureFile $legacyResult 120 'automatic upgrade of the published 1.0.68'
-    $legacy = Get-Content -Raw -LiteralPath $legacyResult | ConvertFrom-Json
-    $usedPatchedBaseline = $false
-    if ($legacy.status -eq 'update_failed' -and $legacy.exit_code -eq 13) {
-        $publishedSummary = '自动更新失败（13），本轮已复现'
-        $fixtureSummary = '已采用同版本修复构建，等待自动升级'
-        Confirm-Binding
-        if ((Confirm-InstalledPackage $baselineVersion $baselineCommit) -ne $baselineImageHash) {
-            throw 'The published baseline Agent changed despite the failed update.'
-        }
-        if ((& $PatchedBaselineAgent --version).Trim() -cne $baselineVersion -or
-            (Get-FileHash -LiteralPath $PatchedBaselineAgent -Algorithm SHA256).Hash -eq $baselineImageHash) {
-            throw 'The repaired baseline fixture must be a separate build reporting 1.0.68.'
-        }
-
-        Stop-Service -Name $serviceName
-        (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-        $updaterPath = Join-Path $installRoot '.update/updater.exe'
-        $oldUpdater = Get-Process -Name updater -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $updaterPath }
-        if ($oldUpdater) { Wait-Process -InputObject $oldUpdater -Timeout 15 }
-        Copy-Item -LiteralPath $PatchedBaselineAgent -Destination $agentExe -Force
-        if ((Get-FileHash -LiteralPath $agentExe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $PatchedBaselineAgent -Algorithm SHA256).Hash) {
-            throw 'Failed to install the fixture-only repaired baseline executable.'
-        }
-        Confirm-Binding
-        New-Item -Path $resumeFile -ItemType File | Out-Null
-        # The repaired baseline must start with its service SID, not as a bare
-        # LocalSystem process still using an unisolated enrollment credential.
-        & $agentExe --start
-        $usedPatchedBaseline = $true
-    } elseif ($legacy.status -ne 'updated') {
-        throw 'The published 1.0.68 returned an unexpected automatic upgrade result.'
-    }
 
     Wait-ForFixtureFile $finalResult 120 'encrypted download, MSI installation and Agent reconnection'
     $result = Get-Content -Raw -LiteralPath $finalResult | ConvertFrom-Json
@@ -302,12 +265,7 @@ try {
     $after = Get-RunningAgent
     if ($after.Id -eq $before.Id -and $after.StartTime -eq $before.StartTime) { throw 'The service process did not restart into the target version.' }
 
-    if ($usedPatchedBaseline) {
-        $fixtureSummary = "已自动升级到 $targetVersion，MSI 返回 $($result.exit_code)，相同设备身份重连"
-    } else {
-        $publishedSummary = "本轮自动升级到 $targetVersion，MSI 返回 $($result.exit_code)，相同设备身份重连"
-        $fixtureSummary = '未执行。本轮端到端由发布版升级器完成'
-    }
+    $publishedSummary = "本轮自动升级到 $targetVersion，MSI 返回 $($result.exit_code)，相同设备身份重连"
 } finally {
     if ($installed -and (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) {
         Stop-Service -Name $serviceName -ErrorAction SilentlyContinue
@@ -320,5 +278,5 @@ try {
     $env:PYTHONPATH = $originalPythonPath
     foreach ($path in @($codeFile, $key)) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
     Write-FixtureDiagnostics
-    Write-ResultSummary $publishedSummary $fixtureSummary
+    Write-ResultSummary $publishedSummary
 }

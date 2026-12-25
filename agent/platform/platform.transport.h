@@ -72,6 +72,7 @@ Capabilities detectCapabilities();
 std::string capabilityJson(const Capabilities& capabilities);
 
 void saveCredential(const std::filesystem::path& path, std::string_view value);
+void saveEnrolledCredential(const std::filesystem::path& path, std::string_view value);
 std::string loadCredential(const std::filesystem::path& path);
 
 wire::FileListResult listPlatformFiles(const wire::FileListRequest& request);

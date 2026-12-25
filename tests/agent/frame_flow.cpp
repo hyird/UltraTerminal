@@ -379,6 +379,90 @@ void rollingMinRttAvoidsHardExpirySpike() {
     require(pathDelayUs <= 75000, "Hard RTT expiry jumped path delay to a single noisy sample");
 }
 
+void generationResetPreservesLearnedLinkCapacity() {
+    Link link;
+    link.run(20s, 125000, 70ms);
+    const auto beforeSnap = link.flow.snapshot(link.now);
+    const auto beforeRate = link.flow.rate();
+    require(beforeSnap.deliveryBytesPerSecond > 0 && beforeRate.bitrate < 2000000, "Narrow link did not converge before generation switch");
+    link.flow.reset(2);
+    const auto afterSnap = link.flow.snapshot(link.now);
+    const auto afterRate = link.flow.rate();
+    require(afterSnap.deliveryBytesPerSecond == beforeSnap.deliveryBytesPerSecond, "Generation switch discarded learned delivery capacity");
+    require(afterRate.bitrate == beforeRate.bitrate, "Generation switch discarded learned bitrate");
+    require(afterSnap.byteWindow < 200000, "Generation switch reopened optimistic byte window");
+}
+
+void retransmitBurstQueueDepthStillMeasuresDeliveryRate() {
+    DesktopFrameFlow flow;
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(40ms, now);
+    std::uint64_t id = 0;
+    flow.sent(1, ++id, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, id, 1000, 0, now + 42ms, false, 128), "Retransmit burst baseline ACK failed");
+    now += 50ms;
+    for (unsigned round = 0; round < 10; ++round) {
+        const auto batchStart = now;
+        for (unsigned j = 0; j < 4; ++j) {
+            flow.observeFrame(FrameType::kVideo, 30000, 1920 * 1080, 5ms);
+            flow.sent(1, ++id, batchStart + std::chrono::milliseconds(j * 10), 30000, FrameType::kVideo);
+        }
+        // Hole repair delivers the 4-frame burst together (queueDepth = 4) with fast decode.
+        require(flow.acknowledge(1, id, 2000, 4, batchStart + 120ms, false, 128), "Retransmit burst ACK failed");
+        now += 100ms;
+    }
+    const auto measuredBps = static_cast<std::uint64_t>(flow.snapshot(now).deliveryBytesPerSecond) * 8;
+    std::cout << "retransmit_burst_delivery_bps=" << measuredBps << '\n';
+    require(measuredBps > 0 && measuredBps <= 16000000, "Retransmit burst queueDepth=4 prevented delivery rate convergence");
+}
+
+void highRttRandomLossRetransmitDoesNotCollapseBitrate() {
+    // 150ms RTT high-capacity link: delivery rate matches target bitrate (>=80%),
+    // so occasional 1-RTT retransmit latency spikes (~300ms) must not slash bitrate.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(1280, 720), "720p geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    flow.observeRoundTrip(150ms, now);
+    std::uint64_t id = 0;
+    flow.sent(1, ++id, now, 12000, FrameType::kKeyFrame);
+    require(flow.acknowledge(1, id, 1000, 0, now + 152ms, false, 128), "High-RTT baseline ACK failed");
+    now += 200ms;
+    // Pipeline steady 8 Mbps traffic (20 KB every 20 ms at 150 ms RTT) so the
+    // flight saturates BDP and measures true delivery capacity before loss.
+    std::deque<std::pair<std::uint64_t, DesktopFrameFlow::Clock::time_point>> acks;
+    for (unsigned ms = 0; ms < 1500; ++ms) {
+        while (!acks.empty() && acks.front().second <= now) {
+            require(flow.acknowledge(1, acks.front().first, 1000, 0, now, false, 128), "High-RTT steady ACK failed");
+            acks.pop_front();
+        }
+        if (ms % 20 == 0 && flow.canEncode(now)) {
+            flow.observeFrame(FrameType::kVideo, 20000, 1280 * 720, 5ms);
+            flow.sent(1, ++id, now, 20000, FrameType::kVideo);
+            acks.push_back({id, now + 152ms});
+        }
+        now += 1ms;
+    }
+    while (!acks.empty()) {
+        now = std::max(now, acks.front().second);
+        require(flow.acknowledge(1, acks.front().first, 1000, 0, now, false, 128), "High-RTT drain ACK failed");
+        acks.pop_front();
+    }
+    const auto measuredBps = static_cast<std::uint64_t>(flow.snapshot(now).deliveryBytesPerSecond) * 8;
+    std::cout << "high_rtt_delivery_bps=" << measuredBps << '\n';
+    require(measuredBps >= 6400000, "High-RTT steady pipeline did not measure >=80% delivery capacity");
+    const auto before = flow.rate().bitrate;
+    // Inject saturated flight with 1-RTT retransmit transit (~305ms <= 2*150ms + 25ms).
+    for (unsigned j = 0; j < 10; ++j) {
+        flow.observeFrame(FrameType::kVideo, 20000, 1280 * 720, 5ms);
+        flow.sent(1, ++id, now, 20000, FrameType::kVideo);
+        now += 20ms;
+    }
+    require(flow.acknowledge(1, id - 9, 1000, 0, now + 125ms, false, 128), "High-RTT retransmit ACK 1 failed");
+    require(flow.acknowledge(1, id - 8, 1000, 0, now + 110ms, false, 128), "High-RTT retransmit ACK 2 failed");
+    require(flow.acknowledge(1, id - 7, 1000, 0, now + 95ms, false, 128), "High-RTT retransmit ACK 3 failed");
+    require(flow.rate().bitrate == before, "High-RTT single random loss retransmit slashed bitrate");
+}
+
 } // namespace
 int main() {
     try {
@@ -395,6 +479,9 @@ int main() {
         desktopRecoversToClarityBudgetWithoutHeavyLoad();
         transientSingleRetransmitJitterOnLightFlightDoesNotHalveBitrate();
         rollingMinRttAvoidsHardExpirySpike();
+        generationResetPreservesLearnedLinkCapacity();
+        retransmitBurstQueueDepthStillMeasuresDeliveryRate();
+        highRttRandomLossRetransmitDoesNotCollapseBitrate();
         auto now = DesktopFrameFlow::Clock::time_point{1s};
         DesktopFrameFlow flow;
         DesktopFrameFlow motionCredit;

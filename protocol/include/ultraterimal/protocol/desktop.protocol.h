@@ -20,7 +20,6 @@ struct DesktopChannelBinding {
     wire::ChannelPurpose purpose = wire::CHANNEL_UNSPECIFIED;
     ChannelSource source = ChannelSource::kBrowser;
     bool writeControl = false;
-    std::uint32_t optimizationContract = 0;
 };
 // One validator per sending side, after CHANNEL_OPEN (sequence 1) has been authorized.
 // Failed messages never advance its sequence or image baseline.
@@ -33,9 +32,6 @@ class DesktopChannelValidator {
     DesktopChannelValidator& operator=(DesktopChannelValidator&&) noexcept = default;
     tl::expected<void, DesktopMessageError> accept(const wire::Envelope& message);
     tl::expected<void, DesktopMessageError> acceptValidated(const wire::Envelope& message);
-    // Exact version 2 permits v2 at the NEXT VideoConfig/generation barrier.
-    // Zero/unknown disables permission, without changing the active generation.
-    void setOptimizationContract(std::uint32_t contract) noexcept;
     void setContinuousFrames(bool allowed) noexcept;
 
   private:
@@ -46,8 +42,6 @@ class DesktopChannelValidator {
     std::uint64_t frame_ = 0;
     std::uint64_t contentFrame_ = 0;
     std::uint64_t timestamp_ = 0;
-    std::uint32_t allowedOptimizationContract_ = 0;
-    std::uint32_t activeOptimizationContract_ = 0;
     bool allowedContinuousFrames_ = false;
     bool activeContinuousFrames_ = false;
 };

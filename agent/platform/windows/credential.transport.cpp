@@ -80,6 +80,56 @@ std::optional<std::wstring> enabledServiceSidString() noexcept {
     return std::nullopt;
 }
 
+std::optional<std::wstring> localSystemTargetServiceSidString() noexcept {
+    HANDLE rawToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) {
+        return std::nullopt;
+    }
+    UniqueHandle token(rawToken);
+    DWORD userSize = 0;
+    (void)GetTokenInformation(token.get(), TokenUser, nullptr, 0, &userSize);
+    if (!userSize || userSize > 4096) {
+        return std::nullopt;
+    }
+    std::vector<BYTE> userBytes(userSize);
+    if (!GetTokenInformation(token.get(), TokenUser, userBytes.data(), userSize, &userSize)) {
+        return std::nullopt;
+    }
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(userBytes.data());
+    if (!IsWellKnownSid(user->User.Sid, WinLocalSystemSid)) {
+        return std::nullopt;
+    }
+    alignas(SID) std::array<BYTE, SECURITY_MAX_SID_SIZE> serviceSid{};
+    DWORD sidSize = static_cast<DWORD>(serviceSid.size());
+    std::array<wchar_t, 128> domain{};
+    DWORD domainSize = static_cast<DWORD>(domain.size());
+    SID_NAME_USE use{};
+    if (!LookupAccountNameW(nullptr, kServiceAccountName, serviceSid.data(), &sidSize, domain.data(), &domainSize, &use) ||
+        !IsValidSid(serviceSid.data())) {
+        return std::nullopt;
+    }
+    // Reject restricted desktop worker tokens where the service SID is deny-only.
+    DWORD groupsSize = 0;
+    (void)GetTokenInformation(token.get(), TokenGroups, nullptr, 0, &groupsSize);
+    if (groupsSize > 0 && groupsSize <= 256 * 1024) {
+        std::vector<BYTE> groupBytes(groupsSize);
+        if (GetTokenInformation(token.get(), TokenGroups, groupBytes.data(), groupsSize, &groupsSize)) {
+            const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(groupBytes.data());
+            for (DWORD i = 0; i < groups->GroupCount; ++i) {
+                const DWORD attrs = groups->Groups[i].Attributes;
+                if ((attrs & SE_GROUP_USE_FOR_DENY_ONLY) != 0 && EqualSid(groups->Groups[i].Sid, serviceSid.data())) {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+    UniqueLocalMem<wchar_t> sidText;
+    if (ConvertSidToStringSidW(serviceSid.data(), sidText.put()) && sidText) {
+        return std::wstring(sidText.get());
+    }
+    return std::nullopt;
+}
+
 UniqueLocalMem<void> buildCredentialSecurityDescriptor(const std::optional<std::wstring>& serviceSid, bool serviceOnly) {
     // When running inside the service with an enabled service SID, restrict the entropy
     // secret (and service-managed credential files) strictly to NT SERVICE\UltraterimalAgent
@@ -201,26 +251,6 @@ bool hasEntropyHeader(std::span<const unsigned char> bytes) noexcept {
            std::memcmp(bytes.data(), kEntropyMagic.data(), kEntropyMagic.size()) == 0;
 }
 
-void atomicReplaceCredential(const std::filesystem::path& path, std::span<const unsigned char> bytes,
-                             const std::optional<std::wstring>& serviceSid, bool serviceOnly) {
-    std::array<unsigned char, 16> random{};
-    if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
-        throw std::runtime_error("Cannot allocate temporary credential path");
-    }
-    std::wstring suffix = L".migrate-";
-    for (const auto byte : random) {
-        suffix += L"0123456789abcdef"[byte >> 4];
-        suffix += L"0123456789abcdef"[byte & 15];
-    }
-    const std::filesystem::path tempPath(path.wstring() + suffix);
-    writeFileNewWithSecurity(tempPath, bytes, serviceSid, serviceOnly);
-    if (!MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)) {
-        const DWORD err = GetLastError();
-        DeleteFileW(tempPath.c_str());
-        throw std::system_error(static_cast<int>(err), std::system_category(), "Migrate credential");
-    }
-}
-
 std::array<std::uint8_t, kEntropyBytes> loadOrCreateServiceEntropy(const std::filesystem::path& directory, const std::wstring& serviceSid) {
     static std::mutex entropyMutex;
     const std::lock_guard lock(entropyMutex);
@@ -269,28 +299,29 @@ void saveCredentialWithEntropy(const std::filesystem::path& path, std::string_vi
     writeFileNewWithSecurity(path, encoded, serviceSid, /*serviceOnly=*/serviceSid.has_value());
 }
 
-std::string loadCredentialWithEntropy(const std::filesystem::path& path, std::span<const std::uint8_t> entropy, bool migrateLegacy) {
+std::string loadCredentialWithEntropy(const std::filesystem::path& path, std::span<const std::uint8_t> entropy) {
     if (entropy.empty()) {
         throw std::invalid_argument("Credential entropy cannot be empty");
     }
     const auto bytes = readRegularFileExact(path, 16384 + kEntropyMagic.size());
-    if (hasEntropyHeader(bytes)) {
-        return unprotectBlob(std::span<const unsigned char>(bytes).subspan(kEntropyMagic.size()), entropy);
+    if (!hasEntropyHeader(bytes)) {
+        throw std::runtime_error("Credential missing service entropy header");
     }
-    // Legacy v1 un-entropied DPAPI blob: decrypt and optionally migrate in-place to v2.
-    std::string plain = unprotectBlob(bytes, {});
-    if (migrateLegacy) {
-        try {
-            static std::mutex migrationMutex;
-            const std::lock_guard lock(migrationMutex);
-            const auto serviceSid = enabledServiceSidString();
-            const auto upgraded = protectBlob(plain, entropy);
-            atomicReplaceCredential(path, upgraded, serviceSid, /*serviceOnly=*/serviceSid.has_value());
-        } catch (...) {
-            // Keep serving the valid credential if migration cannot replace a read-only file.
-        }
+    return unprotectBlob(std::span<const unsigned char>(bytes).subspan(kEntropyMagic.size()), entropy);
+}
+
+void saveEnrolledCredential(const std::filesystem::path& path, std::string_view value) {
+    auto serviceSid = enabledServiceSidString();
+    if (!serviceSid) {
+        serviceSid = localSystemTargetServiceSidString();
     }
-    return plain;
+    if (serviceSid) {
+        const auto entropy = loadOrCreateServiceEntropy(path.parent_path(), *serviceSid);
+        const auto encoded = protectBlob(value, entropy);
+        writeFileNewWithSecurity(path, encoded, serviceSid, /*serviceOnly=*/true);
+        return;
+    }
+    saveCredential(path, value);
 }
 
 void saveCredential(const std::filesystem::path& path, std::string_view value) {
@@ -309,7 +340,7 @@ std::string loadCredential(const std::filesystem::path& path) {
     const auto serviceSid = enabledServiceSidString();
     if (serviceSid) {
         const auto entropy = loadOrCreateServiceEntropy(path.parent_path(), *serviceSid);
-        return loadCredentialWithEntropy(path, entropy, /*migrateLegacy=*/true);
+        return loadCredentialWithEntropy(path, entropy);
     }
     const auto bytes = readRegularFileExact(path, 16384 + kEntropyMagic.size());
     if (hasEntropyHeader(bytes)) {

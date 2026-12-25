@@ -1,7 +1,6 @@
 import type { ultraterimal } from "../../generated/session";
 
 export const sessionProtocolVersion = 1;
-export const desktopInputContract = 2;
 
 export interface SessionAuthorization {
   approvalId?: string;

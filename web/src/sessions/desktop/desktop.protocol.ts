@@ -1,5 +1,4 @@
 import { ultraterimal } from "../../generated/session";
-import type { DesktopGrant } from "../../modules/sessions/session.types";
 import type { DesktopAudioConfiguration } from "./audio.session";
 
 export const maximumAudioFrameBytes = 65536;
@@ -100,7 +99,6 @@ export interface ValidatedVideoConfig {
   width: number;
   height: number;
   codec: string;
-  desktopOptimizationContract: number;
   continuousFrames: boolean;
   sessionFeatures: number;
   displayModes: { width: number; height: number }[];
@@ -150,41 +148,8 @@ export function validateVideoConfig(
     width,
     height,
     codec,
-    desktopOptimizationContract: raw.desktopOptimizationContract ?? 0,
     continuousFrames: !!raw.continuousFrames,
     sessionFeatures,
     displayModes,
   };
-}
-
-// A request is not activation: only a subsequent VideoConfig barrier can
-// activate the exact three-party contract. Unknown versions are legacy.
-export class DesktopVideoContract {
-  private control = 0;
-  private video = 0;
-  private agent = 0;
-  private requested = false;
-
-  ready(purpose: DesktopGrant["purpose"], contract: number): void {
-    if (purpose === ultraterimal.wire.ChannelPurpose.DESKTOP_INPUT)
-      this.control = contract;
-    else this.video = contract;
-  }
-
-  configure(contract: number): boolean {
-    const active =
-      this.requested &&
-      this.control === 2 &&
-      this.video === 2 &&
-      contract === 2;
-    this.agent = contract;
-    return active;
-  }
-
-  request(): number {
-    const contract =
-      this.control === 2 && this.video === 2 && this.agent === 2 ? 2 : 0;
-    this.requested = contract === 2;
-    return contract;
-  }
 }

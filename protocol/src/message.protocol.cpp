@@ -219,7 +219,7 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
     }
     switch (m.body_case()) {
     case wire::Envelope::kHello:
-        if (!identifier(m.hello().device_id()) || !printableToken(m.hello().agent_version(), 64) || m.hello().capabilities().desktop_input_contract() > 2 ||
+        if (!identifier(m.hello().device_id()) || !printableToken(m.hello().agent_version(), 64) ||
             m.hello().capabilities().boot_time_unix_seconds() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
             (!m.hello().capabilities().platform().empty() && !validPlatform(m.hello().capabilities().platform()))) {
             return invalid();
@@ -314,9 +314,7 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
     }
     case wire::Envelope::kDesktopStart:
         if (!m.desktop_start().windows_session_id() || m.desktop_start().windows_session_id() == 0xffffffff || m.desktop_start().display_index() >= 64 ||
-            (m.desktop_start().continuous_frames() && m.desktop_start().desktop_optimization_contract() != 2) ||
-            (m.desktop_start().audio_enabled() && !m.desktop_start().desktop_audio()) ||
-            (m.desktop_start().write_control() ? m.desktop_start().desktop_input_contract() != 2 : m.desktop_start().desktop_input_contract() != 0)) {
+            (m.desktop_start().audio_enabled() && !m.desktop_start().desktop_audio())) {
             return invalid();
         }
         [[fallthrough]];
@@ -329,8 +327,7 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
         if (!m.channel_id().empty() || !noFrameMeta() ||
             !wire::SessionKind_IsValid(m.session_open().kind()) || m.session_open().kind() == wire::SESSION_UNSPECIFIED ||
             m.session_open().channels_size() != (m.session_open().kind() == wire::DESKTOP ? 2 : 1) ||
-            (m.session_open().kind() == wire::SSH && !m.session_open().write_control()) ||
-            ((m.session_open().kind() == wire::DESKTOP && m.session_open().write_control()) ? m.session_open().desktop_input_contract() != 2 : m.session_open().desktop_input_contract() != 0)) {
+            (m.session_open().kind() == wire::SSH && !m.session_open().write_control())) {
             return invalid();
         }
         for (int i = 0; i < m.session_open().channels_size(); ++i) {
@@ -365,15 +362,14 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
         }
         break;
     case wire::Envelope::kChannelReady:
-        if (m.channel_id().empty() || m.sequence() != 1 || !noFrameMeta() ||
-            (m.channel_ready().continuous_frames() && m.channel_ready().desktop_optimization_contract() != 2)) {
+        if (m.channel_id().empty() || m.sequence() != 1 || !noFrameMeta()) {
             return invalid();
         }
         if (m.channel_ready().desktop_audio() && m.channel_ready().purpose() != wire::DESKTOP_INPUT) {
             return invalid();
         }
         if (m.channel_ready().purpose() == wire::SSH_STREAM) {
-            if (m.channel_ready().desktop_optimization_contract() != 0 || m.channel_ready().continuous_frames()) {
+            if (m.channel_ready().continuous_frames()) {
                 return invalid();
             }
         } else if (m.channel_ready().purpose() != wire::DESKTOP_INPUT && m.channel_ready().purpose() != wire::DESKTOP_VIDEO) {
@@ -387,7 +383,7 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
         if (m.video_config().has_session_capabilities() && !validDesktopSessionCapabilities(m.video_config().session_capabilities())) {
             return invalid();
         }
-        if (m.video_config().display_modes_size() > 128 || (m.video_config().continuous_frames() && m.video_config().desktop_optimization_contract() != 2)) {
+        if (m.video_config().display_modes_size() > 128) {
             return invalid();
         }
         for (const auto& mode : m.video_config().display_modes()) {
@@ -405,7 +401,6 @@ tl::expected<void, MessageError> validateEnvelopeFields(const wire::Envelope& m,
         const auto& frame = m.video_frame();
         const std::size_t dataSize = omittedPayloadBytes.value_or(frame.data().size());
         if (m.channel_id().empty() || !m.generation() || !m.frame_id() || dataSize == 0 ||
-            frame.encode_microseconds() > kMaximumDurationMicroseconds ||
             (frame.gpu_encoding() && !frame.hardware_encoding()) ||
             (frame.repeated() ? !m.base_frame_id() || m.base_frame_id() >= m.frame_id() : m.base_frame_id() != 0) ||
             !stageTiming(frame.stage_timing()) ||

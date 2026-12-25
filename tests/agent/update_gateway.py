@@ -28,11 +28,26 @@ def write_output(path, contents):
 
 
 async def read_record(reader, limit):
-    header = await reader.readexactly(4)
-    size = struct.unpack("!I", header)[0]
-    if size == 0 or size > limit:
-        raise ValueError("Invalid native record size")
-    return await reader.readexactly(size)
+    while True:
+        header = await reader.readexactly(4)
+        size = struct.unpack("!I", header)[0]
+        if size == 0:
+            continue
+        if size & 0x80000000:
+            wire_size = size & 0x7FFFFFFF
+            if wire_size <= 2 or wire_size > limit + 2 + 512:
+                raise ValueError("Invalid padded native record size")
+            body = await reader.readexactly(wire_size)
+            pad_len = struct.unpack("!H", body[:2])[0]
+            if pad_len > 512 or pad_len >= wire_size - 2:
+                raise ValueError("Invalid native record padding")
+            payload_len = wire_size - 2 - pad_len
+            if payload_len > limit:
+                raise ValueError("Invalid native padded payload size")
+            return body[2 : 2 + payload_len]
+        if size > limit:
+            raise ValueError("Invalid native record size")
+        return await reader.readexactly(size)
 
 
 async def write_record(writer, data):
@@ -65,7 +80,6 @@ class UpdateGateway:
         self.finished = asyncio.Event()
         self.succeeded = False
         self.attempts = 0
-        self.awaiting_resume = False
         self.downloading = False
         self.download_verified = False
         self.connected_version = None
@@ -87,26 +101,9 @@ class UpdateGateway:
         if self.finished.is_set():
             return
         result = self.result(status, exit_code, reason)
-        if self.options.expected_failure_code is not None and not self.options.legacy_result_file.exists():
-            write_output(self.options.legacy_result_file, json.dumps(result))
         write_output(self.options.result_file, json.dumps(result))
         self.succeeded = status == "updated"
         self.finished.set()
-
-    def handle_baseline_log(self, entry, version):
-        # The published MSI predates operation IDs. Only its known failure
-        # starts the repaired-baseline fixture; logs never prove success.
-        if (
-            self.attempts == 1
-            and not self.awaiting_resume
-            and version == self.options.from_version
-            and entry.event == logs.AgentLog.UPDATE_FAILED
-            and entry.exit_code == self.options.expected_failure_code
-        ):
-            print(f"{version} UPDATE_FAILED exit_code={entry.exit_code}", flush=True)
-            result = self.result("update_failed", entry.exit_code)
-            self.awaiting_resume = True
-            write_output(self.options.legacy_result_file, json.dumps(result))
 
     async def serve_control(self, reader, writer):
         envelope = session.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
@@ -129,9 +126,6 @@ class UpdateGateway:
         print(f"Authenticated test Agent {version}", flush=True)
         received = envelope.sequence
         outgoing = 0
-        # Resumption is only allowed on a new control connection, after the
-        # installer test has stopped the old service and prepared its repair.
-        may_resume = self.awaiting_resume and self.options.resume_file.is_file()
 
         async def send(body, value):
             nonlocal outgoing
@@ -140,17 +134,12 @@ class UpdateGateway:
             getattr(message, body).CopyFrom(value)
             await write_message(writer, message)
 
-        await send("welcome", control.Welcome(heartbeat_seconds=2, agent_logs=self.attempts < 2 and not may_resume))
+        await send("welcome", control.Welcome(heartbeat_seconds=2, agent_logs=True))
         while not self.finished.is_set():
-            if version == self.options.from_version and (
-                (self.attempts == 0 and self.options.start_file.is_file())
-                or (self.attempts == 1 and may_resume)
-            ):
+            if version == self.options.from_version and self.attempts == 0 and self.options.start_file.is_file():
                 self.attempts += 1
-                self.awaiting_resume = False
                 self.download_verified = False
-                if self.options.expected_failure_code is None or self.attempts == 2:
-                    self.update.operation_id = secrets.token_hex(32)
+                self.update.operation_id = secrets.token_hex(32)
                 await send("agent_update", self.update)
                 print(f"Dispatched test upgrade {self.attempts} to {self.options.to_version}", flush=True)
             message = session.Envelope.FromString(await read_record(reader, RECORD_LIMIT))
@@ -167,8 +156,6 @@ class UpdateGateway:
             elif message.HasField("agent_logs") and message.agent_logs.entries:
                 entries = message.agent_logs.entries
                 await send("agent_log_ack", logs.AgentLogAck(sequence=entries[-1].sequence))
-                for entry in entries:
-                    self.handle_baseline_log(entry, version)
             elif message.HasField("agent_update_result"):
                 result = message.agent_update_result
                 if not result.operation_id or result.operation_id != self.update.operation_id:
@@ -196,7 +183,7 @@ class UpdateGateway:
                 raise ValueError("Unexpected message on update-only control fixture")
 
     async def serve_update(self, reader, writer):
-        if self.attempts == 0 or self.awaiting_resume or self.downloading or self.download_verified:
+        if self.attempts == 0 or self.downloading or self.download_verified:
             raise ValueError("Unexpected update download connection")
         self.downloading = True
         try:
@@ -293,12 +280,9 @@ if __name__ == "__main__":
         "ca-file",
         "key-file",
         "start-file",
-        "legacy-result-file",
-        "resume-file",
         "result-file",
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--from-version", required=True)
     parser.add_argument("--to-version", required=True)
-    parser.add_argument("--expected-failure-code", type=int)
     raise SystemExit(asyncio.run(main(parser.parse_args())))

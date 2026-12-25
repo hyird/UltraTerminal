@@ -16,7 +16,7 @@ namespace ultraterimal::agent {
 // the runtime. stop() interrupts pacing; an in-flight codec operation is joined.
 class DesktopVideoRuntime {
   public:
-    DesktopVideoRuntime(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, std::uint32_t serverOptimizationContract = 0, bool serverContinuousFrames = false, bool serverDesktopAudio = false);
+    DesktopVideoRuntime(ruvia::event_loop_ref loop, ruvia::blocking_pool& pool, std::uint32_t displayIndex, bool serverContinuousFrames = false, bool serverDesktopAudio = false);
     ~DesktopVideoRuntime();
     DesktopVideoRuntime(const DesktopVideoRuntime&) = delete;
     DesktopVideoRuntime& operator=(const DesktopVideoRuntime&) = delete;
@@ -30,9 +30,6 @@ class DesktopVideoRuntime {
     void invalidate(); // Discard an in-flight old frame and rebuild the source.
     void feedback(const wire::QualityFeedback& feedback);
     void capabilities(const wire::DesktopVideoCapabilities& capabilities);
-    // Pending joint permission only; immutable Server support is not changed.
-    // Activation requires Browser caps2 and a new Config/generation barrier.
-    void setOptimizationContract(std::uint32_t contract);
     void observeRoundTrip(std::chrono::microseconds elapsed);
     // Owning event loop only; most recent completed capture-worker snapshot.
     DesktopVideoDiagnostics diagnostics() const;

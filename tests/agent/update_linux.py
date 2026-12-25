@@ -74,7 +74,6 @@ async def exercise(root, baseline, candidate, tls, scenario):
     options = SimpleNamespace(
         package=package, enrollment_code_file=code, from_version=run(baseline, "--version"),
         to_version=run(candidate, "--version"), start_file=work / "start", result_file=work / "result.json",
-        expected_failure_code=None,
     )
     gateway = LinuxGateway(options, scenario)
     listener = await asyncio.start_server(gateway.handle_connection, "127.0.0.1", 0, ssl=tls)

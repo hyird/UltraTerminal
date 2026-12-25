@@ -7,8 +7,11 @@
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -51,6 +54,10 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
     std::string sendBuffer;
     Clock::time_point scheduledDeadline{Clock::time_point::min()};
     std::uint64_t eventGeneration = 0;
+    std::atomic<std::uint64_t> payloadBytes{0};
+    std::atomic<bool> orderlyClose{false};
+    Clock::time_point connectedAt{};
+    Clock::time_point endedAt{};
     bool started = false, connected = false, cancelled = false;
     bool reading = false, writing = false;
     bool eventArmed = false, scheduledWrite = false;
@@ -71,6 +78,9 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
     }
     void cancel() {
+        if (connectedAt != Clock::time_point{} && endedAt == Clock::time_point{}) {
+            endedAt = Clock::now();
+        }
         if (!cancelled && connected && connection && socket.is_open()) {
             // Abort must reach connection closure even with unacknowledged
             // stream data. Orderly close() separately provides a drain deadline.
@@ -221,12 +231,14 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         co_return true;
     }
-    static asio::awaitable<bool> connect(std::shared_ptr<State> self) {
+    static asio::awaitable<bool> connect(std::shared_ptr<State> self, std::chrono::milliseconds handshakeTimeout) {
         if (self->started || self->cancelled) {
             throw std::runtime_error("QUIC connection already used");
         }
         self->started = true;
-        const auto deadline = Clock::now() + std::min(self->config.connectTimeout, std::chrono::seconds(2));
+        const auto connectLimit = std::chrono::duration_cast<std::chrono::milliseconds>(self->config.connectTimeout);
+        const auto budget = std::max(std::chrono::milliseconds(1), std::min(handshakeTimeout, connectLimit));
+        const auto deadline = Clock::now() + budget;
         ScopedDeadline connectDeadline;
         connectDeadline.armAt(deadline, [self] { self->cancel(); });
         try {
@@ -311,6 +323,8 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             if (SSL_set_alpn_protos(self->connection.get(), protocol::kNativeAlpnWire.data(), static_cast<unsigned>(protocol::kNativeAlpnWire.size())) != 0) {
                 throw std::runtime_error("QUIC ALPN configuration failed");
             }
+            (void)SSL_set_feature_request_uint(self->connection.get(), SSL_VALUE_QUIC_IDLE_TIMEOUT, 90000);
+            ERR_clear_error();
             for (;;) {
                 if (self->cancelled || Clock::now() >= deadline) {
                     self->cancel();
@@ -348,6 +362,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             if (SSL_set_event_handling_mode(self->connection.get(), SSL_VALUE_EVENT_HANDLING_MODE_EXPLICIT) != 1) {
                 throw std::runtime_error("Cannot enable explicit QUIC event handling");
             }
+            self->connectedAt = Clock::now();
             self->connected = true;
             self->scheduleEvents();
             co_return true;
@@ -357,7 +372,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
     }
     asio::awaitable<void> transfer(char* data, std::size_t size, bool write, Clock::time_point deadline, bool flushEvents = true) {
-        auto idleDeadline = deadline == Clock::time_point::max() ? deadline : std::min(deadline, Clock::now() + std::chrono::seconds(10));
+        auto idleDeadline = deadline == Clock::time_point::max() ? deadline : std::min(deadline, Clock::now() + std::chrono::seconds(15));
         while (size) {
             if (!connected || cancelled) {
                 throw std::runtime_error("QUIC connection closed");
@@ -372,7 +387,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             if (result == 1 && transferred > 0) {
                 data += transferred;
                 size -= transferred;
-                idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(10));
+                idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(15));
                 continue;
             }
             if (reason != SSL_ERROR_WANT_READ && reason != SSL_ERROR_WANT_WRITE) {
@@ -391,7 +406,7 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             if (retry == 1 && transferred > 0) {
                 data += transferred;
                 size -= transferred;
-                idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(10));
+                idleDeadline = std::min(deadline, Clock::now() + std::chrono::seconds(15));
                 continue;
             }
             const int retryReason = retry == 1 ? SSL_ERROR_NONE : SSL_get_error(connection.get(), retry);
@@ -416,6 +431,10 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             // Keep the socket and protocol event pump alive during closing so
             // OpenSSL can retransmit CONNECTION_CLOSE. Cancellation remains
             // immediate; orderly close has a bounded lifetime even if offline.
+            self->orderlyClose.store(true, std::memory_order_relaxed);
+            if (self->endedAt == Clock::time_point{}) {
+                self->endedAt = Clock::now();
+            }
             const auto deadline = Clock::now() + std::chrono::seconds(2);
             while (!self->cancelled && Clock::now() < deadline) {
                 ERR_clear_error();
@@ -450,18 +469,29 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
             // path. Keep the operation bounded, but let steady retransmission
             // progress continue for the same assembly budget as downloads.
             const auto deadline = Clock::now() + std::chrono::seconds(60);
-            constexpr std::size_t kCoalesceThreshold = 16 * 1024;
-            if (bytes.size() <= kCoalesceThreshold) {
-                self->sendBuffer.clear();
-                self->sendBuffer.reserve(header->size() + bytes.size());
-                self->sendBuffer.append(reinterpret_cast<const char*>(header->data()), header->size());
-                self->sendBuffer.append(bytes);
-                co_await self->transfer(self->sendBuffer.data(), self->sendBuffer.size(), true, deadline);
+            const std::size_t payloadSize = bytes.size();
+            const std::size_t pad = protocol::quicDropWindowPadBytes(payloadSize);
+            if (pad > 0) {
+                auto padded = protocol::encodePaddedStreamRecord(bytes, pad, self->maximum);
+                if (!padded) {
+                    throw std::runtime_error("Invalid QUIC padded write size");
+                }
+                co_await self->transfer(padded->data(), padded->size(), true, deadline);
             } else {
-                auto headerBytes = *header;
-                co_await self->transfer(reinterpret_cast<char*>(headerBytes.data()), headerBytes.size(), true, deadline, false);
-                co_await self->transfer(bytes.data(), bytes.size(), true, deadline, true);
+                constexpr std::size_t kCoalesceThreshold = 16 * 1024;
+                if (payloadSize <= kCoalesceThreshold) {
+                    self->sendBuffer.clear();
+                    self->sendBuffer.reserve(header->size() + payloadSize);
+                    self->sendBuffer.append(reinterpret_cast<const char*>(header->data()), header->size());
+                    self->sendBuffer.append(bytes);
+                    co_await self->transfer(self->sendBuffer.data(), self->sendBuffer.size(), true, deadline);
+                } else {
+                    auto headerBytes = *header;
+                    co_await self->transfer(reinterpret_cast<char*>(headerBytes.data()), headerBytes.size(), true, deadline, false);
+                    co_await self->transfer(bytes.data(), bytes.size(), true, deadline, true);
+                }
             }
+            self->payloadBytes.fetch_add(payloadSize, std::memory_order_relaxed);
             self->writing = false;
         } catch (...) {
             self->writing = false;
@@ -476,7 +506,18 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         self->writing = true;
         try {
             const auto deadline = Clock::now() + std::chrono::seconds(60);
-            co_await self->transfer(framedBytes.data(), framedBytes.size(), true, deadline);
+            const std::size_t payloadSize = framedBytes.size() - protocol::kStreamHeaderBytes;
+            const std::size_t pad = protocol::quicDropWindowPadBytes(payloadSize);
+            if (pad > 0) {
+                auto padded = protocol::encodePaddedStreamRecord(std::string_view(framedBytes).substr(protocol::kStreamHeaderBytes), pad, self->maximum);
+                if (!padded) {
+                    throw std::runtime_error("Invalid QUIC padded write size");
+                }
+                co_await self->transfer(padded->data(), padded->size(), true, deadline);
+            } else {
+                co_await self->transfer(framedBytes.data(), framedBytes.size(), true, deadline);
+            }
+            self->payloadBytes.fetch_add(payloadSize, std::memory_order_relaxed);
             self->writing = false;
         } catch (...) {
             self->writing = false;
@@ -490,18 +531,32 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
         }
         self->reading = true;
         try {
-            protocol::StreamHeader header{};
-            co_await self->transfer(reinterpret_cast<char*>(header.data()), header.size(), false, Clock::time_point::max(), false);
-            const auto length = protocol::decodeStreamHeader(header, self->maximum);
-            if (!length) {
-                throw std::runtime_error("Invalid QUIC record length");
+            for (;;) {
+                protocol::StreamHeader header{};
+                co_await self->transfer(reinterpret_cast<char*>(header.data()), header.size(), false, Clock::time_point::max(), false);
+                const auto decoded = protocol::decodeStreamHeader(header, self->maximum);
+                if (!decoded) {
+                    throw std::runtime_error("Invalid QUIC record length");
+                }
+                if (decoded->keepalive) {
+                    continue;
+                }
+                std::string bytes(decoded->bodyBytes, '\0');
+                // A lossy link may still make steady progress on a large record.
+                // Bound stalls separately from total assembly time and byte limits.
+                co_await self->transfer(bytes.data(), bytes.size(), false, Clock::now() + std::chrono::seconds(60));
+                if (decoded->padded) {
+                    const auto payloadSize = protocol::validatePaddedStreamPayloadSize(std::as_bytes(std::span(bytes)), self->maximum);
+                    if (!payloadSize) {
+                        throw std::runtime_error("Invalid QUIC padded record");
+                    }
+                    bytes.erase(0, protocol::kStreamPadLengthBytes);
+                    bytes.resize(*payloadSize);
+                }
+                self->payloadBytes.fetch_add(bytes.size(), std::memory_order_relaxed);
+                self->reading = false;
+                co_return bytes;
             }
-            std::string bytes(*length, '\0');
-            // A lossy link may still make steady progress on a large record.
-            // Bound stalls separately from total assembly time and byte limits.
-            co_await self->transfer(bytes.data(), bytes.size(), false, Clock::now() + std::chrono::seconds(60));
-            self->reading = false;
-            co_return bytes;
         } catch (...) {
             self->reading = false;
             self->cancel();
@@ -511,10 +566,19 @@ struct QuicTransport::State : std::enable_shared_from_this<State> {
 };
 QuicTransport::QuicTransport(ruvia::event_loop_ref loop, const ConnectionConfig& config, std::size_t maximum) : state_(std::make_shared<State>(loop, config, maximum)) {}
 QuicTransport::~QuicTransport() { state_->cancel(); }
-asio::awaitable<bool> QuicTransport::connect() { return State::connect(state_); }
+asio::awaitable<bool> QuicTransport::connect(std::chrono::milliseconds handshakeTimeout) { return State::connect(state_, handshakeTimeout); }
 asio::awaitable<void> QuicTransport::send(std::string bytes) { return State::send(state_, std::move(bytes)); }
 asio::awaitable<void> QuicTransport::sendFramed(std::string framedBytes) { return State::sendFramed(state_, std::move(framedBytes)); }
 asio::awaitable<std::string> QuicTransport::receive() { return State::receive(state_); }
 asio::awaitable<void> QuicTransport::close() { return State::close(state_); }
+std::uint64_t QuicTransport::transferredPayloadBytes() const noexcept { return state_->payloadBytes.load(std::memory_order_relaxed); }
+std::chrono::steady_clock::duration QuicTransport::connectedDuration() const noexcept {
+    if (state_->connectedAt == State::Clock::time_point{}) {
+        return State::Clock::duration::zero();
+    }
+    const auto end = state_->endedAt != State::Clock::time_point{} ? state_->endedAt : State::Clock::now();
+    return end >= state_->connectedAt ? end - state_->connectedAt : State::Clock::duration::zero();
+}
+bool QuicTransport::orderlyClosed() const noexcept { return state_->orderlyClose.load(std::memory_order_relaxed); }
 void QuicTransport::cancel() { state_->cancel(); }
 } // namespace ultraterimal::agent

@@ -82,7 +82,7 @@ ruvia::task<std::array<std::shared_ptr<server::DesktopEndpoint>, 4>> pair(server
     }
     co_return endpoints;
 }
-wire::Envelope configuration(std::uint64_t sequence = 2, std::uint64_t generation = 1, std::uint32_t contract = 2) {
+wire::Envelope configuration(std::uint64_t sequence = 2, std::uint64_t generation = 1) {
     auto message = refresh(sequence);
     message.set_channel_id("video");
     message.set_generation(generation);
@@ -90,7 +90,6 @@ wire::Envelope configuration(std::uint64_t sequence = 2, std::uint64_t generatio
     config->set_width(256);
     config->set_height(64);
     config->set_codec("avc1.42C01E");
-    config->set_desktop_optimization_contract(contract);
     return message;
 }
 wire::Envelope video(std::uint64_t sequence, std::uint64_t frame, std::uint64_t generation = 1) {
@@ -109,12 +108,6 @@ wire::Envelope pipelineReport(std::uint64_t sequence = 2, std::uint64_t frame = 
     sample->set_source(wire::DesktopPipelineSample::AGENT_RELAY);
     sample->set_native_write_microseconds(0);
     return message;
-}
-ruvia::task<void> requestOptimization(server::DesktopSession& session, const std::array<std::shared_ptr<server::DesktopEndpoint>, 4>& endpoints, std::uint32_t contract = 2) {
-    auto capabilities = refresh(2);
-    capabilities.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(contract);
-    require(co_await session.forward(endpoints[0], capabilities));
-    require(bool(co_await endpoints[1]->receive({})));
 }
 wire::DesktopStageTiming workerStages() {
     wire::DesktopStageTiming timing;
@@ -168,13 +161,10 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
             require(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10)) == ruvia::sleep_status::elapsed);
             for (std::size_t slot = 0; slot < writers.size(); ++slot) {
                 require(writers[slot].messages.size() == 1 && writers[slot].messages[0].has_channel_ready());
-                require(writers[slot].messages[0].channel_ready().desktop_optimization_contract() == 2);
+                require(writers[slot].messages[0].channel_ready().continuous_frames());
                 require(writers[slot].messages[0].channel_ready().purpose() == (slot >= 2 ? wire::DESKTOP_VIDEO : wire::DESKTOP_INPUT));
                 require(writers[slot].messages[0].channel_ready().desktop_audio() == (slot < 2));
             }
-            auto caps = refresh(2);
-            caps.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(2);
-            require(co_await session.forward(states[0].endpoint, caps));
             require(co_await session.forward(states[3].endpoint, configuration()));
             require(co_await session.forward(states[3].endpoint, video(3, 1)));
             require(co_await ruvia::sleep_for(worker, std::chrono::milliseconds(20)) == ruvia::sleep_status::elapsed);
@@ -240,12 +230,11 @@ ruvia::task<void> exerciseWriters(ruvia::worker_ref worker) {
         }
     }
 }
-ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
+ruvia::task<void> exerciseTelemetry(ruvia::worker_ref worker) {
     auto budget = std::make_shared<server::DesktopBudget>(256 * 1024 * 1024);
     {
         server::DesktopSession session(worker, budget);
         auto endpoints = co_await pair(session, false);
-        co_await requestOptimization(session, endpoints);
         require(co_await session.forward(endpoints[1], pipelineReport())); // Report can overtake even config.
         require(session.diagnostics().pipeline.pendingSamples() == 1 && budget->used == 0);
         require(co_await session.forward(endpoints[3], configuration()));
@@ -268,7 +257,7 @@ ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
         require(session.ready() && budget->used == 0 && session.diagnostics().pipeline.dropped == 1);
         require(co_await session.forward(endpoints[3], video(4, 2)));
         require(bool(co_await endpoints[2]->receive({})));
-        auto feedback = refresh(3);
+        auto feedback = refresh(2);
         auto* quality = feedback.mutable_quality_feedback();
         quality->set_displayed_generation(1);
         quality->set_displayed_frame(2);
@@ -282,7 +271,7 @@ ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
         require(decoded && !decoded->quality_feedback().has_browser_timing() && decoded->quality_feedback().decode_microseconds() == 123 && decoded->quality_feedback().queue_depth() == 3);
         delivered.reset();
         require(session.diagnostics().pipeline.stages[static_cast<std::size_t>(server::DesktopStage::kBrowserDecode)].summary().samples == 1);
-        feedback.set_sequence(4);
+        feedback.set_sequence(3);
         quality->set_displayed_frame(3); // Unknown future canvas, stripped but unobserved.
         require(co_await session.forward(endpoints[0], feedback));
         require(bool(co_await endpoints[1]->receive({})));
@@ -292,73 +281,10 @@ ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
         require(session.ready() && budget->used == 0);
         session.logHealth();
     }
-    // Unknown higher versions and either missing declaration do not activate v2.
-    for (const auto contracts : std::array<std::array<std::uint32_t, 2>, 5>{{{0, 2}, {1, 2}, {3, 2}, {2, 0}, {2, 3}}}) {
-        server::DesktopSession session(worker, budget);
-        auto endpoints = co_await pair(session);
-        co_await requestOptimization(session, endpoints, contracts[0]);
-        require(co_await session.forward(endpoints[1], pipelineReport()));
-        require(co_await session.forward(endpoints[3], configuration(2, 1, contracts[1])));
-        require(bool(co_await endpoints[2]->receive({})));
-        require(co_await session.forward(endpoints[3], video(3, 1)));
-        require(bool(co_await endpoints[2]->receive({})));
-        require(session.diagnostics().pipeline.stages[static_cast<std::size_t>(server::DesktopStage::kRelayNativeWrite)].summary().samples == 0);
-        for (std::size_t index = 0; index <= static_cast<std::size_t>(server::DesktopStage::kVideoEncode); ++index) {
-            require(session.diagnostics().pipeline.stages[index].summary().samples == 0);
-        }
-        auto timed = video(4, 2);
-        timed.mutable_video_frame()->mutable_stage_timing()->set_worker_queue_microseconds(0);
-        require(!(co_await session.forward(endpoints[3], timed)));
-    }
-    for (int diagnostic = 0; diagnostic < 3; ++diagnostic) {
-        server::DesktopSession session(worker, budget);
-        auto endpoints = co_await pair(session);
-        require(co_await session.forward(endpoints[3], configuration()));
-        require(bool(co_await endpoints[2]->receive({})));
-        require(co_await session.forward(endpoints[3], video(3, 1)));
-        require(bool(co_await endpoints[2]->receive({})));
-        if (diagnostic == 0) {
-            require(co_await session.forward(endpoints[1], pipelineReport()));
-            require(session.ready() && budget->used == 0 && session.diagnostics().pipeline.dropped == 1);
-        } else if (diagnostic == 1) {
-            auto feedback = refresh(2);
-            feedback.mutable_quality_feedback()->set_displayed_generation(1);
-            feedback.mutable_quality_feedback()->set_displayed_frame(1);
-            feedback.mutable_quality_feedback()->mutable_browser_timing()->set_decode_microseconds(0);
-            require(co_await session.forward(endpoints[0], feedback));
-            auto delivered = co_await endpoints[1]->receive({});
-            auto decoded = protocol::decodeMessage(delivered->bytes());
-            require(decoded && !decoded->quality_feedback().has_browser_timing());
-            require(session.diagnostics().pipeline.stages[static_cast<std::size_t>(server::DesktopStage::kBrowserDecode)].summary().samples == 0);
-        } else {
-            auto frame = video(4, 2);
-            frame.mutable_video_frame()->mutable_stage_timing()->set_worker_queue_microseconds(0);
-            require(!(co_await session.forward(endpoints[3], frame)));
-        }
-    }
-    // A request after config is deferred until the next generation barrier.
-    for (bool nextGeneration : {false, true}) {
-        server::DesktopSession session(worker, budget);
-        auto endpoints = co_await pair(session);
-        require(co_await session.forward(endpoints[3], configuration()));
-        require(bool(co_await endpoints[2]->receive({})));
-        co_await requestOptimization(session, endpoints);
-        if (nextGeneration) {
-            require(co_await session.forward(endpoints[3], configuration(3, 2)));
-            require(bool(co_await endpoints[2]->receive({})));
-        }
-        auto frame = video(4, 1, nextGeneration ? 2 : 1);
-        frame.mutable_video_frame()->mutable_stage_timing()->set_video_encode_microseconds(0);
-        require((co_await session.forward(endpoints[3], frame)) == nextGeneration);
-        if (nextGeneration) {
-            require(bool(co_await endpoints[2]->receive({})));
-        }
-    }
     // Bad correlation and wrong ingress directions are rejected.
     for (int invalid = 0; invalid < 4; ++invalid) {
         server::DesktopSession session(worker, budget);
         auto endpoints = co_await pair(session);
-        co_await requestOptimization(session, endpoints);
         require(co_await session.forward(endpoints[3], configuration()));
         require(bool(co_await endpoints[2]->receive({})));
         require(co_await session.forward(endpoints[3], video(3, 1)));
@@ -367,7 +293,7 @@ ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
         auto sender = endpoints[0];
         switch (invalid) {
         case 0:
-            message = pipelineReport(3);
+            message = pipelineReport(2);
             break; // Browser may never report Agent stages.
         case 1:
             message = pipelineReport(4);
@@ -382,7 +308,7 @@ ruvia::task<void> exerciseOptimization(ruvia::worker_ref worker) {
             }
             break;
         case 3:
-            message = refresh(3);
+            message = refresh(2);
             message.mutable_quality_feedback()->set_displayed_generation(1);
             message.mutable_quality_feedback()->set_displayed_frame(1);
             message.mutable_quality_feedback()->mutable_browser_timing()->set_decode_microseconds(60000001);
@@ -399,7 +325,6 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         server::DesktopSession session(worker, continuousBudget);
         auto endpoints = co_await pair(session);
         auto caps = refresh(2);
-        caps.mutable_desktop_video_capabilities()->set_desktop_optimization_contract(2);
         caps.mutable_desktop_video_capabilities()->set_continuous_frames(true);
         require(co_await session.forward(endpoints[0], caps));
         require(bool(co_await endpoints[1]->receive({})));
@@ -422,7 +347,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         require(!(co_await session.forward(endpoints[3], repeat))); // A delivery alias cannot replace the content key.
     }
     co_await exerciseWriters(worker);
-    co_await exerciseOptimization(worker);
+    co_await exerciseTelemetry(worker);
     auto budget = std::make_shared<server::DesktopBudget>(256 * 1024 * 1024);
     {
         server::DesktopSession session(worker, budget);
@@ -774,7 +699,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
         frame.set_sequence(4);
         frame.set_frame_id(2);
         frame.mutable_video_frame()->set_timestamp_microseconds(2);
-        frame.mutable_video_frame()->set_encode_microseconds(1234);
+        frame.mutable_video_frame()->mutable_stage_timing()->set_video_encode_microseconds(1234);
         frame.mutable_video_frame()->set_hardware_encoding(true);
         frame.mutable_video_frame()->set_target_frames_per_second(30);
         frame.mutable_video_frame()->set_target_bitrate(4000000);
@@ -849,7 +774,7 @@ ruvia::task<void> exercise(ruvia::worker_ref worker) {
             frame.set_sequence(i + 2);
             frame.set_frame_id(i);
             frame.mutable_video_frame()->set_timestamp_microseconds(i);
-            frame.mutable_video_frame()->set_encode_microseconds(static_cast<std::uint32_t>(i * 1000));
+            frame.mutable_video_frame()->mutable_stage_timing()->set_video_encode_microseconds(static_cast<std::uint32_t>(i * 1000));
             require(co_await session.forward(endpoints[3], frame));
             if (i == 1) {
                 // One active write plus two queued frames must all retain their

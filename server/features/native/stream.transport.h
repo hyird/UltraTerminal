@@ -13,6 +13,7 @@ class NativeStream {
   public:
     virtual ~NativeStream() = default;
     virtual std::string remoteAddress() const { return {}; }
+    virtual bool isQuic() const noexcept { return false; }
     virtual asio::awaitable<void> handshake() = 0;
     virtual asio::awaitable<void> read(std::span<std::byte> bytes) = 0;
     virtual asio::awaitable<void> write(std::span<const std::byte> bytes) = 0;
