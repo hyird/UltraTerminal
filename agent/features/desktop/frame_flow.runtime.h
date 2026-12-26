@@ -73,6 +73,7 @@ class DesktopFrameFlow {
         }
         videoFrameBytes_ = 0;
         videoPacingActive_ = false;
+        partialMotion_ = false;
         updateFrameRate();
         return true;
     }
@@ -88,6 +89,8 @@ class DesktopFrameFlow {
         if (!preserveLink) {
             unloadedTransit_.reset();
             deliveryBytesPerSecond_ = 0;
+            lastCapacitySample_ = 0;
+            lastCapacitySampleAt_ = {};
         }
         resetDeliveryWindow();
         backoffAfterFrame_ = 0;
@@ -95,11 +98,14 @@ class DesktopFrameFlow {
         probingAboveCeiling_ = false;
         videoFrameBytes_ = 0;
         videoPacingActive_ = false;
+        partialMotion_ = false;
         clientFrameLimit_ = kDefaultMaximumInFlightFrames;
         receiverFrameRate_ = kMaximumFramesPerSecond;
         decodeMicroseconds_ = 0;
         congestionSamples_ = 0;
         queueBacklogSamples_ = 0;
+        consecutiveBackoffs_ = 0;
+        narrowWindows_ = 0;
         healthySince_.reset();
     }
     void observeRoundTrip(std::chrono::microseconds elapsed, Clock::time_point now) {
@@ -118,9 +124,11 @@ class DesktopFrameFlow {
         if (elapsed.count() > 0) {
             encodeMicroseconds_ = encodeMicroseconds_ ? (encodeMicroseconds_ * 7 + static_cast<std::uint64_t>(elapsed.count())) / 8 : static_cast<std::uint64_t>(elapsed.count());
         }
-        const auto pixels = std::min(changedPixels, static_cast<std::uint64_t>(width_) * height_);
+        const auto totalPixels = static_cast<std::uint64_t>(width_) * height_;
+        const auto pixels = std::min(changedPixels, totalPixels);
         videoPacingActive_ = type == FrameType::kVideo && pixels != 0;
         if (videoPacingActive_) {
+            partialMotion_ = totalPixels > 0 && pixels * 2 < totalPixels;
             const auto sample = std::min<std::uint64_t>(bytes, 4 * 1024 * 1024);
             // Track sudden large changed frames immediately so a quiet period of
             // 1KB updates cannot starve the first window-drag frame, then decay slowly.
@@ -140,6 +148,7 @@ class DesktopFrameFlow {
     }
     std::size_t byteWindow() const {
         const auto pacingBytesPerSecond = static_cast<std::uint64_t>(rate_.bitrate) / 8;
+        const bool hasCongestionHistory = congestionSamples_ > 0 || congestionCeiling_.has_value();
         const auto delivery = (deliveryBytesPerSecond_ && (congestionSamples_ > 0 || (congestionCeiling_ && !probingAboveCeiling_)))
                                   ? std::min<std::uint64_t>(deliveryBytesPerSecond_, pacingBytesPerSecond)
                                   : pacingBytesPerSecond;
@@ -147,7 +156,13 @@ class DesktopFrameFlow {
         // ACK delay and codec-size variation need a normal two-picture
         // cushion, just as frameWindow has slots beyond the path BDP.
         // Keyframes and repeats cannot inflate it; age/frame guards remain.
-        return static_cast<std::size_t>(std::clamp<std::uint64_t>(std::max(bytes, videoFrameBytes_ * 2), 65536, 4 * 1024 * 1024));
+        const auto frameCushion = hasCongestionHistory
+                                      ? std::min<std::uint64_t>(videoFrameBytes_ * 2, std::max<std::uint64_t>(bytes, delivery / 5))
+                                      : videoFrameBytes_ * 2;
+        const auto minWindow = hasCongestionHistory
+                                   ? std::clamp<std::uint64_t>(delivery / 4, 16384, 65536)
+                                   : 65536ull;
+        return static_cast<std::size_t>(std::clamp<std::uint64_t>(std::max(bytes, frameCushion), minWindow, 4 * 1024 * 1024));
     }
     std::chrono::microseconds maximumFrameAge() const {
         const auto rtt = pathDelay();
@@ -243,15 +258,16 @@ class DesktopFrameFlow {
         const bool validDelivery = ordinaryDelivery && !background_ && !background && decodeMicroseconds <= 25000 &&
                                    (queueDepth <= 2 || retransmitBurstDelivery);
         if (validDelivery) {
-            const auto sinceLastAck = lastAcknowledgedAt_ != Clock::time_point{}
-                                          ? std::chrono::duration_cast<std::chrono::microseconds>(now - lastAcknowledgedAt_)
-                                          : std::chrono::microseconds::max();
-            const bool idleGap = deliveryWindowStart_ == Clock::time_point{} ||
-                                 (found->sent > lastAcknowledgedAt_ && sinceLastAck > std::chrono::milliseconds(250));
+            const auto flightStarted = pending_.front().sent;
+            const bool senderWasIdle = lastAcknowledgedAt_ != Clock::time_point{} &&
+                                       flightStarted > lastAcknowledgedAt_ &&
+                                       flightStarted - lastAcknowledgedAt_ > std::chrono::milliseconds(250);
+            const bool idleGap = deliveryWindowStart_ == Clock::time_point{} || senderWasIdle;
             if (idleGap) {
                 resetDeliveryWindow(now);
             } else {
                 deliveryWindowBytes_ += delivered;
+                ++deliveryWindowAcks_;
                 if (byteSaturated) {
                     deliveryWindowSaturatedBytes_ += delivered;
                     ++deliveryWindowSaturatedAcks_;
@@ -260,7 +276,7 @@ class DesktopFrameFlow {
                     }
                 }
                 const auto windowElapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - deliveryWindowStart_);
-                if (windowElapsed >= std::chrono::milliseconds(250)) {
+                if (windowElapsed >= std::chrono::milliseconds(250) && deliveryWindowAcks_ >= 2) {
                     const auto sample = std::min<std::uint64_t>(
                         100000000,
                         deliveryWindowBytes_ * 1000000 / static_cast<std::uint64_t>(windowElapsed.count()));
@@ -273,6 +289,8 @@ class DesktopFrameFlow {
                         (deliveryWindowCongested_ && deliveryWindowSaturatedBytes_ * 2 >= deliveryWindowBytes_) ||
                         sustainedSaturation;
                     if (capacityLimiting) {
+                        lastCapacitySample_ = sample;
+                        lastCapacitySampleAt_ = now;
                         if (!deliveryBytesPerSecond_) {
                             deliveryBytesPerSecond_ = sample;
                         } else if (sample < deliveryBytesPerSecond_ && transit > maximumFrameAge()) {
@@ -280,10 +298,31 @@ class DesktopFrameFlow {
                         } else {
                             deliveryBytesPerSecond_ = (deliveryBytesPerSecond_ * 3 + sample) / 4;
                         }
-                    } else if (deliveryBytesPerSecond_ && sample > deliveryBytesPerSecond_) {
-                        // Sustained unsaturated delivery above a stale narrow estimate
-                        // smoothly raises the floor without letting short ACK bursts spike it.
-                        deliveryBytesPerSecond_ = (deliveryBytesPerSecond_ * 3 + sample) / 4;
+                        if (deliveryWindowCongested_ && transit > maximumFrameAge()) {
+                            ++narrowWindows_;
+                        } else {
+                            narrowWindows_ = 0;
+                        }
+                        if (!probingAboveCeiling_ && narrowWindows_ >= 2 && deliveryBytesPerSecond_ > 0 &&
+                            deliveryBytesPerSecond_ * 8 * 6 / 5 < rate_.bitrate) {
+                            const auto convergedBps = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                                deliveryBytesPerSecond_ * 8 * 9 / 10, kMinimumVideoBitrate, targetBitrate()));
+                            const auto convergedCeiling = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                                deliveryBytesPerSecond_ * 8, kMinimumVideoBitrate, targetBitrate()));
+                            rate_.bitrate = std::min(rate_.bitrate, convergedBps);
+                            congestionCeiling_ = congestionCeiling_ ? std::min(*congestionCeiling_, convergedCeiling) : convergedCeiling;
+                            probeHold_ = std::min(probeHold_, std::chrono::seconds(8));
+                            backoffAfterFrame_ = lastSent_;
+                            ++consecutiveBackoffs_;
+                            updateFrameRate();
+                        }
+                    } else {
+                        narrowWindows_ = 0;
+                        if (deliveryBytesPerSecond_ && sample > deliveryBytesPerSecond_) {
+                            // Sustained unsaturated delivery above a stale narrow estimate
+                            // smoothly raises the floor without letting short ACK bursts spike it.
+                            deliveryBytesPerSecond_ = (deliveryBytesPerSecond_ * 3 + sample) / 4;
+                        }
                     }
                     resetDeliveryWindow(now);
                 }
@@ -312,7 +351,7 @@ class DesktopFrameFlow {
         // jitter on small flights so one packet retransmit does not halve bitrate.
         const bool severeStall = rawNetworkPressure &&
                                  (transit > maximumFrameAge() + std::chrono::milliseconds(100) ||
-                                  (transit > maximumFrameAge() && ordinaryFlightBytes >= std::max<std::uint64_t>(64 * 1024, pathBytes)));
+                                  (transit > maximumFrameAge() && ordinaryFlightBytes >= std::max<std::uint64_t>(std::min<std::uint64_t>(64 * 1024, byteWindow()), pathBytes)));
         const bool highRttSingleRetransmit = !severeStall &&
                                              pathDelay() >= std::chrono::milliseconds(80) &&
                                              transit <= pathDelay() * 2 + std::chrono::milliseconds(25) &&
@@ -335,13 +374,26 @@ class DesktopFrameFlow {
         } else if (!healthySince_) {
             healthySince_ = now;
         }
-        if (eligibleForBackoff && (now >= adjustAt_ || severeStall) && congestionSamples_ >= 3) {
+        if (eligibleForBackoff && now >= adjustAt_ && congestionSamples_ >= 3) {
             if (networkPressure) {
                 const auto preBackoff = rate_.bitrate;
+                const auto measuredBps = deliveryBytesPerSecond_ * 8;
+                const bool confirmedNarrow = !probingAboveCeiling_ && consecutiveBackoffs_ >= 1 &&
+                                             congestionCeiling_.has_value() && deliveryBytesPerSecond_ > 0 &&
+                                             measuredBps < static_cast<std::uint64_t>(preBackoff) * 2 / 3;
+                const bool freshCapacityFloor = lastCapacitySample_ > 0 &&
+                                                now - lastCapacitySampleAt_ <= std::chrono::seconds(2);
+                const std::uint64_t liveFloorBps = freshCapacityFloor ? lastCapacitySample_ * 8 * 3 / 4 : 0;
+                auto rawSafeCeiling = severeStall ? static_cast<std::uint64_t>(preBackoff) * 2 / 3
+                                                  : static_cast<std::uint64_t>(preBackoff) * 4 / 5;
+                if (severeStall && confirmedNarrow) {
+                    rawSafeCeiling = std::min(rawSafeCeiling, std::max<std::uint64_t>(static_cast<std::uint64_t>(preBackoff) / 8, measuredBps));
+                }
+                if (freshCapacityFloor && liveFloorBps <= preBackoff) {
+                    rawSafeCeiling = std::max(rawSafeCeiling, std::min<std::uint64_t>(preBackoff, lastCapacitySample_ * 8 * 4 / 5));
+                }
                 const auto safeCeiling = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
-                    severeStall ? static_cast<std::uint64_t>(preBackoff) * 2 / 3
-                                : static_cast<std::uint64_t>(preBackoff) * 4 / 5,
-                    kMinimumVideoBitrate, targetBitrate()));
+                    rawSafeCeiling, kMinimumVideoBitrate, targetBitrate()));
                 const auto abundantBitrate = clarityBudgetBitrate() * 2;
                 const auto maxSevereHold = safeCeiling >= abundantBitrate ? std::chrono::seconds(120) : std::chrono::seconds(60);
                 if (!congestionCeiling_) {
@@ -365,11 +417,20 @@ class DesktopFrameFlow {
                 if (deliveryBytesPerSecond_) {
                     const auto deliveryScale = severeStall ? 4u : 9u;
                     const auto deliveryDiv = severeStall ? 5u : 10u;
-                    target = std::min(target, std::max<std::uint64_t>(static_cast<std::uint64_t>(preBackoff) / 2,
-                                                                      deliveryBytesPerSecond_ * 8 * deliveryScale / deliveryDiv));
+                    const auto stepFloor = (severeStall && confirmedNarrow)
+                                               ? static_cast<std::uint64_t>(preBackoff) / 8
+                                               : static_cast<std::uint64_t>(preBackoff) / 2;
+                    target = std::min(target, std::max<std::uint64_t>(stepFloor, measuredBps * deliveryScale / deliveryDiv));
+                }
+                if (freshCapacityFloor && liveFloorBps <= preBackoff) {
+                    target = std::max(target, std::min<std::uint64_t>(static_cast<std::uint64_t>(preBackoff) * 4 / 5, liveFloorBps));
+                    if (preBackoff <= lastCapacitySample_ * 8) {
+                        target = std::max(target, liveFloorBps);
+                    }
                 }
                 rate_.bitrate = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(target, kMinimumVideoBitrate, targetBitrate()));
                 backoffAfterFrame_ = lastSent_;
+                ++consecutiveBackoffs_;
             }
             if (decoderPressure) {
                 receiverFrameRate_ = std::max(kMinimumFramesPerSecond, rate_.framesPerSecond * 4 / 5);
@@ -379,8 +440,14 @@ class DesktopFrameFlow {
             updateFrameRate();
             congestionSamples_ = 0;
             queueBacklogSamples_ = 0;
-            adjustAt_ = now + std::chrono::milliseconds(500);
+            const auto drainCooldown = (networkPressure && severeStall)
+                                           ? std::clamp(std::chrono::duration_cast<Clock::duration>(transit),
+                                                        Clock::duration(std::chrono::milliseconds(500)),
+                                                        Clock::duration(std::chrono::milliseconds(1200)))
+                                           : Clock::duration(std::chrono::milliseconds(500));
+            adjustAt_ = now + drainCooldown;
         } else if (now >= adjustAt_ && healthySince_ && now - *healthySince_ >= std::chrono::seconds(2)) {
+            consecutiveBackoffs_ = 0;
             // Do not inflate target bitrate far above measured link capacity during
             // app-limited small-frame/idle periods once full-FPS clarity is met;
             // allow active probing when actual changed-frame load utilizes at least
@@ -429,6 +496,10 @@ class DesktopFrameFlow {
                     probingAboveCeiling_ = false;
                     if (deliveryBytesPerSecond_ && deliveryBytesPerSecond_ * 8 < rate_.bitrate) {
                         deliveryBytesPerSecond_ = 0;
+                    }
+                    if (lastCapacitySample_ && lastCapacitySample_ * 8 < rate_.bitrate) {
+                        lastCapacitySample_ = 0;
+                        lastCapacitySampleAt_ = {};
                     }
                 }
                 if (rate_.bitrate >= maxTarget) {
@@ -488,6 +559,7 @@ class DesktopFrameFlow {
         deliveryWindowStart_ = start;
         deliveryWindowBytes_ = 0;
         deliveryWindowSaturatedBytes_ = 0;
+        deliveryWindowAcks_ = 0;
         deliveryWindowSaturatedAcks_ = 0;
         deliveryWindowCongested_ = false;
     }
@@ -506,6 +578,8 @@ class DesktopFrameFlow {
         if (background != background_) {
             congestionSamples_ = 0;
             queueBacklogSamples_ = 0;
+            consecutiveBackoffs_ = 0;
+            narrowWindows_ = 0;
             healthySince_.reset();
             lastAcknowledgedAt_ = {};
             resetDeliveryWindow();
@@ -522,8 +596,11 @@ class DesktopFrameFlow {
     void updateFrameRate(bool recover = false, std::uint32_t recoveryStep = 2) {
         // Prefer fewer readable frames on a narrow path. The bitrate remains
         // bounded by capacity even below the per-frame clarity budget.
-        const auto clarityBits = std::max<std::uint64_t>(1024, clarityBudgetBitrate() / kMaximumFramesPerSecond);
-        auto fps = std::min<std::uint64_t>(receiverFrameRate_, rate_.bitrate / clarityBits);
+        const auto fullClarityBits = std::max<std::uint64_t>(1024, clarityBudgetBitrate() / kMaximumFramesPerSecond);
+        const auto effectiveBits = (videoPacingActive_ && partialMotion_ && videoFrameBytes_ > 0)
+                                       ? std::clamp<std::uint64_t>(videoFrameBytes_ * 8 * 3 / 2, fullClarityBits / 4, fullClarityBits)
+                                       : fullClarityBits;
+        auto fps = std::min<std::uint64_t>(receiverFrameRate_, rate_.bitrate / effectiveBits);
         if (encodeMicroseconds_) {
             fps = std::min<std::uint64_t>(fps, 800000ull / encodeMicroseconds_);
         }
@@ -539,13 +616,13 @@ class DesktopFrameFlow {
     std::uint32_t receiverFrameRate_ = kMaximumFramesPerSecond;
     std::uint64_t generation_ = 0, acknowledged_ = 0, lastSent_ = 0, backoffAfterFrame_ = 0;
     std::uint64_t lastContentFrame_ = 0;
-    std::uint64_t deliveryBytesPerSecond_ = 0, deliveryWindowBytes_ = 0, deliveryWindowSaturatedBytes_ = 0, videoFrameBytes_ = 0, encodeMicroseconds_ = 0, decodeMicroseconds_ = 0;
-    std::uint32_t deliveryWindowSaturatedAcks_ = 0;
-    bool videoPacingActive_ = false, deliveryWindowCongested_ = false;
+    std::uint64_t deliveryBytesPerSecond_ = 0, lastCapacitySample_ = 0, deliveryWindowBytes_ = 0, deliveryWindowSaturatedBytes_ = 0, videoFrameBytes_ = 0, encodeMicroseconds_ = 0, decodeMicroseconds_ = 0;
+    std::uint32_t deliveryWindowAcks_ = 0, deliveryWindowSaturatedAcks_ = 0, consecutiveBackoffs_ = 0, narrowWindows_ = 0;
+    bool videoPacingActive_ = false, partialMotion_ = false, deliveryWindowCongested_ = false;
     std::deque<Pending> pending_;
     std::size_t pendingBytes_ = 0;
     WindowedMinDelay roundTrip_, baseline_, unloadedTransit_;
-    Clock::time_point lastAcknowledgedAt_{}, deliveryWindowStart_{}, adjustAt_{};
+    Clock::time_point lastAcknowledgedAt_{}, deliveryWindowStart_{}, lastCapacitySampleAt_{}, adjustAt_{};
     std::optional<Clock::time_point> healthySince_;
     std::optional<std::uint32_t> congestionCeiling_;
     std::chrono::seconds probeHold_{std::chrono::seconds(8)};

@@ -245,7 +245,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
                     connection->replies.enqueue(std::move(message));
                     heartbeatPending = true;
-                    armDeadline(std::chrono::seconds(heartbeatSeconds * 2));
+                    armDeadline(std::chrono::seconds(heartbeatSeconds * 3));
                 }
                 if (co_await ruvia::sleep_for(loop.worker(), std::chrono::seconds(heartbeatSeconds), connection->tasks.token()) != ruvia::sleep_status::elapsed) {
                     co_return;
@@ -301,7 +301,7 @@ struct ControlRuntime::State : std::enable_shared_from_this<State> {
                 }
                 incomingSequence = message->sequence();
                 if (heartbeatPending && heartbeatSeconds > 0) {
-                    armDeadline(std::chrono::seconds(heartbeatSeconds * 2));
+                    armDeadline(std::chrono::seconds(heartbeatSeconds * 3));
                 }
                 route(*message);
             }

@@ -18,6 +18,7 @@
 #include "ultraterimal/protocol/update.protocol.h"
 namespace ultraterimal::server {
 namespace {
+constexpr auto kControlLivenessTimeout = std::chrono::seconds(60);
 struct ConnectionLease {
     std::unordered_map<std::string, std::shared_ptr<ControlConnection>>& connections;
     std::string id;
@@ -122,7 +123,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
     log::info("agent_connected device_id={} version={}", device.id, protocol::updateVersion(connection.agentVersion) ? connection.agentVersion : "unknown");
     connection.ready = true;
     publishClusterStatus(runtime, "o:" + device.id);
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    deadline = std::chrono::steady_clock::now() + kControlLivenessTimeout;
     auto logWindow = std::chrono::steady_clock::now();
     unsigned logBatches = 0;
     while ((message = co_await socket.read())) {
@@ -136,6 +137,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             break;
         }
         received = incoming->sequence();
+        deadline = std::chrono::steady_clock::now() + kControlLivenessTimeout;
         if (incoming->has_agent_update_result()) {
             const auto& result = incoming->agent_update_result();
             const auto receipt = co_await runtime.updates.record(ruvia::db(context), device, connection.agentVersion, result);
@@ -247,7 +249,7 @@ ruvia::task<void> exchangeControl(Context& context, Connection& socket, const De
             closeReason = "queue_closed";
             break;
         }
-        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        deadline = std::chrono::steady_clock::now() + kControlLivenessTimeout;
     }
 }
 } // namespace

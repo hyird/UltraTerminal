@@ -463,6 +463,65 @@ void highRttRandomLossRetransmitDoesNotCollapseBitrate() {
     require(flow.rate().bitrate == before, "High-RTT single random loss retransmit slashed bitrate");
 }
 
+void pishanNarrowUplinkInteractiveDesktop() {
+    // Model the measured 皮山县 session: 2274x1230, 68ms RTT, ~1.12 Mbps uplink
+    // (140 KB/s), ~18ms OpenH264 software encode.
+    DesktopFrameFlow flow;
+    require(flow.setGeometry(2274, 1230), "2274x1230 geometry rejected");
+    auto now = DesktopFrameFlow::Clock::time_point{1s};
+    auto wireFree = now;
+    auto encodeAt = now;
+    flow.observeRoundTrip(68ms, now);
+    struct Ack {
+        std::uint64_t frame;
+        DesktopFrameFlow::Clock::time_point due;
+    };
+    std::deque<Ack> acks;
+    std::uint64_t id = 0;
+    constexpr std::uint32_t kLinkBytesPerSecond = 140000;
+    auto runPhase = [&](std::chrono::seconds duration, std::uint32_t frameBytes, std::uint64_t changedPixels, std::size_t& peakBytes) {
+        const auto end = now + duration;
+        while (now < end) {
+            while (!acks.empty() && acks.front().due <= now) {
+                require(flow.acknowledge(1, acks.front().frame, 1500, 0, now, false, 128), "Pishan ACK rejected");
+                acks.pop_front();
+            }
+            if (now >= encodeAt && flow.canEncode(now)) {
+                const auto rate = flow.rate();
+                flow.observeFrame(FrameType::kVideo, frameBytes, changedPixels, 18ms);
+                flow.sent(1, ++id, now, frameBytes, FrameType::kVideo);
+                wireFree = std::max(wireFree, now) + std::chrono::microseconds(static_cast<std::uint64_t>(frameBytes) * 1000000 / kLinkBytesPerSecond);
+                const auto due = wireFree + 68ms + 1500us;
+                acks.push_back({id, acks.empty() ? due : std::max(due, acks.back().due)});
+                encodeAt = now + std::chrono::microseconds(1000000 / rate.framesPerSecond);
+                peakBytes = std::max(peakBytes, flow.pendingBytes());
+            }
+            now += 1ms;
+        }
+    };
+    std::size_t dragPeakBytes = 0;
+    runPhase(3s, 38000, 2274ull * 1230, dragPeakBytes);
+    const auto afterDragSnap = flow.snapshot(now);
+    const auto afterDragRate = flow.rate();
+    std::cout << "pishan_after_drag bitrate=" << afterDragRate.bitrate << " fps=" << afterDragRate.framesPerSecond
+              << " delivery_bps=" << static_cast<std::uint64_t>(afterDragSnap.deliveryBytesPerSecond) * 8
+              << " byte_window=" << afterDragSnap.byteWindow << " peak_bytes=" << dragPeakBytes << '\n';
+    require(afterDragSnap.deliveryBytesPerSecond > 0, "Pishan >250ms narrow-uplink frames lost delivery capacity sampling");
+    require(afterDragRate.bitrate >= 750000 && afterDragRate.bitrate <= 1500000,
+            "Pishan drag burst did not converge cleanly near narrow uplink capacity");
+    require(afterDragSnap.byteWindow <= 45000, "Pishan narrow uplink byte window stayed too large");
+
+    std::size_t uiPeakBytes = 0;
+    runPhase(6s, 1800, 360ull * 240, uiPeakBytes);
+    const auto afterUiSnap = flow.snapshot(now);
+    const auto afterUiRate = flow.rate();
+    std::cout << "pishan_after_ui bitrate=" << afterUiRate.bitrate << " fps=" << afterUiRate.framesPerSecond
+              << " byte_window=" << afterUiSnap.byteWindow << " peak_bytes=" << uiPeakBytes << '\n';
+    require(afterUiRate.framesPerSecond >= 30, "Pishan small partial UI updates stayed locked below 30 FPS");
+    require(afterUiRate.bitrate >= 750000, "Pishan partial UI updates regressed bitrate below healthy floor");
+    require(uiPeakBytes <= 120000, "Pishan partial UI updates built excessive in-flight backlog");
+}
+
 } // namespace
 int main() {
     try {
@@ -482,6 +541,7 @@ int main() {
         generationResetPreservesLearnedLinkCapacity();
         retransmitBurstQueueDepthStillMeasuresDeliveryRate();
         highRttRandomLossRetransmitDoesNotCollapseBitrate();
+        pishanNarrowUplinkInteractiveDesktop();
         auto now = DesktopFrameFlow::Clock::time_point{1s};
         DesktopFrameFlow flow;
         DesktopFrameFlow motionCredit;
