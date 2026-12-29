@@ -38,7 +38,8 @@ void measureCapturePipeline(bool verifyReadback, bool forceStaging) {
     using namespace ultraterimal;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     test::TestSurface surface;
-    agent::DesktopCapture capture;
+    agent::DesktopDisplayTopologyLease topology;
+    agent::DesktopCapture capture(topology);
     std::unique_ptr<agent::SoftwareVideoEncoder> encoder;
     std::vector<std::uint8_t> pixels;
     std::vector<double> painting, capturing, encoding, paintToPresent, presentToCapture, acquire, copyDispatch, mapWait, rowCopy;
@@ -167,8 +168,9 @@ void measureCaptureReadback(bool forceStaging, bool verifyWithStaging) {
     std::uint32_t width = 0, height = 0;
     bool desktopImageInSystemMemory = false;
     std::size_t verifiedFrames = 0;
+    agent::DesktopDisplayTopologyLease topology;
     for (std::size_t index = 0; index < samples; ++index) {
-        agent::DesktopCapture capture;
+        agent::DesktopCapture capture(topology);
         agent::CaptureTiming timing;
         timing.forceStaging = forceStaging;
         timing.verifyWithStaging = verifyWithStaging;
@@ -200,7 +202,8 @@ void measureCaptureReadback(bool forceStaging, bool verifyWithStaging) {
 }
 void verifyLiveCaptureReadback() {
     using namespace ultraterimal;
-    agent::DesktopCapture capture;
+    agent::DesktopDisplayTopologyLease topology;
+    agent::DesktopCapture capture(topology);
     std::vector<std::uint8_t> pixels;
     std::vector<double> mapWait, rowCopy, stagingMapWait, stagingRowCopy, acquire;
     unsigned timeouts = 0, cursorOnly = 0, verified = 0;
@@ -257,7 +260,8 @@ void verifyLiveScrollCapture(bool forceStaging) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     test::TestSurface surface;
     surface.paint(RGB(208, 32, 32));
-    agent::DesktopCapture capture;
+    agent::DesktopDisplayTopologyLease topology;
+    agent::DesktopCapture capture(topology);
     std::vector<std::uint8_t> pixels;
     unsigned frames = 0;
     constexpr unsigned scrolls = 180;

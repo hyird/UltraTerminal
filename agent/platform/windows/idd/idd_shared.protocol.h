@@ -9,15 +9,13 @@
 
 namespace ultraterimal::agent::idd {
 
-inline constexpr wchar_t kShmName[] = L"Global\\UltraterimalIddFrameShm";
-inline constexpr wchar_t kEventName[] = L"Global\\UltraterimalIddFrameEvent";
-inline constexpr wchar_t kModeRequestEventName[] = L"Global\\UltraterimalIddModeRequestEvent";
-inline constexpr wchar_t kModeAckEventName[] = L"Global\\UltraterimalIddModeAckEvent";
+inline constexpr wchar_t kShmName[] = L"Global\\UltraterimalIddFrameShmV5";
+inline constexpr wchar_t kEventName[] = L"Global\\UltraterimalIddFrameEventV5";
 inline constexpr wchar_t kHardwareId[] = L"Root\\UltraterimalIdd";
 inline constexpr wchar_t kAdapterFriendlyName[] = L"Ultraterimal Virtual Display";
 
 inline constexpr std::uint32_t kShmMagic = 0x55544944u; // "UTID"
-inline constexpr std::uint32_t kShmVersion = 4u;
+inline constexpr std::uint32_t kShmVersion = 5u;
 inline constexpr std::uint32_t kSlotCount = 3u;
 inline constexpr std::uint32_t kMinCustomWidth = 640u;
 inline constexpr std::uint32_t kMinCustomHeight = 480u;
@@ -189,10 +187,6 @@ struct SharedHeader {
     std::atomic<std::uint32_t> reserved{0};
     std::atomic<std::uint64_t> frameSeq{0};
     std::atomic<std::uint64_t> heartbeatQpc{0};
-    std::atomic<std::uint32_t> requestedWidth{0};
-    std::atomic<std::uint32_t> requestedHeight{0};
-    std::atomic<std::uint32_t> requestedModeSeq{0};
-    std::atomic<std::uint32_t> appliedModeSeq{0};
     SlotMetadata slots[kSlotCount]{};
 };
 

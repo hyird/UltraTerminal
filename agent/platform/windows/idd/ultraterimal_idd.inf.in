@@ -35,6 +35,7 @@ ServiceBinary=%13%\ultraterimal_idd.dll
 UmdfExtensions=IddCx0102
 
 [UltraterimalIdd_HW_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;WD)"
 HKR,,"UpperFilters",0x00010000,"IndirectKmd"
 HKR,"WUDF","DeviceGroup",0x00000000,"IddCx"
 

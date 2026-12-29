@@ -59,6 +59,7 @@ struct PreparedVideoStep {
 // which touch strictly disjoint state (encoder vs capture, distinct YUV buffers).
 // requestedRevision is the owner loop's cancellation/publication barrier.
 struct DesktopVideoWorker {
+    DesktopDisplayTopologyLease topology;
     std::unique_ptr<DesktopCapture> capture;
     std::unique_ptr<VideoEncoder> encoder;
     std::optional<CapturedFrame> retained;

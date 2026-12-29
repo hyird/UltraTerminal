@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "desktop.transport.h"
+#include "idd_topology.transport.h"
 #include "ultraterimal/protocol/message.protocol.h"
 
 struct ID3D11Device;
@@ -76,7 +77,7 @@ class DesktopCapture {
     struct DisplayMode {
         std::uint32_t width, height;
     };
-    explicit DesktopCapture(std::uint32_t displayIndex = 0, bool preferIddTopology = true);
+    explicit DesktopCapture(DesktopDisplayTopologyLease& topology, std::uint32_t displayIndex = 0, bool preferIddTopology = true);
     ~DesktopCapture();
     DesktopCapture(const DesktopCapture&) = delete;
     DesktopCapture& operator=(const DesktopCapture&) = delete;
@@ -104,6 +105,7 @@ class DesktopCapture {
 
   private:
     struct State;
+    DesktopDisplayTopologyLease& topology_;
     std::unique_ptr<State> state_;
 };
 } // namespace ultraterimal::agent

@@ -14,7 +14,8 @@
 int main() {
     using namespace ultraterimal::agent;
     try {
-        DesktopCapture capture;
+        DesktopDisplayTopologyLease topology;
+        DesktopCapture capture(topology);
         std::optional<CapturedFrame> pixels;
         CaptureTiming timing;
         for (unsigned attempt = 0; attempt < 20 && !pixels; ++attempt) {

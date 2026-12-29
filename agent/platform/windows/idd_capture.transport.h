@@ -33,11 +33,6 @@ class IddSharedCapture {
                             std::uint32_t expectedWidth = 0,
                             std::uint32_t expectedHeight = 0) noexcept;
 
-    // Requests the IDD driver to dynamically register a custom even resolution
-    // (640x480..3840x2160) via IddCxMonitorUpdateModes so Windows accepts it.
-    bool requestCustomMode(std::uint32_t width, std::uint32_t height,
-                           std::chrono::milliseconds timeout = std::chrono::milliseconds(500)) noexcept;
-
     // Reads the next frame (or the latest frame on first capture).
     // Returns false on timeout (no new frame); returns true when a frame was
     // delivered (either via directConsumer or into frame.bgra).

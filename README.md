@@ -195,6 +195,8 @@ location / {
 
 Windows Server 2016（桌面体验）的远程桌面需要支持 DXGI Desktop Duplication 的显示输出；交互终端在无 ConPTY 的旧版系统（如 Server 2016）上通过随附的 WinPTY 运行，附带的虚拟显示驱动要求 Server 2022 或更新版本。
 
+Windows Agent 保留已安装的虚拟显示适配器，但空闲时不连接虚拟显示器。有活动硬件显示器时，远控直接使用原显示器；无屏或仅有软件、虚拟显卡时，按需接入虚拟屏。截图和桌面操作优先使用现有显示，缺少输出时才临时接入。最后一个使用方退出后虚拟屏断开，无需卸载驱动。
+
 ## 持续集成
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 `main` 推送、PR 与手动触发时运行：

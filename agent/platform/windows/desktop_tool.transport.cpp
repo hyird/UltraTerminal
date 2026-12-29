@@ -53,9 +53,12 @@ wire::DesktopToolErrorCode mapCaptureError(wire::DesktopFault::Code code) noexce
     }
 }
 
-DisplayBounds resolveAttachedDisplayBounds(std::uint32_t displayIndex) {
+DisplayBounds resolveAttachedDisplayBounds(DesktopDisplayTopologyLease& topology, std::uint32_t displayIndex) {
     (void)requireInputDesktop();
     const ScopedDpiContext dpiRestore;
+    if (displayIndex == 0) {
+        (void)topology.prepare(false);
+    }
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         throw DesktopChanged("Cannot enumerate displays");
@@ -172,11 +175,12 @@ wire::DesktopSnapshotResult executeDesktopSnapshot(const wire::DesktopSnapshotSt
     const std::uint32_t targetMaxH = request.max_height() ? request.max_height() : 720;
 
     try {
+        DesktopDisplayTopologyLease topology;
         std::optional<CapturedFrame> captured;
         std::vector<std::uint8_t> reusable;
         for (int recreation = 0; recreation < 2 && !captured; ++recreation) {
             try {
-                DesktopCapture capture(request.display_index(), false);
+                DesktopCapture capture(topology, request.display_index(), false);
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
                 while (std::chrono::steady_clock::now() < deadline) {
                     auto frame = capture.nextFrame(std::chrono::milliseconds(250), &reusable);
@@ -250,7 +254,8 @@ wire::DesktopActionResult executeDesktopAction(const wire::DesktopActionRequest&
     }
 
     try {
-        const auto bounds = resolveAttachedDisplayBounds(request.display_index());
+        DesktopDisplayTopologyLease topology;
+        const auto bounds = resolveAttachedDisplayBounds(topology, request.display_index());
         DesktopInput input(bounds.left, bounds.top, bounds.width, bounds.height, DesktopInput::Ownership::kPreempt);
         result.set_display_width(bounds.width);
         result.set_display_height(bounds.height);

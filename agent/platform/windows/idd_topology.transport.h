@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "handle.types.h"
+
 namespace ultraterimal::agent {
 
 // Returns true when an adapter description belongs to Ultraterimal's IDD driver.
@@ -17,34 +19,37 @@ bool isSoftwareDisplayAdapter(std::wstring_view description, std::uint32_t vendo
 // backed by Ultraterimal Virtual Display.
 bool isDisplayUltraterimalIdd(std::wstring_view displayDeviceName) noexcept;
 
-// Ensures Ultraterimal Virtual Display is the sole active primary monitor when
-// the machine has no active real hardware GPU monitor (headless or software/VM
-// display only). Leaves machines with real hardware GPU monitors untouched.
-// When requestedWidth/requestedHeight form a valid custom mode, prefers that
-// resolution during takeover so the desktop does not briefly switch through
-// 1920x1080. Returns true if Ultraterimal Virtual Display is now the sole active
-// primary.
-bool ensureIddPrimaryIfSoftwareDisplay(std::uint32_t requestedWidth = 0, std::uint32_t requestedHeight = 0) noexcept;
+struct ActiveDisplays {
+    bool hardware = false;
+    bool software = false;
+    bool idd = false;
 
-// Restores the non-IDD active display topology (or re-enables available non-IDD
-// monitors from QDC_ALL_PATHS when no saved snapshot exists) so VNC or physical
-// displays do not stay black after all remote desktop sessions disconnect.
-bool restoreDisplayTopologyAfterIdd() noexcept;
+    // A one-shot tool can share an existing IDD, but should not replace a
+    // usable VM console just to take a screenshot or resolve input geometry.
+    bool needsIdd(bool preferIdd) const noexcept {
+        return !hardware && (idd || preferIdd || !software);
+    }
+};
 
-// Cross-process RAII lease held by active desktop worker processes. When the
-// last active desktop worker exits, restores the pre-IDD display topology.
+// One lease per desktop operation, not per DXGI capture. Keep it across
+// capture resets, desktop changes and resize requests.
 class DesktopDisplayTopologyLease {
   public:
-    DesktopDisplayTopologyLease() noexcept;
+    DesktopDisplayTopologyLease() noexcept = default;
     ~DesktopDisplayTopologyLease();
 
     DesktopDisplayTopologyLease(const DesktopDisplayTopologyLease&) = delete;
     DesktopDisplayTopologyLease& operator=(const DesktopDisplayTopologyLease&) = delete;
 
+    bool prepare(bool preferIdd) noexcept;
+    bool connected() const noexcept { return static_cast<bool>(device_); }
+    bool requestCustomMode(std::uint32_t width, std::uint32_t height) noexcept;
+
   private:
-    std::uint32_t pid_ = 0;
-    void* mapping_ = nullptr;
-    bool acquired_ = false;
+    void releaseLocked() noexcept;
+
+    UniqueHandle device_;
+    UniqueHandle snapshot_;
 };
 
 } // namespace ultraterimal::agent

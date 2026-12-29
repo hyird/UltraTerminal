@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "idd_control.protocol.h"
 #include "idd_shared.protocol.h"
 
 #ifndef IDD_STRUCTURE_SIZE
@@ -129,7 +130,7 @@ std::uint64_t queryQpcTicks() noexcept {
 
 class SharedMemoryPublisher {
   public:
-    explicit SharedMemoryPublisher(bool headerOnly = false) noexcept : headerOnly_(headerOnly) {
+    SharedMemoryPublisher() noexcept {
         slotPendingDirty_.fill(DirtyBand{0u, 0u, 0u, true});
     }
     ~SharedMemoryPublisher() { close(); }
@@ -144,30 +145,22 @@ class SharedMemoryPublisher {
         if (!mapping_) {
             return;
         }
-        const std::size_t viewBytes = headerOnly_ ? sizeof(SharedHeader) : sizeof(SharedRegion);
-        auto* view = MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, viewBytes);
+        auto* view = MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedRegion));
         if (!view) {
             CloseHandle(mapping_);
             mapping_ = nullptr;
             return;
         }
-        header_ = static_cast<SharedHeader*>(view);
-        if (!headerOnly_) {
-            region_ = static_cast<SharedRegion*>(view);
-            event_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kEventName);
-        } else {
-            modeRequestEvent_ = OpenEventW(SYNCHRONIZE, FALSE, kModeRequestEventName);
-            modeAckEvent_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kModeAckEventName);
-        }
-        if (header_->magic.load(std::memory_order_acquire) != kShmMagic ||
-            header_->version.load(std::memory_order_acquire) != kShmVersion) {
+        auto* region = static_cast<SharedRegion*>(view);
+        if (region->header.version.load(std::memory_order_acquire) != kShmVersion ||
+            region->header.magic.load(std::memory_order_relaxed) != kShmMagic) {
+            UnmapViewOfFile(view);
             close();
+            return;
         }
-    }
-
-    HANDLE modeRequestEvent() noexcept {
-        ensureOpen();
-        return modeRequestEvent_;
+        region_ = region;
+        header_ = &region_->header;
+        event_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kEventName);
     }
 
     bool needsInitialFrame() noexcept {
@@ -177,34 +170,6 @@ class SharedMemoryPublisher {
 
     bool hasPublishedFrame() const noexcept {
         return header_ && header_->frameSeq.load(std::memory_order_relaxed) != 0;
-    }
-
-    bool pollCustomModeRequest(UINT& outWidth, UINT& outHeight, std::uint32_t& outSeq) noexcept {
-        ensureOpen();
-        if (!header_) {
-            return false;
-        }
-        const auto reqSeq = header_->requestedModeSeq.load(std::memory_order_acquire);
-        const auto appSeq = header_->appliedModeSeq.load(std::memory_order_relaxed);
-        if (reqSeq == 0 || reqSeq == appSeq) {
-            return false;
-        }
-        outWidth = header_->requestedWidth.load(std::memory_order_relaxed);
-        outHeight = header_->requestedHeight.load(std::memory_order_relaxed);
-        outSeq = reqSeq;
-        return true;
-    }
-
-    void acknowledgeCustomMode(std::uint32_t seq) noexcept {
-        if (header_) {
-            header_->appliedModeSeq.store(seq, std::memory_order_release);
-        }
-        if (!modeAckEvent_) {
-            modeAckEvent_ = OpenEventW(EVENT_MODIFY_STATE, FALSE, kModeAckEventName);
-        }
-        if (modeAckEvent_) {
-            SetEvent(modeAckEvent_);
-        }
     }
 
     void markActive(bool active, bool inSysMem) noexcept {
@@ -222,9 +187,7 @@ class SharedMemoryPublisher {
 
     void close() noexcept {
         if (header_) {
-            if (!headerOnly_) {
-                header_->driverActive.store(0u, std::memory_order_release);
-            }
+            header_->driverActive.store(0u, std::memory_order_release);
             UnmapViewOfFile(header_);
             header_ = nullptr;
             region_ = nullptr;
@@ -236,14 +199,6 @@ class SharedMemoryPublisher {
         if (event_) {
             CloseHandle(event_);
             event_ = nullptr;
-        }
-        if (modeRequestEvent_) {
-            CloseHandle(modeRequestEvent_);
-            modeRequestEvent_ = nullptr;
-        }
-        if (modeAckEvent_) {
-            CloseHandle(modeAckEvent_);
-            modeAckEvent_ = nullptr;
         }
         slotPendingDirty_.fill(DirtyBand{0u, 0u, 0u, true});
         lastWidth_ = 0;
@@ -339,11 +294,8 @@ class SharedMemoryPublisher {
     }
 
   private:
-    bool headerOnly_ = false;
     HANDLE mapping_ = nullptr;
     HANDLE event_ = nullptr;
-    HANDLE modeRequestEvent_ = nullptr;
-    HANDLE modeAckEvent_ = nullptr;
     SharedHeader* header_ = nullptr;
     SharedRegion* region_ = nullptr;
     std::array<DirtyBand, kSlotCount> slotPendingDirty_{};
@@ -588,11 +540,17 @@ struct DeviceContext {
     IDDCX_ADAPTER adapter = nullptr;
     std::mutex monitorMutex;
     IDDCX_MONITOR monitor = nullptr;
-    std::atomic<bool> stopModeWatcher{false};
-    HANDLE modeStopEvent = nullptr;
-    std::thread modeWatcher;
+    bool ready = false;
+    std::size_t leases = 0;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DeviceContext, getDeviceContext)
+
+// WDF zeroes this context for every open, including opens by Windows itself.
+// Only an explicit acquire on a writable handle may attach a monitor.
+struct FileContext {
+    bool acquired;
+};
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FileContext, getFileContext)
 
 struct AdapterContext {
     DeviceContext* deviceCtx = nullptr;
@@ -727,86 +685,130 @@ NTSTATUS createAndArriveMonitor(DeviceContext* devCtx) noexcept {
     return status;
 }
 
-void runModeWatcher(DeviceContext* devCtx) noexcept {
-    SharedMemoryPublisher watcher(true);
-    while (!devCtx->stopModeWatcher.load(std::memory_order_acquire)) {
-        UINT reqW = 0;
-        UINT reqH = 0;
-        std::uint32_t reqSeq = 0;
-        if (watcher.pollCustomModeRequest(reqW, reqH, reqSeq)) {
-            if (isValidCustomMode(reqW, reqH) && devCtx->adapter) {
-                try {
-                    {
-                        std::lock_guard lock(gCustomModeMutex);
-                        gCustomMode = {reqW, reqH, 60};
-                    }
-                    std::lock_guard monitorLock(devCtx->monitorMutex);
-                    if (devCtx->monitor) {
-                        (void)IddCxMonitorDeparture(devCtx->monitor);
-                        devCtx->monitor = nullptr;
-                    }
-                    (void)createAndArriveMonitor(devCtx);
-                } catch (...) {
-                }
+NTSTATUS departMonitor(DeviceContext* ctx) noexcept {
+    if (!ctx->monitor) {
+        return STATUS_SUCCESS;
+    }
+    const auto status = IddCxMonitorDeparture(ctx->monitor);
+    if (NT_SUCCESS(status)) {
+        // IddCx destroys the monitor on departure.
+        ctx->monitor = nullptr;
+    }
+    return status;
+}
+
+NTSTATUS controlMonitor(DeviceContext* ctx, WDFREQUEST request, size_t inputSize, ULONG code) {
+    const auto file = WdfRequestGetFileObject(request);
+    if (!file) {
+        return STATUS_INVALID_HANDLE;
+    }
+    auto* client = getFileContext(file);
+    std::lock_guard lock(ctx->monitorMutex);
+    if (!ctx->ready) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (code == kAcquireMonitor && !inputSize) {
+        if (!ctx->monitor) {
+            const auto status = createAndArriveMonitor(ctx);
+            if (!NT_SUCCESS(status)) {
+                return status;
             }
-            watcher.acknowledgeCustomMode(reqSeq);
         }
-        HANDLE reqEvent = watcher.modeRequestEvent();
-        if (devCtx->modeStopEvent && reqEvent) {
-            HANDLE handles[2] = {reqEvent, devCtx->modeStopEvent};
-            const DWORD waited = WaitForMultipleObjects(2, handles, FALSE, 500);
-            if (waited == WAIT_OBJECT_0 + 1) {
-                break;
-            }
-        } else if (devCtx->modeStopEvent) {
-            if (WaitForSingleObject(devCtx->modeStopEvent, 50) == WAIT_OBJECT_0) {
-                break;
-            }
-        } else {
-            Sleep(50);
+        if (!client->acquired) {
+            client->acquired = true;
+            ++ctx->leases;
         }
+        return STATUS_SUCCESS;
+    }
+    if (!client->acquired) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (code == kCheckLastLease && !inputSize) {
+        return ctx->leases == 1 ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    }
+    if (code != kSetCustomMode || inputSize != sizeof(CustomMode)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    void* input = nullptr;
+    auto status = WdfRequestRetrieveInputBuffer(request, sizeof(CustomMode), &input, nullptr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    const auto mode = *static_cast<const CustomMode*>(input);
+    if (!isValidCustomMode(mode.width, mode.height)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    status = departMonitor(ctx);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    DisplayModeSpec previous;
+    {
+        std::lock_guard modeLock(gCustomModeMutex);
+        previous = gCustomMode;
+        gCustomMode = {mode.width, mode.height, 60};
+    }
+    status = createAndArriveMonitor(ctx);
+    if (!NT_SUCCESS(status)) {
+        {
+            std::lock_guard modeLock(gCustomModeMutex);
+            gCustomMode = previous;
+        }
+        (void)createAndArriveMonitor(ctx);
+    }
+    return status;
+}
+
+void EvtDeviceIoControl(WDFDEVICE device, WDFREQUEST request, size_t outputSize, size_t inputSize, ULONG code) noexcept {
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    if (!outputSize && (code == kAcquireMonitor || code == kCheckLastLease || code == kSetCustomMode)) {
+        try {
+            status = controlMonitor(getDeviceContext(device), request, inputSize, code);
+        } catch (...) {
+            status = STATUS_UNSUCCESSFUL;
+        }
+    }
+    WdfRequestComplete(request, status);
+}
+
+// File close runs after all requests on this file have retired, even when
+// the owner was killed between submitting an acquire and reading its result.
+void EvtFileClose(WDFFILEOBJECT file) noexcept {
+    if (!getFileContext(file)->acquired) {
+        return;
+    }
+    auto* ctx = getDeviceContext(WdfFileObjectGetDevice(file));
+    try {
+        std::lock_guard lock(ctx->monitorMutex);
+        if (--ctx->leases != 0) {
+            return;
+        }
+        if (!NT_SUCCESS(departMonitor(ctx))) {
+            WdfDeviceSetFailed(ctx->device, WdfDeviceFailedAttemptRestart);
+            return;
+        }
+        std::lock_guard modeLock(gCustomModeMutex);
+        gCustomMode = {};
+    } catch (...) {
+        WdfDeviceSetFailed(ctx->device, WdfDeviceFailedAttemptRestart);
     }
 }
 
 void EvtDeviceContextCleanup(WDFOBJECT object) noexcept {
-    auto* ctx = getDeviceContext(object);
-    ctx->stopModeWatcher.store(true, std::memory_order_release);
-    if (ctx->modeStopEvent) {
-        SetEvent(ctx->modeStopEvent);
-    }
-    if (ctx->modeWatcher.joinable()) {
-        ctx->modeWatcher.join();
-    }
-    if (ctx->modeStopEvent) {
-        CloseHandle(ctx->modeStopEvent);
-        ctx->modeStopEvent = nullptr;
-    }
-    ctx->~DeviceContext();
+    getDeviceContext(object)->~DeviceContext();
 }
 
 NTSTATUS EvtAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_FINISHED* inArgs) noexcept {
-    if (!NT_SUCCESS(inArgs->AdapterInitStatus)) {
-        return STATUS_SUCCESS;
-    }
-    auto* devCtx = getAdapterContext(adapter)->deviceCtx;
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-    try {
-        std::lock_guard monitorLock(devCtx->monitorMutex);
-        status = createAndArriveMonitor(devCtx);
-    } catch (...) {
-        return STATUS_UNSUCCESSFUL;
-    }
-    if (NT_SUCCESS(status) && !devCtx->modeWatcher.joinable()) {
+    if (NT_SUCCESS(inArgs->AdapterInitStatus)) {
+        auto* ctx = getAdapterContext(adapter)->deviceCtx;
         try {
-            devCtx->stopModeWatcher.store(false, std::memory_order_release);
-            if (!devCtx->modeStopEvent) {
-                devCtx->modeStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            }
-            devCtx->modeWatcher = std::thread(runModeWatcher, devCtx);
+            std::lock_guard lock(ctx->monitorMutex);
+            ctx->ready = true;
         } catch (...) {
+            return STATUS_UNSUCCESSFUL;
         }
     }
-    return status;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) noexcept {
@@ -864,6 +866,7 @@ NTSTATUS EvtDriverDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) noexcept {
 
     IDD_CX_CLIENT_CONFIG config;
     IDD_CX_CLIENT_CONFIG_INIT(&config);
+    config.EvtIddCxDeviceIoControl = EvtDeviceIoControl;
     config.EvtIddCxAdapterInitFinished = EvtAdapterInitFinished;
     config.EvtIddCxParseMonitorDescription = EvtParseMonitorDescription;
     config.EvtIddCxMonitorGetDefaultDescriptionModes = EvtMonitorGetDefaultDescriptionModes;
@@ -877,6 +880,14 @@ NTSTATUS EvtDriverDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) noexcept {
         return status;
     }
 
+    WDF_FILEOBJECT_CONFIG files;
+    WDF_FILEOBJECT_CONFIG_INIT(&files, WDF_NO_EVENT_CALLBACK, EvtFileClose, WDF_NO_EVENT_CALLBACK);
+    WDF_OBJECT_ATTRIBUTES fileAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileAttr, FileContext);
+    fileAttr.SynchronizationScope = WdfSynchronizationScopeNone;
+    fileAttr.ExecutionLevel = WdfExecutionLevelPassive;
+    WdfDeviceInitSetFileObjectConfig(deviceInit, &files, &fileAttr);
+
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DeviceContext);
     attr.EvtCleanupCallback = EvtDeviceContextCleanup;
@@ -888,7 +899,11 @@ NTSTATUS EvtDriverDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) noexcept {
     auto* ctx = getDeviceContext(device);
     new (ctx) DeviceContext();
     ctx->device = device;
-    return IddCxDeviceInitialize(device);
+    status = IddCxDeviceInitialize(device);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    return WdfDeviceCreateDeviceInterface(device, &kControlInterface, nullptr);
 }
 
 } // namespace

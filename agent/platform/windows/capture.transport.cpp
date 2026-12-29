@@ -600,15 +600,16 @@ struct DesktopCapture::State {
     DxgiPointerTracker pointer;
 };
 
-DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopology) : state_(std::make_unique<State>()) {
+DesktopCapture::DesktopCapture(DesktopDisplayTopologyLease& topology, std::uint32_t displayIndex, bool preferIddTopology)
+    : topology_(topology), state_(std::make_unique<State>()) {
     ScopedDpiContext dpi;
     state_->pointer.setAllowSuppression(preferIddTopology);
     state_->desktopGeneration = requireInputDesktop();
     // Idle display power saving can leave DuplicateOutput waiting indefinitely
     // for its first frame. The request lives exactly as long as this capture.
     state_->activity.emplace();
-    if (displayIndex == 0 && preferIddTopology) {
-        (void)ensureIddPrimaryIfSoftwareDisplay();
+    if (displayIndex == 0) {
+        (void)topology_.prepare(preferIddTopology);
     }
     ComPtr<IDXGIFactory1> factory;
     require(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
@@ -646,12 +647,10 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
         }
     };
     findAttachedOutput();
-    if (!selected && displayIndex == 0 && !preferIddTopology) {
-        if (ensureIddPrimaryIfSoftwareDisplay()) {
-            factory.Reset();
-            require(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-            findAttachedOutput();
-        }
+    if (!selected && displayIndex == 0 && !preferIddTopology && !topology_.connected() && topology_.prepare(true)) {
+        factory.Reset();
+        require(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+        findAttachedOutput();
     }
     if (!selected) {
         throw CaptureReset(wire::DesktopFault::DISPLAY_UNAVAILABLE);
@@ -704,7 +703,7 @@ DesktopCapture::DesktopCapture(std::uint32_t displayIndex, bool preferIddTopolog
 }
 DesktopCapture::~DesktopCapture() = default;
 bool DesktopCapture::customModeSupported() const noexcept {
-    return state_->iddCapture != nullptr && state_->iddCapture->isDriverActive();
+    return state_->iddCapture != nullptr && topology_.connected();
 }
 bool DesktopCapture::usingIddPixels() const noexcept {
     return state_->useIddPixels;
@@ -745,15 +744,10 @@ bool DesktopCapture::resize(std::uint32_t width, std::uint32_t height) {
         return std::ranges::any_of(modes, [=](const auto& mode) { return mode.width == width && mode.height == height; });
     };
     if (!hasMode()) {
-        if (!state_->iddCapture || !idd::isValidCustomMode(width, height) ||
-            !state_->iddCapture->requestCustomMode(width, height, std::chrono::milliseconds(2500))) {
+        if (!state_->iddCapture || !topology_.requestCustomMode(width, height)) {
             return false;
         }
-        // Re-arrival of the virtual monitor may briefly change display name or
-        // activate the software fallback display; re-assert IDD primary and
-        // refresh the GDI display name if needed.
-        Sleep(150);
-        (void)ensureIddPrimaryIfSoftwareDisplay(width, height);
+        // The re-arrived monitor can have a different GDI display name.
         DISPLAY_DEVICEW dd{};
         dd.cb = sizeof(dd);
         for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {

@@ -31,7 +31,8 @@ asio::awaitable<void> child(ruvia::event_loop_ref loop, const CommandLine& optio
     std::string result;
     std::string_view stage = "create desktop capture";
     try {
-        DesktopCapture capture;
+        DesktopDisplayTopologyLease topology;
+        DesktopCapture capture(topology);
         stage = "read desktop frame";
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         std::optional<CapturedFrame> frame;

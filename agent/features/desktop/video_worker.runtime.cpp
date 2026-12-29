@@ -258,7 +258,7 @@ PreparedVideoStep DesktopVideoWorker::prepare(std::uint32_t display, bool refres
             return finishImmediate(std::nullopt);
         }
         if (!capture) {
-            capture = std::make_unique<DesktopCapture>(display);
+            capture = std::make_unique<DesktopCapture>(topology, display);
             cachedDisplayModes = capture->displayModes();
             cachedCustomModeSupported = capture->customModeSupported();
             diagnostics.usingIddPixels = capture->usingIddPixels();

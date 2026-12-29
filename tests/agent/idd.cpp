@@ -39,6 +39,17 @@ int main() {
     assert(!isSoftwareDisplayAdapter(L"AMD Radeon RX 7900 XTX", 0x1002));
     assert(!isSoftwareDisplayAdapter(L"Intel(R) UHD Graphics 770", 0x8086));
 
+    // Real outputs win, including hot-plug during takeover. One-shot tools
+    // share an active IDD but leave an existing software console alone.
+    for (const bool preferIdd : {false, true}) {
+        require(ActiveDisplays{}.needsIdd(preferIdd));
+        require(ActiveDisplays{.idd = true}.needsIdd(preferIdd));
+        require(!ActiveDisplays{.hardware = true}.needsIdd(preferIdd));
+        require(!ActiveDisplays{.hardware = true, .software = true, .idd = true}.needsIdd(preferIdd));
+    }
+    require(ActiveDisplays{.software = true}.needsIdd(true));
+    require(!ActiveDisplays{.software = true}.needsIdd(false));
+
     // Windows build support check (Win10 1903 / Server 2022+ build 18362+ through Win11 / Server 2025)
     assert(!isSupportedIddWindowsVersion(6, 3));
     assert(!isSupportedIddWindowsVersion(10, 14393));
@@ -122,9 +133,8 @@ int main() {
     assert(!parseInfDriverVersion("[Strings]\nDriverVer=11/28/2026,1.0.0.0\n").has_value());
 
     // 5. Shared-memory version, triple-slot count, and seqlock snapshot invariants
-    static_assert(idd::kShmVersion == 4u);
+    static_assert(idd::kShmVersion == 5u);
     static_assert(idd::kSlotCount == 3u);
-    require(idd::kShmVersion == 4u);
     require(idd::kSlotCount == 3u);
     {
         std::array<idd::SlotMetadata, idd::kSlotCount> slots{};

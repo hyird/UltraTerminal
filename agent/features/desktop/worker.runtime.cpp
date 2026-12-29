@@ -24,7 +24,6 @@
 #include "platform/windows/desktop.transport.h"
 #include "platform/windows/desktop_failure.error.h"
 #include "platform/windows/desktop_process.transport.h"
-#include "platform/windows/idd_topology.transport.h"
 #include "platform/windows/input.transport.h"
 #include "platform/windows/pipe.transport.h"
 #include "ultraterimal/protocol/desktop_failure.protocol.h"
@@ -566,7 +565,6 @@ asio::awaitable<std::uint32_t> runDesktopWorker(ruvia::event_loop_ref loop, ruvi
         if (!start || !start->has_desktop_start()) {
             throw DesktopFailure(wire::DesktopFault::PROTOCOL_REJECTED, "Desktop IPC requires a startup message");
         }
-        DesktopDisplayTopologyLease topologyLease;
         DesktopWorker worker(std::move(loop), pool, pipe, windowsSession, *start);
         running = true;
         co_return co_await worker.run();

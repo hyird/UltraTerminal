@@ -141,7 +141,8 @@ void diagnosePixels() {
     std::cout << "observer_window=" << (visible ? "visible" : "hidden") << " observer_dc=" << describeColors(windowPixels)
               << " screen_dc=" << describeColors(screenPixels) << " cloak=" << (cloakKnown ? (cloaked ? "yes" : "no") : "unknown")
               << " hit_observer=" << (overlaid == window ? "yes" : "no") << " hit_class=" << (overlaid ? visibleClass : "none");
-    ultraterimal::agent::DesktopCapture capture;
+    ultraterimal::agent::DesktopDisplayTopologyLease topology;
+    ultraterimal::agent::DesktopCapture capture(topology);
     for (int attempt = 0; attempt < 30; ++attempt) {
         auto frame = capture.nextFrame(std::chrono::milliseconds(100));
         if (!frame || frame->bgra.empty()) {
@@ -173,7 +174,8 @@ void expectInactiveDesktopRejected() {
         }
         if (SetThreadDesktop(desktop)) {
             try {
-                ultraterimal::agent::DesktopCapture capture;
+                ultraterimal::agent::DesktopDisplayTopologyLease topology;
+                ultraterimal::agent::DesktopCapture capture(topology);
             } catch (const std::runtime_error& error) {
                 rejected = std::string_view(error.what()) == "Interactive desktop changed or locked";
             }
@@ -250,8 +252,9 @@ int main(int argc, char** argv) {
         }
         expectInactiveDesktopRejected();
         ultraterimal::test::TestSurface surface;
+        ultraterimal::agent::DesktopDisplayTopologyLease topology;
         {
-            ultraterimal::agent::DesktopCapture capture;
+            ultraterimal::agent::DesktopCapture capture(topology);
             std::vector<std::uint8_t> pixels;
             surface.paint(RGB(237, 19, 71));
             const auto allocation = expectColor(capture, pixels, RGB(237, 19, 71));
@@ -274,7 +277,7 @@ int main(int argc, char** argv) {
             expectColor(capture, pixels, RGB(17, 211, 139), allocation);
         }
         for (int attempt = 0; attempt < 2; ++attempt) {
-            ultraterimal::agent::DesktopCapture capture;
+            ultraterimal::agent::DesktopCapture capture(topology);
             std::vector<std::uint8_t> pixels;
             surface.paint(RGB(237, 19, 71));
             const auto allocation = expectColor(capture, pixels, RGB(237, 19, 71));
@@ -286,7 +289,7 @@ int main(int argc, char** argv) {
         // snapshot retained until the next real compositor update.
         surface.paint(RGB(17, 211, 139));
         for (int attempt = 0; attempt < 12; ++attempt) {
-            ultraterimal::agent::DesktopCapture capture;
+            ultraterimal::agent::DesktopCapture capture(topology);
             std::vector<std::uint8_t> pixels;
             expectColor(capture, pixels, RGB(17, 211, 139));
         }
