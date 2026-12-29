@@ -31,7 +31,7 @@ cmake --build build/windows-agent --config Release
 ctest --test-dir build/windows-agent -C Release -L unit --output-on-failure
 ```
 
-输出文件：`build/windows-agent/agent/Release/agent.exe`、`ultraterimal_login.dll`。
+输出文件：`build/windows-agent/agent/Release/` 下的 `agent.exe`、`ultraterimal_login.dll` 和用于 MSI 安装向导的 `ultraterimal_installer.dll`（嵌入安装包，不单独分发）。
 
 打包 MSI（CI 使用 .NET SDK 11.0.x，自动安装 WiX 7.0.1，要求工作区无未提交改动）：
 
@@ -39,6 +39,7 @@ ctest --test-dir build/windows-agent -C Release -L unit --output-on-failure
 ./agent/platform/windows/package_agent.ps1 `
   -AgentExe build/windows-agent/agent/Release/agent.exe `
   -LoginDll build/windows-agent/agent/Release/ultraterimal_login.dll `
+  -InstallerDll build/windows-agent/agent/Release/ultraterimal_installer.dll `
   -CaBundle path/to/ca.pem `
   -DependencyRoot build/vcpkg_installed/x64-windows-static `
   -RuviaRoot build/windows-agent/_deps/ruvia-src `
@@ -164,8 +165,19 @@ location / {
 ## Agent 安装与运维
 
 在控制台“我的设备”中添加设备（选择 `Windows x64` 或 `Linux x64`）并生成一次性安装命令：
-- **Windows**：以管理员 PowerShell 执行 `irm .../api/install.ps1 | iex`，自动安装 MSI 并注册启动 `UltraterimalAgent` 服务。
+- **Windows x64**：双击 MSI 使用图形向导，或以管理员身份在 PowerShell 中执行控制台提供的一键安装命令。两种方式都会注册设备并启动 `UltraterimalAgent` 服务。
 - **Linux x64**：以 root 或 `sudo` 执行 `curl -fsSL '.../api/install.sh?...' | sudo sh`，下载静态二进制到 `/opt/ultraterimal/agent` 并注册启动 `ultraterimal-agent.service`。
+
+### Windows 图形安装向导
+
+1. 从管理员提供的发布包或对应提交的 `windows-installer-<提交 SHA>` 构件中取得 MSI，核对其 SHA-256 与可信发布清单 `windows-agent.json` 一致，双击安装包。
+2. 确认远程访问权限并选择“下一步”。核对预填的网关证书域名、直连地址和端口（默认 `7443`）。域名不要带 `https://`；直连地址留空时使用证书域名连接。
+3. 首次安装时将“我的设备”中待注册设备的整条 Windows 安装命令粘贴到“注册码”，也可以只填 `code=` 后的 64 位一次性注册码。向导只提取注册码，不执行命令。请勿分享注册码或安装命令。
+4. 选择“安装”，按 Windows 提示授权。完成后在控制台确认设备在线。已有设备升级、重装会保留原身份和网关配置，不需要新注册码。
+
+注册失败时检查网关、证书、端口和注册码有效性后重试。提示身份不完整时请先检查本机配置和凭据，不要删除后重新绑定。`msiexec /qn` 不显示向导，不代替一键安装命令中的注册步骤。
+
+### 在线更新与运行诊断
 
 在线更新由 Agent 服务通过原生加密连接下载并校验发布包，独立安装进程只复验本地文件，不读取或备份设备凭据。Windows 安装后恢复服务自动启动及服务 SID；Linux 需要 `systemd-run` 和 `systemctl`，独立更新单元重启服务并核对实际运行的程序，切换失败时回滚并尝试恢复原服务。
 

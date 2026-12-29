@@ -1,0 +1,169 @@
+<Include xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <?define WizardTitle = "Ultraterimal Agent 安装向导" ?>
+
+    <!-- 只在完整安装界面中进入向导。在 MSI 计算功能状态前指定同一产品的重装范围。 -->
+    <SetProperty Id="AgentWizard" Value="1" Sequence="ui" Before="RepairInstalledAgent"
+                 Condition='UILevel = 5 AND (NOT ACTION OR ACTION = "INSTALL") AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE AND NOT PATCH AND NOT MSIPATCHREMOVE' />
+    <SetProperty Id="REINSTALL" Value="ALL" Action="RepairInstalledAgent" Sequence="ui" Before="CostInitialize" Condition="AgentWizard AND Installed" />
+
+    <InstallUISequence>
+        <Custom Action="DetectAgentIdentity" Before="AgentWelcomeDlg" Condition="AgentWizard" />
+        <Show Dialog="AgentWelcomeDlg" Before="AgentProgressDlg" Condition="AgentWizard" />
+        <Show Dialog="AgentProgressDlg" Before="ExecuteAction" Condition="WizardStarted" />
+        <Show Dialog="AgentSuccessDlg" OnExit="success" Condition="WizardStarted" />
+        <Show Dialog="AgentCancelledDlg" OnExit="cancel" Condition="WizardStarted" />
+        <Show Dialog="AgentFailureDlg" OnExit="error" Condition="AgentWizard" />
+    </InstallUISequence>
+
+    <!-- ICE20 要求两个 UI 序列都包含退出项。管理安装不会设置向导属性。 -->
+    <AdminUISequence>
+        <Show Dialog="AgentSuccessDlg" OnExit="success" Condition="WizardStarted" />
+        <Show Dialog="AgentCancelledDlg" OnExit="cancel" Condition="WizardStarted" />
+        <Show Dialog="AgentFailureDlg" OnExit="error" Condition="AgentWizard" />
+    </AdminUISequence>
+    <EnsureTable Id="ListBox" />
+
+    <UI>
+        <TextStyle Id="AgentBody" FaceName="Microsoft YaHei UI" Size="9" />
+        <TextStyle Id="AgentHeading" FaceName="Microsoft YaHei UI" Size="13" Bold="yes" />
+        <Property Id="DefaultUIFont" Value="AgentBody" />
+        <Property Id="ErrorDialog" Value="AgentErrorDlg" />
+
+        <Dialog Id="AgentWelcomeDlg" Width="400" Height="292" Title="$(var.WizardTitle)">
+            <Control Id="Heading" Type="Text" X="22" Y="19" Width="356" Height="24" Text="{\AgentHeading}欢迎安装 Ultraterimal Agent" />
+            <Control Id="Version" Type="Text" X="22" Y="49" Width="356" Height="18" Text="版本 [ProductVersion]" />
+            <Control Id="Access" Type="Text" X="22" Y="83" Width="356" Height="38" Text="安装后，获授权的用户可通过网关远程控制这台电脑、传输文件，并在终端中执行命令。" />
+            <Control Id="Service" Type="Text" X="22" Y="128" Width="356" Height="38" Text="Agent 将作为系统服务随 Windows 自动启动，即使无人登录也会运行。" />
+            <Control Id="Trust" Type="Text" X="22" Y="184" Width="356" Height="49" Text="请确认您有权管理这台电脑，并在安装前核对网关。若不确定网关是否可信，请取消安装并联系管理员。" />
+            <Control Id="Footer" Type="Line" X="0" Y="244" Width="400" Height="0" />
+            <Control Id="Next" Type="PushButton" X="240" Y="258" Width="65" Height="21" Default="yes" Text="下一步">
+                <Publish Event="NewDialog" Value="AgentEnrollmentDlg" Condition="NOT ExistingIdentity" />
+                <Publish Event="NewDialog" Value="AgentPreserveDlg" Condition="ExistingIdentity" />
+            </Control>
+            <Control Id="Cancel" Type="PushButton" X="313" Y="258" Width="65" Height="21" Cancel="yes" Text="取消">
+                <Publish Event="EndDialog" Value="Exit" />
+            </Control>
+        </Dialog>
+
+        <?foreach Page in AgentEnrollmentDlg;AgentPreserveDlg ?>
+        <Dialog Id="$(var.Page)" Width="400" Height="292" Title="$(var.WizardTitle)">
+            <?if $(var.Page) = AgentEnrollmentDlg ?>
+            <Control Id="Heading" Type="Text" X="22" Y="16" Width="356" Height="24" Text="{\AgentHeading}连接网关并注册设备" />
+            <Control Id="CodeLabel" Type="Text" X="22" Y="52" Width="62" Height="17" TabSkip="no" Text="注册码" />
+            <Control Id="Code" Type="Edit" X="88" Y="48" Width="290" Height="20" Property="EnrollmentInput" Password="yes" Sunken="yes" Text="{1024}" />
+            <Control Id="Hint" Type="Text" X="88" Y="74" Width="290" Height="32" Text="粘贴控制台的完整 Windows 安装命令或 64 位一次性注册码。向导只提取注册码，不会执行命令。" />
+            <Control Id="HostLabel" Type="Text" X="22" Y="116" Width="62" Height="17" Text="证书域名" />
+            <Control Id="Host" Type="Edit" X="88" Y="112" Width="290" Height="20" Property="GatewayHost" />
+            <Control Id="AddressLabel" Type="Text" X="22" Y="146" Width="62" Height="17" Text="直连地址" />
+            <Control Id="Address" Type="Edit" X="88" Y="142" Width="290" Height="20" Property="GatewayAddress" />
+            <Control Id="PortLabel" Type="Text" X="22" Y="176" Width="62" Height="17" Text="端口" />
+            <Control Id="Port" Type="Edit" X="88" Y="172" Width="88" Height="20" Property="GatewayPort" />
+            <?else?>
+            <Control Id="Heading" Type="Text" X="22" Y="16" Width="356" Height="24" Text="{\AgentHeading}保留已有配置" />
+            <Control Id="Identity" Type="Text" X="22" Y="66" Width="356" Height="40" Text="这台电脑已绑定网关。安装时将保留现有的设备身份和网关设置，无需重新注册。" />
+            <Control Id="Service" Type="Text" X="22" Y="119" Width="356" Height="40" Text="选择“安装”以安装并启动 Agent 服务，继续使用原有配置连接网关。" />
+            <?endif?>
+            <Control Id="Location" Type="Text" X="22" Y="211" Width="356" Height="30" Text="安装目录：[InstallFolder]" />
+            <Control Id="Footer" Type="Line" X="0" Y="244" Width="400" Height="0" />
+            <Control Id="Back" Type="PushButton" X="167" Y="258" Width="65" Height="21" Text="上一步">
+                <Publish Event="NewDialog" Value="AgentWelcomeDlg" />
+            </Control>
+            <Control Id="Install" Type="PushButton" X="240" Y="258" Width="65" Height="21" Default="yes" Text="安装">
+                <Publish Event="DoAction" Value="ValidateAgentSettings" Condition="1" />
+                <Publish Event="SpawnDialog" Value="AgentSettingsErrorDlg" Condition="SettingsError" />
+                <Publish Property="WizardStarted" Value="1" Condition="NOT SettingsError" />
+                <Publish Event="EndDialog" Value="Return" Condition="NOT SettingsError" />
+            </Control>
+            <Control Id="Cancel" Type="PushButton" X="313" Y="258" Width="65" Height="21" Cancel="yes" Text="取消">
+                <Publish Event="EndDialog" Value="Exit" />
+            </Control>
+        </Dialog>
+        <?endforeach?>
+
+        <Dialog Id="AgentSettingsErrorDlg" Width="320" Height="157" Title="$(var.WizardTitle)" NoMinimize="yes">
+            <Control Id="Heading" Type="Text" X="18" Y="14" Width="284" Height="24" Text="{\AgentHeading}请检查安装设置" />
+            <Control Id="Message" Type="Text" X="18" Y="48" Width="284" Height="62" Text="[SettingsError]" />
+            <Control Id="OK" Type="PushButton" X="237" Y="122" Width="65" Height="21" Default="yes" Cancel="yes" Text="确定">
+                <Publish Event="EndDialog" Value="Return" />
+            </Control>
+        </Dialog>
+
+        <Dialog Id="AgentProgressDlg" Width="400" Height="292" Title="$(var.WizardTitle)" Modeless="yes">
+            <Control Id="Heading" Type="Text" X="22" Y="19" Width="356" Height="24" Text="{\AgentHeading}正在安装 Ultraterimal Agent" />
+            <Control Id="Details" Type="Text" X="22" Y="76" Width="356" Height="38" Text="向导正在安装文件并配置系统服务，请稍候。" />
+            <Control Id="Progress" Type="ProgressBar" X="22" Y="125" Width="356" Height="13">
+                <Subscribe Event="SetProgress" Attribute="Progress" />
+            </Control>
+            <Control Id="Footer" Type="Line" X="0" Y="244" Width="400" Height="0" />
+            <Control Id="Cancel" Type="PushButton" X="313" Y="258" Width="65" Height="21" Cancel="yes" Text="取消">
+                <Publish Event="EndDialog" Value="Exit" />
+            </Control>
+        </Dialog>
+
+        <Dialog Id="AgentSuccessDlg" Width="400" Height="292" Title="$(var.WizardTitle)">
+            <Control Id="Heading" Type="Text" X="22" Y="19" Width="356" Height="24" Text="{\AgentHeading}安装完成" />
+            <Control Id="Details" Type="Text" X="22" Y="72" Width="356" Height="44" Text="Ultraterimal Agent [ProductVersion] 已安装。您可以在控制台的设备列表中查看连接状态。" />
+            <Control Id="Location" Type="Text" X="22" Y="130" Width="356" Height="40" Text="安装目录：[InstallFolder]" />
+            <Control Id="Footer" Type="Line" X="0" Y="244" Width="400" Height="0" />
+            <Control Id="Finish" Type="PushButton" X="313" Y="258" Width="65" Height="21" Default="yes" Cancel="yes" Text="完成">
+                <Publish Event="EndDialog" Value="Return" />
+            </Control>
+        </Dialog>
+
+        <Dialog Id="AgentCancelledDlg" Width="320" Height="157" Title="$(var.WizardTitle)">
+            <Control Id="Heading" Type="Text" X="18" Y="14" Width="284" Height="24" Text="{\AgentHeading}安装已取消" />
+            <Control Id="Details" Type="Text" X="18" Y="48" Width="284" Height="62" Text="如需继续安装，请重新运行安装向导。" />
+            <Control Id="Finish" Type="PushButton" X="237" Y="122" Width="65" Height="21" Default="yes" Cancel="yes" Text="完成">
+                <Publish Event="EndDialog" Value="Return" />
+            </Control>
+        </Dialog>
+
+        <Dialog Id="AgentFailureDlg" Width="320" Height="157" Title="$(var.WizardTitle)">
+            <Control Id="Heading" Type="Text" X="18" Y="14" Width="284" Height="24" Text="{\AgentHeading}安装失败" />
+            <Control Id="Details" Type="Text" X="18" Y="48" Width="284" Height="62" Text="未能完成 Ultraterimal Agent 的安装。请根据错误提示处理后重试，或联系管理员。" />
+            <Control Id="Finish" Type="PushButton" X="237" Y="122" Width="65" Height="21" Default="yes" Cancel="yes" Text="完成">
+                <Publish Event="EndDialog" Value="Return" />
+            </Control>
+        </Dialog>
+
+        <!-- Windows Installer 填充 ErrorText，并按消息类型选择和排列按钮。 -->
+        <Dialog Id="AgentErrorDlg" Width="340" Height="185" Title="$(var.WizardTitle)" ErrorDialog="yes" NoMinimize="yes">
+            <Control Id="ErrorText" Type="Text" X="18" Y="17" Width="304" Height="119" TabSkip="no" />
+            <Control Id="A" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="中止">
+                <Publish Event="EndDialog" Value="ErrorAbort" />
+            </Control>
+            <Control Id="C" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="取消">
+                <Publish Event="EndDialog" Value="ErrorCancel" />
+            </Control>
+            <Control Id="I" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="忽略">
+                <Publish Event="EndDialog" Value="ErrorIgnore" />
+            </Control>
+            <Control Id="N" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="否">
+                <Publish Event="EndDialog" Value="ErrorNo" />
+            </Control>
+            <Control Id="O" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="确定">
+                <Publish Event="EndDialog" Value="ErrorOk" />
+            </Control>
+            <Control Id="R" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="重试">
+                <Publish Event="EndDialog" Value="ErrorRetry" />
+            </Control>
+            <Control Id="Y" Type="PushButton" X="138" Y="150" Width="64" Height="21" TabSkip="yes" Text="是">
+                <Publish Event="EndDialog" Value="ErrorYes" />
+            </Control>
+        </Dialog>
+
+        <Dialog Id="FilesInUse" Width="340" Height="210" Title="$(var.WizardTitle)" NoMinimize="yes">
+            <Control Id="Details" Type="Text" X="18" Y="16" Width="304" Height="44" Text="下列程序正在使用需要更新的文件。请关闭这些程序并重试。选择“忽略”继续操作后，可能需要重启电脑。" />
+            <Control Id="Processes" Type="ListBox" X="18" Y="65" Width="304" Height="95" Property="FileInUseProcess" />
+            <Control Id="Retry" Type="PushButton" X="111" Y="175" Width="65" Height="21" Default="yes" Text="重试">
+                <Publish Event="EndDialog" Value="Retry" />
+            </Control>
+            <Control Id="Ignore" Type="PushButton" X="184" Y="175" Width="65" Height="21" Text="忽略">
+                <Publish Event="EndDialog" Value="Ignore" />
+            </Control>
+            <Control Id="Cancel" Type="PushButton" X="257" Y="175" Width="65" Height="21" Cancel="yes" Text="取消">
+                <Publish Event="EndDialog" Value="Exit" />
+            </Control>
+        </Dialog>
+    </UI>
+</Include>

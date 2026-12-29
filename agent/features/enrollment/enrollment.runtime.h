@@ -1,12 +1,11 @@
 #pragma once
-#include <asio/awaitable.hpp>
 #include <string>
-
-#include <ruvia/event_loop_ref.h>
+#include <string_view>
 
 #include "features/connection/connection.config.h"
 
 namespace ultraterimal::agent {
-// Returns a non-secret connection configuration after persisting current-account DPAPI credentials.
-asio::awaitable<ConnectionConfig> enrollDevice(ruvia::event_loop_ref loop, ConnectionConfig config, std::string input);
+// One-shot setup runs on the invoking account, never on a running service worker.
+ConnectionConfig enrollDevice(ConnectionConfig config, std::string code, std::string name);
+ConnectionConfig enrollDeviceFromJson(ConnectionConfig config, std::string_view input);
 } // namespace ultraterimal::agent

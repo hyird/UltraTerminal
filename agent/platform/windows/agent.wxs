@@ -1,6 +1,21 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
     <Package Name="Ultraterimal Windows Agent" Language="1033" Version="$(var.AgentVersion)" Manufacturer="Ultraterimal" UpgradeCode="B8EDB4D4-61A0-46D6-8FC2-493609A94AF7" InstallerVersion="500" Compressed="yes" Scope="perMachine">
-        <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer Ultraterimal Agent is already installed." />
+        <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="此计算机上已安装更高版本的 Ultraterimal Agent。" />
+        <Property Id="GatewayHost" Value="$(var.GatewayHost)" Hidden="yes" />
+        <Property Id="GatewayAddress" Value="$(var.GatewayAddress)" Hidden="yes" />
+        <Property Id="GatewayPort" Value="$(var.GatewayPort)" Hidden="yes" />
+        <Property Id="EnrollmentInput" Hidden="yes" />
+        <Property Id="UTCONFIGURE" Hidden="yes" Secure="yes" />
+        <Binary Id="InstallerActions" SourceFile="$(var.InstallerDll)" />
+        <CustomAction Id="DetectAgentIdentity" BinaryRef="InstallerActions" DllEntry="DetectAgentIdentity" />
+        <CustomAction Id="ValidateAgentSettings" BinaryRef="InstallerActions" DllEntry="ValidateAgentSettings" />
+        <CustomAction Id="UTCONFIGURE" BinaryRef="InstallerActions" DllEntry="ConfigureAgent" Execute="deferred" Impersonate="no" HideTarget="yes" Return="check" />
+        <InstallExecuteSequence>
+            <!-- Only the interactive wizard requests enrollment. The updater and /qn
+                 bootstrap own the service lifecycle in non-interactive installs. -->
+            <Custom Action="UTCONFIGURE" Before="InstallFinalize" Condition="UILevel = 5 AND UTCONFIGURE AND NOT REMOVE AND NOT PATCH" />
+        </InstallExecuteSequence>
+        <?include installer_ui.wxi ?>
         <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
         <Feature Id="Agent" Title="Ultraterimal Agent" Level="1">
             <ComponentRef Id="AgentExecutable" />
@@ -11,7 +26,7 @@
             <?endif ?>
         </Feature>
         <StandardDirectory Id="ProgramFiles64Folder">
-            <Directory Id="INSTALLFOLDER" Name="Ultraterimal">
+            <Directory Id="InstallFolder" Name="Ultraterimal">
                 <Component Id="AgentExecutable" Guid="D2F2FCA5-0E75-49B0-ACB0-59B25836A6A0" Bitness="always64">
                     <File Id="AgentExe" Source="$(var.Payload)\agent.exe" KeyPath="yes" />
                     <File Id="WinptyAgentExe" Source="$(var.Payload)\winpty-agent.exe" />

@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$AgentExe,
     [Parameter(Mandatory)][string]$LoginDll,
+    [Parameter(Mandatory)][string]$InstallerDll,
     [Parameter(Mandatory)][string]$CaBundle,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$DependencyRoot,
@@ -25,6 +26,7 @@ function Assert-AgentVersion([string]$Path) {
 }
 Assert-AgentVersion $AgentExe
 Assert-AgentVersion $LoginDll
+Assert-AgentVersion $InstallerDll
 if ((& $AgentExe --version).Trim() -cne $version -or $LASTEXITCODE -ne 0) { throw 'Agent executable and release version differ' }
 & git -C $repository diff --quiet HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Refusing to package an uncommitted source revision' }
@@ -80,7 +82,11 @@ $sourceMetadata = @{ project_commit=$commit; ruvia_commit=$ruvia; vcpkg_commit=$
 $sourceNotice = "Ultraterimal Agent $version - GPL-3.0-or-later`nProject source and build instructions: $sourceUrl`nProject download: https://github.com/hyird/UltraTerminal/archive/$commit.tar.gz`nRuvia source location and exact revision: $sourceUrl/CMakeLists.txt`nDependency recipes: https://github.com/microsoft/vcpkg/tree/$vcpkgCommit`nDependency source locations and checksums (SPDX):`n$sourceMetadata`n"
 [IO.File]::WriteAllText((Join-Path $payload 'source_info.txt'), $sourceNotice, (New-Object System.Text.UTF8Encoding($false)))
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install_agent.ps1') -Destination (Join-Path $payload 'install_agent.ps1') -Force
-$wixDefines = @('-d', "Payload=$payload", '-d', "AgentVersion=$version")
+$wixDefines = @(
+    '-d', "Payload=$payload", '-d', "AgentVersion=$version",
+    '-d', "InstallerDll=$((Resolve-Path -LiteralPath $InstallerDll).ProviderPath)",
+    '-d', "GatewayHost=$GatewayHost", '-d', "GatewayAddress=$GatewayAddress", '-d', "GatewayPort=$GatewayPort"
+)
 $iddStage = Join-Path $payload 'idd'
 Remove-Item -LiteralPath $iddStage -Recurse -Force -ErrorAction SilentlyContinue
 if (-not $SkipIdd) {

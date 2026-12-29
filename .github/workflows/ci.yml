@@ -478,6 +478,7 @@ jobs:
           $packageArguments = @{
             AgentExe = 'build/windows-agent/agent/Release/agent.exe'
             LoginDll = 'build/windows-agent/agent/Release/ultraterimal_login.dll'
+            InstallerDll = 'build/windows-agent/agent/Release/ultraterimal_installer.dll'
             IddDriverDir = 'build/windows-agent/agent/platform/windows/idd/package'
             CaBundle = $ca
             DependencyRoot = 'build/vcpkg_installed/x64-windows-static'

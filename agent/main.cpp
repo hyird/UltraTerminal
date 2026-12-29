@@ -184,24 +184,11 @@ int main(int argc, char** argv) {
 #endif
         }
         case Command::kEnroll: {
-            const auto config = loadEnrollmentConfig(options->configPath);
+            auto config = loadEnrollmentConfig(options->configPath);
             std::string input(4097, '\0');
             std::cin.read(input.data(), static_cast<std::streamsize>(input.size()));
             input.resize(static_cast<std::size_t>(std::cin.gcount()));
-            asio::io_context io;
-            ruvia::event_loop_attachment attachment(io, {.blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}});
-            ConnectionConfig result;
-            std::exception_ptr failure;
-            asio::co_spawn(ruvia::asio_executor(attachment.loop()), enrollDevice(attachment.loop(), config, std::move(input)), [&](std::exception_ptr error, ConnectionConfig value) {
-                failure = error;
-                result = std::move(value);
-                attachment.request_stop();
-            });
-            attachment.run();
-            if (failure) {
-                std::rethrow_exception(failure);
-            }
-            std::cout << connectionConfigJson(result) << '\n';
+            std::cout << connectionConfigJson(enrollDeviceFromJson(std::move(config), input)) << '\n';
             break;
         }
         case Command::kConnectionCheck: {
